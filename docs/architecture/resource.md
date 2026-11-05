@@ -1,0 +1,53 @@
+# Resource management in `init`. Code: `crates/resource` (algorithms, tested on the host) and `servers/init/src/{kernel,res,vspace,heap}.rs` (the seL4 side).
+
+## Allocation model
+
+- **Every object is the only child of an untyped piece of exactly its size.** To get that piece we take a free untyped and halve it repeatedly (buddy style) until the size matches.
+- **Freeing = `revoke` of the parent piece.** This deletes the object and every cap derived from it, such as badged copies or copies in other processes. The parent then has no children, so seL4 resets its watermark and the piece can be reused at once. The 10,000-round create/destroy test shows no byte is lost.
+- **Untyped classes:** separate free lists for RAM and for device memory, per power-of-two size. `alloc_device(paddr)` splits device untypeds until it gets exactly the frame containing `paddr`.
+- **Pools per owner (`Owner`):**
+  - Each object belongs to an owner (`ROOT`, `TEST`; on, one owner per process).
+  - An owner has a byte limit; going over it returns `OutOfMemory` and never takes from another pool.
+  - Device memory is not charged to the pool.
+  - `free_owner` frees everything an owner holds, for use when a process exits.
+- **No heap:** every list is a doubly linked list inside one `Meta` array, with one entry per slot of the root CNode.
+  - This lets `init`'s heap get frames from this allocator without re-entering itself.
+  - Rule: code inside `res::with(|r| ...)` **must not use the heap**. If it does, the `RefCell` panics at once instead of hanging silently.
+
+### Known limitations
+
+| Limitation | Effect | When to address |
+|---|---|---|
+| Buddy halves are never merged | Churning many small objects fragments large untypeds | When large allocations start to fail: revoke the parent once both halves are free (`shortcut:` in `lib.rs`) |
+| seL4 on x86_64 does not set NX on user pages | `R`/`RW` pages are still executable in hardware. `Rights` only stops us *requesting* writable+executable pages | Needs a maintainer decision (security); fixing it may mean changing the kernel, which the project rules forbid |
+| Root CNode fixed at 2^14 slots | About 16,000 caps in `init` at most | earlier+: two-level CSpace once the number of processes grows |
+
+## `init` CSpace layout
+
+The root CNode has 2^14 = 16,384 slots (`KernelRootCNodeSizeBits` in `kernel/config.cmake`; must match `res::CNODE_SLOTS`).
+
+| Slots | Contents |
+|---|---|
+| 0 … ~20 | seL4 initial caps (TCB, CNode, VSpace, IRQ/IOPort control, …) |
+| `bootinfo.user_image_frames` range | Frames of the `init` image |
+| `bootinfo.untyped` range | Root untypeds: managed by the allocator, split as needed |
+| `bootinfo.empty` range | Free slots: handed out for objects, untyped pieces, I/O port and IRQ caps |
+
+## `init` VSpace layout
+
+| Virtual address | Used for |
+|---|---|
+| `0x20_0000` | `init` image (code, data, `.bss`) loaded by seL4 |
+| `0x10_0000_0000` (64 MiB reserved) | Heap: dlmalloc. Maps 256 KiB on first use, grows in 4 KiB pages, and returns frames when dlmalloc trims its free tail |
+| `0x20_0000_0000`, `0x30_0000_0000` | Self-test only (mapped, then freed) |
+
+Missing paging structures are created automatically in the order PT → PD → PDPT (`vspace::map`). They belong to the same owner as the frame, so they are freed together.
+
+## `init` RAM (release build, after the self-test)
+
+| Part | Size |
+|---|---|
+| Image (code + `.bss`, including the 512 KiB `Meta` array and the 64 KiB heap frame table) | ~ 690 KiB |
+| Root CNode (16,384 × 32 B) | 512 KiB |
+| Allocated (64 KiB heap + page tables) | 80 KiB |
+| **Total (`init_ram_bytes`)** | **1.26 MiB** (budget 2 MiB) |

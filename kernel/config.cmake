@@ -5,8 +5,9 @@ set(KernelSel4Arch x86_64 CACHE STRING "")
 set(KernelVerificationBuild OFF CACHE BOOL "")
 set(KernelFSGSBase msr CACHE STRING "")
 set(KernelSupportPCID OFF CACHE BOOL "")
-# No IOMMU on VirtualBox (README section 6).
+# No IOMMU on VirtualBox (ADR-7).
 set(KernelIOMMU OFF CACHE BOOL "")
 set(KernelFPU FXSAVE CACHE STRING "")
 set(KernelMaxNumNodes 1 CACHE STRING "")
 set(KernelFastpath ON CACHE BOOL "")
+set(KernelRootCNodeSizeBits 14 CACHE STRING "")

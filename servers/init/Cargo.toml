@@ -3,6 +3,13 @@ name = "init"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Panics right after boot, to test panic reporting (`cargo xtask test`).
+panic-test = []
+
 [dependencies]
+dlmalloc.workspace = true
+log.workspace = true
+resource.workspace = true
 sel4.workspace = true
 sel4-root-task.workspace = true

@@ -44,6 +44,7 @@ On the first run `xtask`:
 ```
 kernel/config.cmake    seL4 kernel options (the only place they are set)
 servers/init           root task
+crates/resource        kernel object and CSlot allocator (host-tested)
 support/targets        Rust target spec x86_64-sel4-roottask (from rust-sel4)
 xtask                  build/test/measure tool
 docs/adr  docs/architecture  docs/deps.md  docs/perf

@@ -1,4 +1,4 @@
-//! Build, run, test and measure the OS. The only build entry point (README section 2, P1).
+//! Build, run, test and measure the OS. The only build entry point (ADR-15).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,11 +32,13 @@ const QEMU_CPU: &str =
 // TCG emulation on non-x86 hosts is slow; KVM boots in a few seconds.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// MVP budgets from README section 2.
+/// MVP budgets from the project plan.
 const BUDGETS: &[(&str, u64)] = &[
     ("init_bytes", 512 << 10),
     ("image_bytes", 32 << 20),
     ("ram_used_bytes", 16 << 20),
+    // earlier target for the root task after its self-test.
+    ("init_ram_bytes", 2 << 20),
     ("rust_loc", 50_000),
     ("deps", 20),
 ];
@@ -330,6 +332,7 @@ fn test(verbose: bool) -> Result {
         &image,
         &[
             Step::Expect("Hello from Rust root task"),
+            Step::Expect("RESOURCE SELFTEST: PASS"),
             Step::Expect("INIT READY"),
         ],
     )?;
@@ -337,26 +340,46 @@ fn test(verbose: bool) -> Result {
         print!("{out}");
     }
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
+
+    // A panic must report its location and message, then stop.
+    let dir = root().join("target/panic-test");
+    sh(cargo_sel4("build")
+        .args(["--features", "panic-test", "--target-dir"])
+        .arg(&dir))?;
+    let init = dir.join(TARGET).join("debug/init.elf");
+    let panicking = Image { init, ..image };
+    boot(
+        &panicking,
+        &[
+            Step::Expect("panicked at servers/init/src/main.rs"),
+            Step::Expect("panic-test requested"),
+        ],
+    )?;
+    println!("panic test: PASS");
     Ok(())
 }
 
-/// Definition of Done code checks (README section 10).
+/// Definition of Done code checks.
 fn check() -> Result {
     build_kernel()?; // libsel4 headers are needed to type-check the OS crates
     sh(cargo().args(["fmt", "--all", "--check"]))?;
-    sh(cargo().args(["clippy", "-p", "xtask", "--", "-D", "warnings"]))?;
+    sh(cargo().args(["clippy", "--", "-D", "warnings"]))?; // host crates (default-members)
     sh(cargo_sel4("clippy").args(["--", "-D", "warnings"]))?;
-    sh(cargo().args(["test", "-p", "xtask"]))
+    sh(cargo().arg("test"))
 }
 
 fn budget(save: bool) -> Result {
     let image = build(true)?;
     let out = boot(&image, &[Step::Expect("INIT READY")])?;
-    let free = metrics(&out)
-        .into_iter()
-        .find(|(k, _)| k == "ram_free_bytes")
-        .map(|(_, v)| v)
-        .ok_or("init did not report ram_free_bytes")?;
+    let metrics = metrics(&out);
+    let metric = |name: &str| {
+        metrics
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|&(_, v)| v)
+            .ok_or_else(|| format!("init did not report {name}"))
+    };
+    let free = metric("ram_free_bytes")?;
     let size = |p: &Path| {
         fs::metadata(p)
             .map(|m| m.len())
@@ -373,6 +396,7 @@ fn budget(save: bool) -> Result {
             "ram_used_bytes",
             ((QEMU_MEM_MIB as u64) << 20).saturating_sub(free),
         ),
+        ("init_ram_bytes", metric("init_ram_bytes")?),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
     ];
@@ -420,7 +444,7 @@ fn budget(save: bool) -> Result {
     }
 }
 
-/// Non-blank, non-comment lines of our own Rust code (README section 2; xtask excluded).
+/// Non-blank, non-comment lines of our own Rust code (xtask excluded).
 fn rust_loc(root: &Path) -> Result<u64> {
     fn walk(dir: &Path, total: &mut u64) {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -444,10 +468,12 @@ fn rust_loc(root: &Path) -> Result<u64> {
     Ok(total)
 }
 
-/// Counts `[workspace.dependencies]`; every dependency must be declared there and in docs/deps.md.
+/// Counts third-party `[workspace.dependencies]` (our own `path =` crates are not counted);
+/// every dependency must be declared there and in docs/deps.md.
 fn deps(root: &Path) -> Result<u64> {
     let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
     let names: Vec<&str> = section(&manifest, "[workspace.dependencies]")
+        .filter(|l| !l.contains("path ="))
         .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
         .collect();
     let doc = fs::read_to_string(root.join("docs/deps.md")).unwrap_or_default();
@@ -578,7 +604,7 @@ fn iso() -> Result<PathBuf> {
     Ok(iso)
 }
 
-/// Creates the VirtualBox VM from README section 6 (run on an x86_64 host with VirtualBox 7.x).
+/// Creates the VirtualBox VM with the ADR-7 device set (run on an x86_64 host with VirtualBox 7.x).
 fn vbox_create() -> Result {
     let iso = iso()?;
     let name = "sel4-os";

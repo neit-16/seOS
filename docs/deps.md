@@ -6,5 +6,9 @@ Every third-party dependency is declared **once** in `[workspace.dependencies]` 
 |---|---|---|---|
 | `sel4` | Official Rust bindings for the seL4 API (ADR-1) | part of `init` (see `budget.json`) | BSD-2-Clause |
 | `sel4-root-task` | Root task entry point, stack and panic handling (ADR-1) | part of `init` | BSD-2-Clause |
+| `dlmalloc` | Allocator for `init`'s heap; already pulled in by `sel4-root-task` | part of `init` | MIT/Apache-2.0 |
+| `log` | Standard logging facade with levels and module names | very small | MIT/Apache-2.0 |
 
 Both rust-sel4 crates come from `github.com/seL4/rust-sel4`, tag `v6.0.0`, which targets seL4 17.0.0.
+
+Our own crates (declared with `path =`, such as `resource`) do not count toward the budget.
