@@ -1,0 +1,4 @@
+# Same nightly as seL4/rust-root-task-demo for rust-sel4 v6.0.0.
+[toolchain]
+channel = "nightly-2026-08-21"
+components = ["rustfmt", "clippy", "rust-src", "llvm-tools-preview"]

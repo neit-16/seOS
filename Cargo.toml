@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["servers/init", "xtask"]
+# Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
+default-members = ["xtask"]
+
+[workspace.dependencies]
+sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
+sel4-root-task = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

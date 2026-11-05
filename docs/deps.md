@@ -1,0 +1,10 @@
+# Dependency register
+
+Every third-party dependency is declared **once** in `[workspace.dependencies]` and must be listed here. The budget is at most 20. `cargo xtask budget` fails if one is missing.
+
+| Crate | Why | Size impact | License |
+|---|---|---|---|
+| `sel4` | Official Rust bindings for the seL4 API (ADR-1) | part of `init` (see `budget.json`) | BSD-2-Clause |
+| `sel4-root-task` | Root task entry point, stack and panic handling (ADR-1) | part of `init` | BSD-2-Clause |
+
+Both rust-sel4 crates come from `github.com/seL4/rust-sel4`, tag `v6.0.0`, which targets seL4 17.0.0.
