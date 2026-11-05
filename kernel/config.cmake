@@ -1,13 +1,22 @@
 # seL4 kernel configuration: the only place kernel options are set (`cmake -C`).
-# Values follow rust-sel4's x86_64 pc99 CI config, which also runs on VirtualBox-class CPUs.
-set(KernelPlatform pc99 CACHE STRING "")
-set(KernelSel4Arch x86_64 CACHE STRING "")
+# One kernel config for both targets (ADR-16): QEMU virt uses the DTB QEMU dumps, VirtualBox
+# passes `-DKernelCustomDTS=kernel/vbox-arm.dts` (added by xtask for `--platform vbox`).
+set(KernelPlatform qemu-arm-virt CACHE STRING "")
+set(KernelSel4Arch aarch64 CACHE STRING "")
+# EL1 kernel: Hypervisor.framework on Apple silicon gives guests no EL2 (ADR-7).
+set(KernelArmHypervisorSupport OFF CACHE BOOL "")
+set(QEMU_GIC_VERSION 3 CACHE STRING "")
+# Must match the RAM given to QEMU (xtask QEMU_MEM_MIB): the kernel's memory map comes from this DTB.
+set(QEMU_MEMORY 256 CACHE STRING "")
 set(KernelVerificationBuild OFF CACHE BOOL "")
-set(KernelFSGSBase msr CACHE STRING "")
-set(KernelSupportPCID OFF CACHE BOOL "")
-# No IOMMU on VirtualBox (ADR-7).
-set(KernelIOMMU OFF CACHE BOOL "")
-set(KernelFPU FXSAVE CACHE STRING "")
 set(KernelMaxNumNodes 1 CACHE STRING "")
 set(KernelFastpath ON CACHE BOOL "")
 set(KernelRootCNodeSizeBits 14 CACHE STRING "")
+# User-mode reads of CNTVCT_EL0 for `now()` and boot timing (bench).
+set(KernelArmExportVCNTUser ON CACHE BOOL "")
+# Boot image: seL4_tools elfloader. ELF for QEMU `-kernel`; xtask switches to EFI for VirtualBox.
+set(ElfloaderImage elf CACHE STRING "")
+# Options added by kernel/patches (ADR-17), needed on Hypervisor.framework guests (VirtualBox, QEMU+HVF):
+# VirtualBox's GIC has no ICC_DIR_EL1, and Apple M1 guests have 8-bit ASIDs (at most 255 VSpaces).
+set(KernelArmGicV3CombinedEOI ON CACHE BOOL "")
+set(KernelArmASID8Bit ON CACHE BOOL "")

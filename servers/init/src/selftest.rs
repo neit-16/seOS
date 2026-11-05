@@ -7,20 +7,24 @@ use alloc::vec::Vec;
 use resource::{Error, Slot};
 use sel4::{FrameObjectType, ObjectBlueprint, TranslationTableObjectType};
 
+use crate::dtb;
 use crate::kernel::cap;
 use crate::res::{self, TEST};
 use crate::vspace::{self, PageSize, Rights};
 
 const MIB: usize = 1 << 20;
 
-pub fn run() {
+pub fn run(dtb: &fdt::Fdt) {
     let start = res::with(|r| r.ram_free());
     churn();
     out_of_memory();
     map_and_touch(0x20_0000_0000, 64 * MIB, PageSize::Large);
     map_and_touch(0x30_0000_0000, 4 * MIB, PageSize::Small);
-    frame_paddr();
-    ioports_and_irqs();
+    // PL031 RTC: present on QEMU virt and VirtualBox ARM, and not claimed by the kernel (the
+    // PL011 is, while kernel printing is on).
+    let rtc = dtb::device(dtb, "arm,pl031").expect("no PL031 in DTB");
+    frame_paddr(rtc.paddr);
+    mmio_and_irq(&rtc);
     let end = res::with(|r| r.ram_free());
     assert_eq!(start, end, "self-test leaked {} bytes", start - end);
     heap();
@@ -34,8 +38,8 @@ fn churn() {
         ObjectBlueprint::Endpoint,
         ObjectBlueprint::Notification,
         ObjectBlueprint::CNode { size_bits: 4 },
-        FrameObjectType::_4k.blueprint(),
-        TranslationTableObjectType::PageTable.blueprint(),
+        FrameObjectType::GRANULE.blueprint(),
+        TranslationTableObjectType::PT.blueprint(),
     ];
     let before = res::with(|r| r.ram_free());
     for _ in 0..10_000 {
@@ -59,7 +63,7 @@ fn churn() {
 
 /// A pool limit and real exhaustion both come back as `OutOfMemory`, never a panic.
 fn out_of_memory() {
-    let frame = FrameObjectType::_4k.blueprint();
+    let frame = FrameObjectType::GRANULE.blueprint();
     res::with(|r| {
         r.set_limit(TEST, 64 << 10);
         let mut n = 0;
@@ -104,15 +108,14 @@ fn map_and_touch(vaddr: usize, len: usize, size: PageSize) {
 }
 
 /// The allocator's physical address for a frame matches the kernel's, for RAM and for a device
-/// frame requested at a fixed address (the VGA text buffer, present on QEMU and VirtualBox).
-fn frame_paddr() {
-    const VGA: u64 = 0xb8000;
-    let frame = FrameObjectType::_4k.blueprint();
+/// frame requested at a fixed address.
+fn frame_paddr(device_paddr: u64) {
+    let frame = FrameObjectType::GRANULE.blueprint();
     let ram_before = res::with(|r| r.ram_free());
     for device in [false, true] {
         let slot = res::with(|r| {
             if device {
-                r.alloc_device(TEST, frame, VGA)
+                r.alloc_device(TEST, frame, device_paddr)
             } else {
                 r.alloc(TEST, frame)
             }
@@ -124,46 +127,44 @@ fn frame_paddr() {
         let ours = res::with(|r| r.paddr(slot)).expect("paddr");
         assert_eq!(kernel as u64, ours);
         if device {
-            assert_eq!(ours, VGA);
+            assert_eq!(ours, device_paddr);
         }
         res::with(|r| r.free(slot)).expect("free");
     }
     assert_eq!(res::with(|r| r.ram_free()), ram_before);
-    log::info!("frame paddr matches kernel (RAM and device frame at {VGA:#x})");
+    log::info!("frame paddr matches kernel (RAM and device frame at {device_paddr:#x})");
 }
 
-fn ioports_and_irqs() {
-    const COM1: u16 = 0x3f8;
-    const SCRATCH: u16 = COM1 + 7;
-    let port = res::ioport(COM1, COM1 + 7).expect("COM1 ports");
-    port.out8(SCRATCH, 0xa5).expect("write scratch");
-    assert_eq!(
-        port.in8(SCRATCH),
-        Ok(0xa5),
-        "UART scratch register must read back"
-    );
-    assert!(
-        res::ioport(COM1, COM1).is_err(),
-        "overlapping range must be refused"
-    );
-    assert!(
-        port.in8(0x60).is_err(),
-        "port outside the cap must be refused"
-    );
+/// Maps the RTC's registers uncached, checks its PrimeCell ID, and takes its IRQ (only once).
+fn mmio_and_irq(rtc: &dtb::Device) {
+    const VADDR: usize = 0x40_0000_0000;
+    let frame = FrameObjectType::GRANULE.blueprint();
+    let vspace = sel4::init_thread::slot::VSPACE.cap();
+    res::with(|r| {
+        let slot = r.alloc_device(TEST, frame, rtc.paddr)?;
+        vspace::map(r, TEST, vspace, slot, VADDR, Rights::Device)
+    })
+    .expect("map RTC");
+    // SAFETY: VADDR maps the RTC's 4 KiB register frame; reads have no side effects.
+    let reg = |off: usize| unsafe { core::ptr::read_volatile((VADDR + off) as *const u32) } & 0xff;
+    let periph = [0xfe0, 0xfe4].map(reg);
+    let cell = [0xff0, 0xff4, 0xff8, 0xffc].map(reg);
+    assert_eq!(periph, [0x31, 0x10], "PL031 peripheral ID");
+    assert_eq!(cell, [0x0d, 0xf0, 0x05, 0xb1], "PrimeCell ID");
+    // SAFETY: as above; RTCDR is the current time in seconds.
+    let now = unsafe { core::ptr::read_volatile(VADDR as *const u32) };
 
-    // 32-bit access: vendor ID of PCI host bridge 00:00.0 through config mechanism #1.
-    let pci = res::ioport(0xcf8, 0xcff).expect("PCI config ports");
-    pci.out32(0xcf8, 0x8000_0000).expect("select 00:00.0");
-    let id = pci.in32(0xcfc).expect("read vendor/device");
-    assert_ne!(id & 0xffff, 0xffff, "no PCI host bridge answered");
-
-    let ioapic = res::irq_ioapic(0, 4, false, false, 4).expect("IOAPIC IRQ");
-    let msi = res::irq_msi(0, 3, 0, 0, 20).expect("MSI IRQ");
-    for slot in [port.slot, pci.slot, ioapic, msi] {
-        res::delete(slot).expect("delete");
-    }
+    let spi = rtc.irq.expect("PL031 without interrupt");
+    let irq = res::irq(spi, false).expect("IRQ cap");
+    assert!(
+        res::irq(spi, false).is_err(),
+        "second cap for one IRQ must be refused"
+    );
+    res::delete(irq).expect("delete");
+    res::with(|r| r.free_owner(TEST)).expect("free_owner");
     log::info!(
-        "io ports: 8/32-bit ok, PCI 00:00.0 id {id:#010x}, overlap refused; IOAPIC and MSI IRQ caps ok"
+        "mmio: PL031 at {:#x} id ok, RTC {now} s; IRQ {spi} cap ok, duplicate refused",
+        rtc.paddr
     );
 }
 

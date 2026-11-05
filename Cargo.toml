@@ -9,6 +9,7 @@ sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
 sel4-root-task = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
 dlmalloc = { version = "0.2.14", default-features = false }
 log = { version = "0.4.35", default-features = false }
+fdt = "0.1.5"
 # Our own crates (not counted as dependencies).
 resource = { path = "crates/resource" }
 

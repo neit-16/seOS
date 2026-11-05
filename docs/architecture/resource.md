@@ -19,7 +19,6 @@
 | Limitation | Effect | When to address |
 |---|---|---|
 | Buddy halves are never merged | Churning many small objects fragments large untypeds | When large allocations start to fail: revoke the parent once both halves are free (`shortcut:` in `lib.rs`) |
-| seL4 on x86_64 does not set NX on user pages | `R`/`RW` pages are still executable in hardware. `Rights` only stops us *requesting* writable+executable pages | Needs a maintainer decision (security); fixing it may mean changing the kernel, which the project rules forbid |
 | Root CNode fixed at 2^14 slots | About 16,000 caps in `init` at most | earlier+: two-level CSpace once the number of processes grows |
 
 ## `init` CSpace layout
@@ -28,10 +27,10 @@ The root CNode has 2^14 = 16,384 slots (`KernelRootCNodeSizeBits` in `kernel/con
 
 | Slots | Contents |
 |---|---|
-| 0 … ~20 | seL4 initial caps (TCB, CNode, VSpace, IRQ/IOPort control, …) |
+| 0 … ~20 | seL4 initial caps (TCB, CNode, VSpace, IRQ control, ASID control, …) |
 | `bootinfo.user_image_frames` range | Frames of the `init` image |
 | `bootinfo.untyped` range | Root untypeds: managed by the allocator, split as needed |
-| `bootinfo.empty` range | Free slots: handed out for objects, untyped pieces, I/O port and IRQ caps |
+| `bootinfo.empty` range | Free slots: handed out for objects, untyped pieces and IRQ handler caps |
 
 ## `init` VSpace layout
 
@@ -39,15 +38,17 @@ The root CNode has 2^14 = 16,384 slots (`KernelRootCNodeSizeBits` in `kernel/con
 |---|---|
 | `0x20_0000` | `init` image (code, data, `.bss`) loaded by seL4 |
 | `0x10_0000_0000` (64 MiB reserved) | Heap: dlmalloc. Maps 256 KiB on first use, grows in 4 KiB pages, and returns frames when dlmalloc trims its free tail |
-| `0x20_0000_0000`, `0x30_0000_0000` | Self-test only (mapped, then freed) |
+| `0x20_0000_0000`, `0x30_0000_0000`, `0x40_0000_0000` | Self-test only (RAM, and the PL031 RTC's registers; mapped, then freed) |
 
-Missing paging structures are created automatically in the order PT → PD → PDPT (`vspace::map`). They belong to the same owner as the frame, so they are freed together.
+Missing page tables are created automatically: when `frame_map` reports a missing level, `vspace::map` maps a new `PT`, which the kernel puts at the highest missing level, and retries. They belong to the same owner as the frame, so they are freed together.
+
+`Rights` has no read-write-execute variant, and pages without X are mapped `ExecuteNever`, so W^X is enforced by the CPU. `Rights::Device` maps MMIO registers uncached and never executable.
 
 ## `init` RAM (release build, after the self-test)
 
 | Part | Size |
 |---|---|
-| Image (code + `.bss`, including the 512 KiB `Meta` array and the 64 KiB heap frame table) | ~ 690 KiB |
+| Image (code + `.bss`, including the 512 KiB `Meta` array and the 64 KiB heap frame table) | ~ 708 KiB |
 | Root CNode (16,384 × 32 B) | 512 KiB |
 | Allocated (64 KiB heap + page tables) | 80 KiB |
-| **Total (`init_ram_bytes`)** | **1.26 MiB** (budget 2 MiB) |
+| **Total (`init_ram_bytes`)** | **1.27 MiB** (budget 2 MiB; aarch64) |

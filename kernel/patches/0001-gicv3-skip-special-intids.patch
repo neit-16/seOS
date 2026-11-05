@@ -1,0 +1,15 @@
+diff --git a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
+index 1d9d09c..6e1a6d1 100644
+--- a/src/arch/arm/machine/gic_v3.c
++++ b/src/arch/arm/machine/gic_v3.c
+@@ -172,6 +172,10 @@ BOOT_CODE static void dist_init(void)
+     type = gic_dist->typer;
+ 
+     nr_lines = GIC_REG_WIDTH * ((type & GICD_TYPE_LINESNR) + 1);
++    /* INTIDs 1020-1023 are special and have no configuration registers. */
++    if (nr_lines > 1020) {
++        nr_lines = 1020;
++    }
+ 
+     /* Assume level-triggered */
+     for (i = SPI_START; i < nr_lines; i += 16) {

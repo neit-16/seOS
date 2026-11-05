@@ -9,10 +9,31 @@ use std::{env, fs, thread};
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-const SEL4_URL: &str = "https://github.com/seL4/seL4";
-const SEL4_TAG: &str = "17.0.0";
-const SEL4_COMMIT: &str = "62e345c240a15671484530b4e6e069ce266c28d7";
-const TARGET: &str = "x86_64-sel4-roottask";
+struct Repo {
+    dir: &'static str,
+    url: &'static str,
+    commit: &'static str,
+}
+
+/// seL4 17.0.0, plus kernel/patches (ADR-17).
+const SEL4: Repo = Repo {
+    dir: "kernel/seL4",
+    url: "https://github.com/seL4/seL4",
+    commit: "62e345c240a15671484530b4e6e069ce266c28d7",
+};
+/// elfloader and CMake helpers; master at the 17.0.0 release.
+const SEL4_TOOLS: Repo = Repo {
+    dir: "kernel/seL4_tools",
+    url: "https://github.com/seL4/seL4_tools",
+    commit: "6493e0c6fab360eb81a8115a49c9ca7bc280c48a",
+};
+/// Only libcpio, which the elfloader links against.
+const UTIL_LIBS: Repo = Repo {
+    dir: "kernel/util_libs",
+    url: "https://github.com/seL4/util_libs",
+    commit: "ef49a397b7044fc38b609a99a8c6265a97913b8e",
+};
+const TARGET: &str = "aarch64-sel4-roottask";
 const PY_DEPS: &[&str] = &[
     "jinja2",
     "lxml",
@@ -24,13 +45,14 @@ const PY_DEPS: &[&str] = &[
     "pyelftools",
     "six",
     "future",
+    "libarchive-c",
 ];
+/// Must match `QEMU_MEMORY` in kernel/config.cmake: the kernel's memory map comes from that DTB.
 const QEMU_MEM_MIB: usize = 256;
-// CPU model shared with VirtualBox-class hosts; flags from rust-sel4's x86_64 CI.
-const QEMU_CPU: &str =
-    "Nehalem,-vme,+pdpe1gb,-xsave,-xsaveopt,-xsavec,-fsgsbase,-invpcid,+syscall,+lm,enforce";
-// TCG emulation on non-x86 hosts is slow; KVM boots in a few seconds.
-const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const VM: &str = "sel4-os";
+const DISK_SECTORS: u64 = 64 << 11; // 64 MiB
+const ESP_FIRST: u64 = 2048; // 1 MiB aligned
 
 /// MVP budgets from the project plan.
 const BUDGETS: &[(&str, u64)] = &[
@@ -43,9 +65,21 @@ const BUDGETS: &[(&str, u64)] = &[
     ("deps", 20),
 ];
 
-struct Image {
-    kernel32: PathBuf,
-    init: PathBuf,
+#[derive(Clone, Copy, PartialEq)]
+enum Platform {
+    /// QEMU `virt` with the DTB QEMU dumps; booted directly with `-kernel`.
+    Qemu,
+    /// VirtualBox ARMv8Virtual with kernel/vbox-arm.dts; booted by UEFI from disk (ADR-16).
+    Vbox,
+}
+
+impl Platform {
+    fn name(self) -> &'static str {
+        match self {
+            Platform::Qemu => "qemu",
+            Platform::Vbox => "vbox",
+        }
+    }
 }
 
 enum Step<'a> {
@@ -58,18 +92,25 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let release = flag("--release");
-    let result = match args.first().map(String::as_str) {
-        Some("build") => build(release).map(drop),
-        Some("run") => build(release).and_then(|image| sh(&mut qemu(&image))),
+    let platform = match args.iter().skip_while(|a| *a != "--platform").nth(1) {
+        Some(p) if p == "vbox" => Ok(Platform::Vbox),
+        Some(p) if p != "qemu" => Err(format!("unknown platform {p:?} (qemu or vbox)")),
+        _ => Ok(Platform::Qemu),
+    };
+    let result = platform.and_then(|platform| match args.first().map(String::as_str) {
+        Some("build") => build(platform, release).map(drop),
+        Some("run") if platform == Platform::Vbox => vbox_run(release, None),
+        Some("run") => build(platform, release).and_then(|loader| sh(&mut qemu(&loader))),
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
         Some("budget") => budget(flag("--save")),
         Some("bench") => bench(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20)),
-        Some("iso") => iso().map(drop),
+        Some("image") => image(release).map(|disk| println!("{}", disk.display())),
         Some("vbox-create") => vbox_create(),
+        Some("vbox-test") => vbox_test(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
-        _ => Err("usage: cargo xtask <build|run|test [--verbose]|check|budget [--save]|bench [runs]|iso|vbox-create|clean> [--release]".into()),
-    };
+        _ => Err("usage: cargo xtask <build|run|test [--verbose]|check|budget [--save]|bench [runs]|image|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release]".into()),
+    });
     if let Err(e) = result {
         eprintln!("xtask: {e}");
         std::process::exit(1);
@@ -93,6 +134,13 @@ fn sh(cmd: &mut Command) -> Result {
         .ok_or_else(|| format!("{:?} failed: {status}", cmd.get_program()))
 }
 
+fn stdout(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 fn has_tool(name: &str) -> bool {
     Command::new(name)
         .arg("--version")
@@ -102,91 +150,170 @@ fn has_tool(name: &str) -> bool {
         .is_ok()
 }
 
-fn build(release: bool) -> Result<Image> {
-    let kernel32 = build_kernel()?;
-    let init = build_init(release)?;
-    Ok(Image { kernel32, init })
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir);
+    cmd
+}
+
+/// Clones `repo` at its pinned commit if missing, and refuses any other commit.
+fn fetch(repo: &Repo) -> Result<PathBuf> {
+    let dir = root().join(repo.dir);
+    if !dir.exists() {
+        sh(Command::new("git")
+            .args(["clone", "-q", repo.url])
+            .arg(&dir))?;
+        sh(git(&dir).args(["checkout", "-q", repo.commit]))?;
+    }
+    let head = stdout(git(&dir).args(["rev-parse", "HEAD"]))?;
+    if head != repo.commit {
+        return Err(format!(
+            "{} is at {head}, expected {}; delete it to refetch",
+            repo.dir, repo.commit
+        ));
+    }
+    Ok(dir)
+}
+
+/// Applies kernel/patches (ADR-17) to a clean seL4 checkout, or checks they are exactly what is applied.
+fn patch_kernel(src: &Path) -> Result {
+    let mut patches: Vec<PathBuf> = fs::read_dir(root().join("kernel/patches"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "patch"))
+        .collect();
+    patches.sort();
+    let quiet_diff = |cmd: &mut Command| {
+        cmd.args(["diff", "--quiet"])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if quiet_diff(&mut git(src)) {
+        // One at a time: later patches touch lines next to earlier ones.
+        return patches
+            .iter()
+            .try_for_each(|p| sh(git(src).arg("apply").arg(p)));
+    }
+    // Already patched? Build the expected tree in a scratch index and compare the checkout with it.
+    let index = root().join("target/kernel-expected.index");
+    fs::create_dir_all(root().join("target")).map_err(|e| e.to_string())?;
+    let scratch = || {
+        let mut cmd = git(src);
+        cmd.env("GIT_INDEX_FILE", &index);
+        cmd
+    };
+    sh(scratch().args(["read-tree", "HEAD"]))?;
+    for p in &patches {
+        sh(scratch().args(["apply", "--cached"]).arg(p))?;
+    }
+    if quiet_diff(&mut scratch()) {
+        Ok(())
+    } else {
+        Err("kernel/seL4 has changes other than kernel/patches; delete it to refetch".into())
+    }
 }
 
 fn kernel_install() -> PathBuf {
     root().join("target/kernel/install")
 }
 
-/// Fetches the pinned seL4 source, then configures and builds it with `kernel/config.cmake`.
-fn build_kernel() -> Result<PathBuf> {
+/// PATH for the kernel build: the Python venv with seL4's build dependencies, and GNU cpio
+/// (the elfloader archive needs `cpio --append`, which macOS's bsdcpio lacks).
+fn build_path() -> Result<String> {
     let root = root();
-    let src = root.join("kernel/seL4");
-    if !src.exists() {
-        sh(Command::new("git")
-            .args(["clone", "--depth", "1", "--branch", SEL4_TAG, SEL4_URL])
-            .arg(&src))?;
-    }
-    let head = Command::new("git")
-        .arg("-C")
-        .arg(&src)
-        .args(["rev-parse", "HEAD"])
-        .output();
-    let head = head
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
-    if head != SEL4_COMMIT {
-        return Err(format!(
-            "kernel/seL4 is at {head}, expected {SEL4_TAG} ({SEL4_COMMIT}); delete it to refetch"
-        ));
-    }
-
     let venv = root.join(".venv");
-    if !venv.join("bin/python").exists() {
-        sh(Command::new("python3").args(["-m", "venv"]).arg(&venv))?;
+    let stamp = venv.join("xtask-deps.txt");
+    if fs::read_to_string(&stamp).ok().as_deref() != Some(&PY_DEPS.join(" ")) {
+        if !venv.join("bin/python").exists() {
+            sh(Command::new("python3").args(["-m", "venv"]).arg(&venv))?;
+        }
         sh(Command::new(venv.join("bin/pip"))
             .args(["install", "-q"])
             .args(PY_DEPS))?;
+        fs::write(&stamp, PY_DEPS.join(" ")).map_err(|e| e.to_string())?;
     }
-    let path = format!(
-        "{}:{}",
-        venv.join("bin").display(),
-        env::var("PATH").unwrap_or_default()
+    let mut dirs = vec![venv.join("bin")];
+    dirs.extend(
+        ["/opt/homebrew/opt/cpio/bin", "/usr/local/opt/cpio/bin"]
+            .map(PathBuf::from)
+            .into_iter()
+            .filter(|d| d.exists()),
     );
+    let path = env::join_paths(
+        dirs.into_iter()
+            .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+    )
+    .map_err(|e| e.to_string())?;
+    let path = path.to_string_lossy().into_owned();
+    let cpio = stdout(Command::new("cpio").arg("--version").env("PATH", &path));
+    if !cpio.is_ok_and(|v| v.contains("GNU")) {
+        return Err("GNU cpio is required (macOS: brew install cpio)".into());
+    }
+    Ok(path)
+}
 
-    let prefix = ["x86_64-linux-gnu-", "x86_64-elf-"]
+fn cross_prefix() -> Result<&'static str> {
+    // linux-gnu first: the EFI elfloader links as a shared object.
+    ["aarch64-linux-gnu-", "aarch64-elf-"]
         .into_iter()
         .find(|p| has_tool(&format!("{p}gcc")))
-        .ok_or("no x86_64 cross compiler (x86_64-linux-gnu-gcc or x86_64-elf-gcc) in PATH")?;
+        .ok_or_else(|| {
+            "no aarch64 cross compiler (aarch64-linux-gnu-gcc or aarch64-elf-gcc) in PATH".into()
+        })
+}
 
-    let config = root.join("kernel/config.cmake");
-    let build = root.join("target/kernel/build");
+/// Configures (when an input changed) and builds `target` of the CMake project `src`.
+fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Result {
+    let root = root();
+    let path = build_path()?;
+    let mut inputs = vec![
+        root.join("kernel/config.cmake"),
+        root.join("kernel/CMakeLists.txt"),
+        root.join("kernel/vbox-arm.dts"),
+    ];
+    inputs.extend(
+        fs::read_dir(root.join("kernel/patches"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path()),
+    );
     let ninja_file = build.join("build.ninja");
-    // `cmake -C` only seeds the cache, so a changed config needs a fresh build directory.
-    if !ninja_file.exists() || mtime(&config) > mtime(&ninja_file) {
-        let _ = fs::remove_dir_all(&build);
+    // `cmake -C` only seeds the cache, so a changed input needs a fresh build directory.
+    if !ninja_file.exists() || inputs.iter().any(|i| mtime(i) > mtime(&ninja_file)) {
+        let _ = fs::remove_dir_all(build);
         sh(Command::new("cmake")
             .env("PATH", &path)
             .args(["-G", "Ninja", "-C"])
-            .arg(&config)
+            .arg(root.join("kernel/config.cmake"))
             .arg("-S")
-            .arg(&src)
+            .arg(src)
             .arg("-B")
-            .arg(&build)
-            .arg(format!("-DCROSS_COMPILER_PREFIX={prefix}"))
-            .arg(format!(
-                "-DCMAKE_INSTALL_PREFIX={}",
-                kernel_install().display()
-            )))?;
+            .arg(build)
+            .arg(format!("-DCROSS_COMPILER_PREFIX={}", cross_prefix()?))
+            .args(defs)
+            .stdout(Stdio::null()))?;
     }
     sh(Command::new("ninja")
         .env("PATH", &path)
         .arg("-C")
-        .arg(&build)
-        .arg("install")
-        .stdout(Stdio::null()))?;
+        .arg(build)
+        .arg(target)
+        .stdout(Stdio::null()))
+}
 
-    // QEMU's -kernel multiboot loader only accepts 32-bit ELF.
-    let kernel32 = root.join("target/kernel/kernel32.elf");
-    sh(Command::new(format!("{prefix}objcopy"))
-        .args(["-O", "elf32-i386"])
-        .arg(kernel_install().join("bin/kernel.elf"))
-        .arg(&kernel32))?;
-    Ok(kernel32)
+/// Builds and installs the standalone kernel: libsel4 and its config for the Rust crates.
+fn build_libsel4() -> Result {
+    let src = fetch(&SEL4)?;
+    patch_kernel(&src)?;
+    let prefix = format!("-DCMAKE_INSTALL_PREFIX={}", kernel_install().display());
+    cmake_ninja(
+        &src,
+        &root().join("target/kernel/build"),
+        &[prefix],
+        "install",
+    )
 }
 
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -232,38 +359,76 @@ fn build_init(release: bool) -> Result<PathBuf> {
         .join("init.elf"))
 }
 
-fn kvm() -> bool {
-    cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") && Path::new("/dev/kvm").exists()
+/// Builds kernel, init and the elfloader image that carries both (ADR-15); returns the image.
+fn build(platform: Platform, release: bool) -> Result<PathBuf> {
+    build_libsel4()?;
+    let init = build_init(release)?;
+    boot_image(platform, &init)
 }
 
-fn qemu(image: &Image) -> Command {
-    let mut cmd = Command::new("qemu-system-x86_64");
+fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
+    let root = root();
+    fetch(&SEL4_TOOLS)?;
+    fetch(&UTIL_LIBS)?;
+    let dir = root.join("target").join(platform.name());
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // A fixed path, so a different init needs no reconfigure. Not fs::copy: on macOS it keeps the
+    // source's mtime, and ninja would then miss a switch back to an older init.
+    let rootserver = dir.join("rootserver.elf");
+    fs::read(init)
+        .and_then(|elf| fs::write(&rootserver, elf))
+        .map_err(|e| format!("{}: {e}", init.display()))?;
+    let mut defs = vec![format!("-DROOTSERVER={}", rootserver.display())];
+    if platform == Platform::Vbox {
+        defs.push(format!(
+            "-DKernelCustomDTS={}",
+            root.join("kernel/vbox-arm.dts").display()
+        ));
+        defs.push("-DElfloaderImage=efi".into());
+    }
+    let build = dir.join("boot");
+    cmake_ninja(&root.join("kernel"), &build, &defs, "elfloader")?;
+    Ok(build.join("elfloader/elfloader"))
+}
+
+/// Hardware acceleration for an aarch64 guest on this host, if any.
+fn accel() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("hvf")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && Path::new("/dev/kvm").exists()
+    {
+        Some("kvm")
+    } else {
+        None
+    }
+}
+
+fn qemu(loader: &Path) -> Command {
+    let mut cmd = Command::new("qemu-system-aarch64");
     cmd.args([
         "-machine",
-        "q35",
-        "-cpu",
-        QEMU_CPU,
+        "virt,gic-version=3",
         "-m",
         &format!("{QEMU_MEM_MIB}M"),
     ])
     .args(["-nographic", "-serial", "mon:stdio", "-kernel"])
-    .arg(&image.kernel32)
-    .arg("-initrd")
-    .arg(&image.init);
-    if kvm() {
-        cmd.args(["-accel", "kvm"]);
-    }
+    .arg(loader);
+    match accel() {
+        Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
+        None => cmd.args(["-cpu", "cortex-a72"]),
+    };
     cmd
 }
 
-/// Boots the image, runs `steps` against the serial console and returns everything printed.
-fn boot(image: &Image, steps: &[Step]) -> Result<String> {
-    let mut child = qemu(image)
+/// Boots the image on QEMU, runs `steps` against the serial console and returns everything printed.
+fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
+    let mut child = qemu(loader)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("qemu-system-x86_64: {e}"))?;
+        .map_err(|e| format!("qemu-system-aarch64: {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -305,17 +470,13 @@ fn boot(image: &Image, steps: &[Step]) -> Result<String> {
     }
     let _ = child.kill();
     let _ = child.wait();
-    match result {
-        Ok(()) => Ok(out),
-        Err(e) => {
-            let tail: Vec<&str> = out.lines().rev().take(30).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            Err(format!(
-                "{e}\n--- last serial output ---\n{}",
-                tail.join("\n")
-            ))
-        }
-    }
+    result.map(|()| out.clone()).map_err(|e| with_tail(e, &out))
+}
+
+fn with_tail(e: String, out: &str) -> String {
+    let tail: Vec<&str> = out.lines().rev().take(30).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    format!("{e}\n--- last serial output ---\n{}", tail.join("\n"))
 }
 
 fn metrics(out: &str) -> Vec<(String, u64)> {
@@ -326,10 +487,10 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 }
 
 fn test(verbose: bool) -> Result {
-    let image = build(false)?;
+    let loader = build(Platform::Qemu, false)?;
     let start = Instant::now();
     let out = boot(
-        &image,
+        &loader,
         &[
             Step::Expect("Hello from Rust root task"),
             Step::Expect("RESOURCE SELFTEST: PASS"),
@@ -346,10 +507,9 @@ fn test(verbose: bool) -> Result {
     sh(cargo_sel4("build")
         .args(["--features", "panic-test", "--target-dir"])
         .arg(&dir))?;
-    let init = dir.join(TARGET).join("debug/init.elf");
-    let panicking = Image { init, ..image };
+    let loader = boot_image(Platform::Qemu, &dir.join(TARGET).join("debug/init.elf"))?;
     boot(
-        &panicking,
+        &loader,
         &[
             Step::Expect("panicked at servers/init/src/main.rs"),
             Step::Expect("panic-test requested"),
@@ -361,7 +521,7 @@ fn test(verbose: bool) -> Result {
 
 /// Definition of Done code checks.
 fn check() -> Result {
-    build_kernel()?; // libsel4 headers are needed to type-check the OS crates
+    build_libsel4()?; // libsel4 headers are needed to type-check the OS crates
     sh(cargo().args(["fmt", "--all", "--check"]))?;
     sh(cargo().args(["clippy", "--", "-D", "warnings"]))?; // host crates (default-members)
     sh(cargo_sel4("clippy").args(["--", "-D", "warnings"]))?;
@@ -369,8 +529,8 @@ fn check() -> Result {
 }
 
 fn budget(save: bool) -> Result {
-    let image = build(true)?;
-    let out = boot(&image, &[Step::Expect("INIT READY")])?;
+    let loader = build(Platform::Qemu, true)?;
+    let out = boot(&loader, &[Step::Expect("INIT READY")])?;
     let metrics = metrics(&out);
     let metric = |name: &str| {
         metrics
@@ -385,13 +545,13 @@ fn budget(save: bool) -> Result {
             .map(|m| m.len())
             .map_err(|e| format!("{}: {e}", p.display()))
     };
-    let init = size(&image.init)?;
     let values = [
-        ("init_bytes", init),
         (
-            "image_bytes",
-            size(&kernel_install().join("bin/kernel.elf"))? + init,
+            "init_bytes",
+            size(&root().join("target/qemu/rootserver.elf"))?,
         ),
+        // The elfloader image carries kernel, DTB and init.
+        ("image_bytes", size(&loader)?),
         (
             "ram_used_bytes",
             ((QEMU_MEM_MIB as u64) << 20).saturating_sub(free),
@@ -543,15 +703,15 @@ fn json_get(json: &str, key: &str) -> Option<u64> {
 }
 
 fn bench(runs: usize) -> Result {
-    if !kvm() {
+    if accel().is_none() {
         println!(
-            "WARNING: no KVM (QEMU TCG emulation): timings are NOT valid and are not compared to budgets."
+            "WARNING: no HVF/KVM (QEMU TCG emulation): timings are NOT valid and are not compared to budgets."
         );
     }
-    let image = build(true)?;
+    let loader = build(Platform::Qemu, true)?;
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
-        let out = boot(&image, &[Step::Expect("INIT READY")])?;
+        let out = boot(&loader, &[Step::Expect("INIT READY")])?;
         for (k, v) in metrics(&out)
             .into_iter()
             .filter(|(k, _)| k.ends_with("_us"))
@@ -577,105 +737,249 @@ fn bench(runs: usize) -> Result {
     fs::write(root().join("target/bench.json"), to_json(&medians)).map_err(|e| e.to_string())
 }
 
-/// Bootable BIOS ISO for VirtualBox: GRUB2 loads the 64-bit kernel and init via multiboot2.
-fn iso() -> Result<PathBuf> {
-    let mkrescue = env::var("GRUB_MKRESCUE").unwrap_or_else(|_| "grub-mkrescue".into());
-    if !has_tool(&mkrescue) {
-        return Err(format!(
-            "{mkrescue} not found (needs GRUB for i386-pc and xorriso; set GRUB_MKRESCUE to override)"
-        ));
+/// CRC-32 (IEEE), as GPT requires.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
     }
-    let image = build(true)?;
-    let dir = root().join("target/iso");
-    let boot = dir.join("boot");
-    fs::create_dir_all(boot.join("grub")).map_err(|e| e.to_string())?;
-    let copy = |from: &Path, name: &str| {
-        fs::copy(from, boot.join(name))
-            .map(drop)
-            .map_err(|e| e.to_string())
-    };
-    copy(&kernel_install().join("bin/kernel.elf"), "kernel.elf")?;
-    copy(&image.init, "init.elf")?;
-    let cfg = "set timeout=0\nset default=0\nmenuentry \"os\" {\n  multiboot2 /boot/kernel.elf\n  module2 /boot/init.elf\n  boot\n}\n";
-    fs::write(boot.join("grub/grub.cfg"), cfg).map_err(|e| e.to_string())?;
-    let iso = root().join("target/os.iso");
-    sh(Command::new(&mkrescue).arg("-o").arg(&iso).arg(&dir))?;
-    println!("{}", iso.display());
-    Ok(iso)
+    !crc
 }
 
-/// Creates the VirtualBox VM with the ADR-7 device set (run on an x86_64 host with VirtualBox 7.x).
+/// A zeroed disk of `sectors` 512-byte sectors with a GPT holding one EFI system partition
+/// over sectors `first..=last` (protective MBR, primary and backup tables).
+fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
+    // GUIDs in GPT byte order (first three fields little-endian). Fixed, so builds are reproducible.
+    const ESP_TYPE: [u8; 16] = [
+        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
+        0x3b,
+    ];
+    const DISK_ID: [u8; 16] = *b"sel4-os-disk-id!";
+    const PART_ID: [u8; 16] = *b"sel4-os-esp-id!!";
+    let mut disk = vec![0u8; (sectors * 512) as usize];
+
+    let mbr = &mut disk[446..512];
+    mbr[4] = 0xee; // protective partition covering the whole disk
+    mbr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[12..16].copy_from_slice(&((sectors - 1).min(u32::MAX as u64) as u32).to_le_bytes());
+    mbr[64..66].copy_from_slice(&[0x55, 0xaa]);
+
+    let mut entries = vec![0u8; 128 * 128];
+    entries[0..16].copy_from_slice(&ESP_TYPE);
+    entries[16..32].copy_from_slice(&PART_ID);
+    entries[32..40].copy_from_slice(&first.to_le_bytes());
+    entries[40..48].copy_from_slice(&last.to_le_bytes());
+    for (i, c) in "EFI".encode_utf16().enumerate() {
+        entries[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+    }
+    let entries_crc = crc32(&entries);
+
+    let header = |at: u64, other: u64, table: u64| {
+        let mut h = [0u8; 92];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&at.to_le_bytes());
+        h[32..40].copy_from_slice(&other.to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&(sectors - 34).to_le_bytes());
+        h[56..72].copy_from_slice(&DISK_ID);
+        h[72..80].copy_from_slice(&table.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let crc = crc32(&h);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    let mut put = |lba: u64, bytes: &[u8]| {
+        let at = (lba * 512) as usize;
+        disk[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(1, &header(1, sectors - 1, 2));
+    put(2, &entries);
+    put(sectors - 33, &entries);
+    put(sectors - 1, &header(sectors - 1, 1, sectors - 33));
+    disk
+}
+
+/// VirtualBox boot disk: GPT with an EFI system partition holding \EFI\BOOT\BOOTAA64.EFI.
+fn image(release: bool) -> Result<PathBuf> {
+    if !has_tool("mformat") {
+        return Err("mtools is required (macOS: brew install mtools)".into());
+    }
+    let loader = build(Platform::Vbox, release)?;
+    let dir = root().join("target/vbox");
+    let efi = dir.join("BOOTAA64.EFI");
+    sh(Command::new(format!("{}objcopy", cross_prefix()?))
+        .args(["-O", "binary"])
+        .arg(&loader)
+        .arg(&efi))?;
+    let disk = dir.join("disk.img");
+    let last = DISK_SECTORS - 34;
+    fs::write(&disk, gpt(DISK_SECTORS, ESP_FIRST, last)).map_err(|e| e.to_string())?;
+    let part = format!("{}@@{}", disk.display(), ESP_FIRST * 512);
+    let mtools = |tool: &str, args: &[&str]| sh(Command::new(tool).arg("-i").arg(&part).args(args));
+    let size = (last - ESP_FIRST + 1).to_string();
+    let hidden = ESP_FIRST.to_string();
+    mtools(
+        "mformat",
+        &[
+            "-F", "-v", "SEL4", "-T", &size, "-H", &hidden, "-h", "1", "-s", "63", "::",
+        ],
+    )?;
+    mtools("mmd", &["::/EFI", "::/EFI/BOOT"])?;
+    mtools(
+        "mcopy",
+        &[&efi.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
+    )?;
+    Ok(disk)
+}
+
+fn vbox(args: &[&str]) -> Result {
+    sh(Command::new("VBoxManage").args(args).stdout(Stdio::null()))
+}
+
+/// Best-effort VBoxManage call (cleanup that may have nothing to do): no output, result ignored.
+fn vbox_quiet(args: &[&str]) {
+    let _ = Command::new("VBoxManage")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn vbox_serial() -> PathBuf {
+    root().join("target/vbox/serial.log")
+}
+
+/// Creates the VirtualBox VM with the README section 6 device set. kernel/vbox-arm.dts was
+/// dumped from exactly this configuration: change both together (ADR-16).
 fn vbox_create() -> Result {
-    let iso = iso()?;
-    let name = "sel4-os";
-    let serial = root().join("target/vbox-serial.log");
-    let vbox = |args: &[&str]| sh(Command::new("VBoxManage").args(args));
+    let serial = vbox_serial().display().to_string();
     vbox(&[
         "createvm",
         "--name",
-        name,
+        VM,
+        "--platform-architecture=arm",
         "--ostype",
-        "Other_64",
+        "Other_arm64",
         "--register",
     ])?;
     vbox(&[
         "modifyvm",
-        name,
-        "--memory",
-        "256",
-        "--cpus",
-        "1",
-        "--chipset",
-        "ich9",
-        "--ioapic",
-        "on",
-        "--firmware",
-        "bios",
-        "--graphicscontroller",
-        "vmsvga",
-        "--vram",
-        "16",
-        "--nic1",
-        "nat",
-        "--nictype1",
-        "82540EM",
-        "--mouse",
-        "ps2",
-        "--audio-enabled",
-        "off",
-        "--uart1",
-        "0x3F8",
+        VM,
+        "--chipset=armv8virtual",
+        "--firmware=efi",
+        "--memory=1024",
+        "--cpus=1",
+        "--graphicscontroller=qemuramfb",
+        "--vram=16",
+        "--nic1=nat",
+        "--nic-type1=virtio",
+        "--usb-xhci=on",
+        "--mouse=usbtablet",
+        "--keyboard=usb",
+        "--audio-enabled=off",
+        "--uart1=0x3f8",
         "4",
-        "--uartmode1",
-        "file",
-        &serial.display().to_string(),
+        "--uart-mode1=file",
+        &serial,
     ])?;
     vbox(&[
         "storagectl",
-        name,
+        VM,
         "--name",
-        "SATA",
+        "NVMe",
         "--add",
-        "sata",
+        "pcie",
         "--controller",
-        "IntelAhci",
+        "NVMe",
+        "--portcount",
+        "1",
     ])?;
-    vbox(&[
+    println!("created VM {VM}; serial log: {serial}");
+    Ok(())
+}
+
+fn vm_exists() -> bool {
+    Command::new("VBoxManage")
+        .args(["showvminfo", VM])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Rebuilds the disk, (re)attaches it as the VM's NVMe disk and starts the VM.
+fn vbox_run(release: bool, kind: Option<&str>) -> Result {
+    let disk = image(release)?;
+    if !vm_exists() {
+        vbox_create()?;
+    }
+    let vdi = disk.with_extension("vdi");
+    let vdi_s = vdi.display().to_string();
+    let slot = [
         "storageattach",
-        name,
+        VM,
         "--storagectl",
-        "SATA",
+        "NVMe",
         "--port",
         "0",
         "--device",
         "0",
-        "--type",
-        "dvddrive",
-        "--medium",
-        &iso.display().to_string(),
+    ];
+    vbox_quiet(&[&slot[..], &["--medium", "none"]].concat());
+    vbox_quiet(&["closemedium", "disk", &vdi_s, "--delete"]);
+    let _ = fs::remove_file(&vdi);
+    vbox(&[
+        "convertfromraw",
+        &disk.display().to_string(),
+        &vdi_s,
+        "--format",
+        "VDI",
     ])?;
-    println!("created VM {name}; start it with: VBoxManage startvm {name} --type headless");
-    println!("serial log: {}", serial.display());
+    vbox(&[&slot[..], &["--type", "hdd", "--medium", &vdi_s]].concat())?;
+    fs::write(vbox_serial(), "").map_err(|e| e.to_string())?;
+    vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
+    println!("serial log: {}", vbox_serial().display());
+    Ok(())
+}
+
+/// Boots the VM headless and waits for init in the serial log (the VirtualBox check).
+fn vbox_test() -> Result {
+    let start = Instant::now();
+    vbox_run(false, Some("headless"))?;
+    let booted = Instant::now();
+    let result = loop {
+        let log = fs::read_to_string(vbox_serial()).unwrap_or_default();
+        if log.contains("INIT READY") {
+            break Ok(log);
+        }
+        if ["halting...", "panicked at"]
+            .iter()
+            .any(|s| log.contains(s))
+        {
+            break Err(with_tail("boot failed".into(), &log));
+        }
+        if booted.elapsed() > BOOT_TIMEOUT {
+            break Err(with_tail("timed out waiting for INIT READY".into(), &log));
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    vbox_quiet(&["controlvm", VM, "poweroff"]);
+    let log = result?;
+    for (k, v) in metrics(&log) {
+        println!("{k}={v}");
+    }
+    println!(
+        "vbox test: PASS ({:.1}s, {:.1}s from VM start)",
+        start.elapsed().as_secs_f64(),
+        booted.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -702,5 +1006,35 @@ mod tests {
         let toml = "[a]\nx = 1\n[workspace.dependencies]\n# c\nsel4 = { git = \"u\" }\n\n[profile]\ny = 2\n";
         let keys: Vec<&str> = section(toml, "[workspace.dependencies]").collect();
         assert_eq!(keys, vec!["sel4 = { git = \"u\" }"]);
+    }
+
+    #[test]
+    fn crc32_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn gpt_headers_are_consistent() {
+        let sectors = 4096;
+        let disk = gpt(sectors, 2048, sectors - 34);
+        assert_eq!(&disk[510..512], &[0x55, 0xaa]);
+        for (lba, table) in [(1, 2), (sectors - 1, sectors - 33)] {
+            let at = (lba * 512) as usize;
+            let mut h = disk[at..at + 92].to_vec();
+            assert_eq!(&h[0..8], b"EFI PART");
+            let crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
+            h[16..20].fill(0);
+            assert_eq!(crc32(&h), crc, "header CRC at LBA {lba}");
+            assert_eq!(u64::from_le_bytes(h[72..80].try_into().unwrap()), table);
+            let entries = &disk[(table * 512) as usize..(table * 512) as usize + 128 * 128];
+            assert_eq!(
+                crc32(entries),
+                u32::from_le_bytes(h[88..92].try_into().unwrap())
+            );
+            assert_eq!(
+                u64::from_le_bytes(entries[32..40].try_into().unwrap()),
+                2048
+            );
+        }
     }
 }

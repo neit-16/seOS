@@ -1,6 +1,6 @@
 # ADR-7: x86_64 with a device set shared by VirtualBox and QEMU
 
-**Status:** Partly verified: QEMU works, VirtualBox awaits spike it
+**Status:** Superseded by [ADR-7 (aarch64)](0007-aarch64-virtualbox-arm.md) (ARM). The development machine is an Apple M1, where VirtualBox runs ARM guests only; x86_64 moved to later. The x86 code stays in git history (commits `6671466`, `e76d9a4`).
 
 ## Context
 The first release must run on VirtualBox.

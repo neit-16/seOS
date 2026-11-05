@@ -1,0 +1,86 @@
+diff --git a/include/arch/arm/arch/machine/gic_v3.h b/include/arch/arm/arch/machine/gic_v3.h
+index 878cd0f..fce8c52 100644
+--- a/include/arch/arm/arch/machine/gic_v3.h
++++ b/include/arch/arm/arch/machine/gic_v3.h
+@@ -359,8 +359,10 @@ static inline void ackInterrupt(irq_t irq)
+     SYSTEM_WRITE_WORD(ICC_EOIR1_EL1, hw_irq);
+ 
+     // If the IRQ is not going to user level then we need to deactivate it too.
+-    if (unlikely(hw_irq > maxIRQ) ||
+-        intStateIRQTable[IRQT_TO_IDX(irq)] != IRQSignal) {
++    // With EOImode 0 the EOIR write above has already deactivated it.
++    if (!config_set(CONFIG_ARM_GIC_V3_COMBINED_EOI) &&
++        (unlikely(hw_irq > maxIRQ) ||
++         intStateIRQTable[IRQT_TO_IDX(irq)] != IRQSignal)) {
+         /* There needs to be an isb() to ensure completion of the system
+          * register write in ackInterrupt
+          */
+diff --git a/src/arch/arm/config.cmake b/src/arch/arm/config.cmake
+index 31e6da3..3dd394f 100644
+--- a/src/arch/arm/config.cmake
++++ b/src/arch/arm/config.cmake
+@@ -85,6 +85,16 @@ config_option(
+ 
+ config_option(KernelArmGicV3 ARM_GIC_V3_SUPPORT "Build support for GICv3" DEFAULT OFF)
+ 
++config_option(
++  KernelArmGicV3CombinedEOI ARM_GIC_V3_COMBINED_EOI
++  "Run the GICv3 CPU interface with EOImode 0: writing EOIR both drops the priority and \
++    deactivates the interrupt, and an IRQ delivered to user level stays masked in the \
++    distributor until it is acknowledged, as with GICv2. For GIC implementations without \
++    ICC_DIR_EL1, such as VirtualBox's."
++  DEFAULT OFF
++  DEPENDS "KernelArmGicV3;NOT KernelArmHypervisorSupport"
++)
++
+ if(KernelArmPASizeBits40 AND ARM_HYPERVISOR_SUPPORT)
+   config_set(KernelAarch64VspaceS2StartL1 AARCH64_VSPACE_S2_START_L1 "ON")
+ else()
+diff --git a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
+index 1d9d09c..a607bc2 100644
+--- a/src/arch/arm/machine/gic_v3.c
++++ b/src/arch/arm/machine/gic_v3.c
+@@ -347,7 +347,11 @@ BOOT_CODE static void cpu_iface_init(void)
+ 
+     /* EOI drops priority of the interrupt, deactivation happens separately: ICC_CTLR_EL1 */
+     SYSTEM_READ_WORD(ICC_CTLR_EL1, icc_ctlr);
+-    icc_ctlr |= GICC_CTLR_EL1_EOImode_drop;
++    if (config_set(CONFIG_ARM_GIC_V3_COMBINED_EOI)) {
++        icc_ctlr &= ~GICC_CTLR_EL1_EOImode_drop;
++    } else {
++        icc_ctlr |= GICC_CTLR_EL1_EOImode_drop;
++    }
+     SYSTEM_WRITE_WORD(ICC_CTLR_EL1, icc_ctlr);
+ 
+     /* Enable Group1 interrupts: ICC_IGRPEN1_EL1 */
+diff --git a/src/object/interrupt.c b/src/object/interrupt.c
+index a65d5f3..39204b4 100644
+--- a/src/object/interrupt.c
++++ b/src/object/interrupt.c
+@@ -145,7 +145,7 @@ void invokeIRQHandler_AckIRQ(irq_t irq)
+ 
+ #if defined ENABLE_SMP_SUPPORT && defined CONFIG_ARCH_ARM
+     if (IRQ_IS_PPI(irq) && IRQT_TO_CORE(irq) != getCurrentCPUIndex()) {
+-#ifdef CONFIG_ARM_GIC_V3_SUPPORT
++#if defined(CONFIG_ARM_GIC_V3_SUPPORT) && !defined(CONFIG_ARM_GIC_V3_COMBINED_EOI)
+         /* According to the GICv3 spec, SPIs can be deactivated from any PE,
+          * but SGIs and PPIs must be deactivated from their target PE.
+          */
+@@ -156,7 +156,7 @@ void invokeIRQHandler_AckIRQ(irq_t irq)
+         return;
+     }
+ #endif
+-    if (config_set(CONFIG_ARM_GIC_V3_SUPPORT)) {
++    if (config_set(CONFIG_ARM_GIC_V3_SUPPORT) && !config_set(CONFIG_ARM_GIC_V3_COMBINED_EOI)) {
+         deactivateInterrupt(irq);
+     } else {
+         maskInterrupt(false, irq);
+@@ -229,7 +229,7 @@ void handleInterrupt(irq_t irq)
+ #endif
+         }
+ #ifndef CONFIG_ARCH_RISCV
+-        if (!config_set(CONFIG_ARM_GIC_V3_SUPPORT)) {
++        if (!config_set(CONFIG_ARM_GIC_V3_SUPPORT) || config_set(CONFIG_ARM_GIC_V3_COMBINED_EOI)) {
+             maskInterrupt(true, irq);
+         }
+ #endif

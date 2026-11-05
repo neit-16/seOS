@@ -1,6 +1,6 @@
 # ADR-15: Development boot path and build toolchain
 
-**Status:** Verified.
+**Status:** Superseded by [ADR-15 (aarch64 boot)](0015-boot-elfloader.md) (ARM), together with ADR-7.
 
 ## Context
 The development machine is an Apple M1 without GRUB. QEMU's multiboot loader only accepts ELF32.

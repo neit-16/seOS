@@ -11,7 +11,7 @@ use sel4::FrameObjectType;
 use sel4::init_thread::slot::VSPACE;
 
 use crate::res::{self, ROOT};
-use crate::vspace::{self, PageSize, Rights};
+use crate::vspace::{self, Rights};
 
 const BASE: usize = 0x10_0000_0000;
 const MAX: usize = 64 << 20;
@@ -38,8 +38,8 @@ unsafe impl Send for Frames {}
 impl Frames {
     fn map_page(&self, vaddr: usize) -> Result<(), resource::Error> {
         let slot = res::with(|r| {
-            let f = r.alloc(ROOT, FrameObjectType::_4k.blueprint())?;
-            match vspace::map(r, ROOT, VSPACE.cap(), f, PageSize::Small, vaddr, Rights::RW) {
+            let f = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            match vspace::map(r, ROOT, VSPACE.cap(), f, vaddr, Rights::RW) {
                 Ok(()) => Ok(f),
                 Err(e) => r.free(f).and(Err(e)),
             }

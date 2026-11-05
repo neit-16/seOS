@@ -1,0 +1,83 @@
+diff --git a/include/arch/arm/arch/machine/gic_v3.h b/include/arch/arm/arch/machine/gic_v3.h
+index 878cd0f..c40d51a 100644
+--- a/include/arch/arm/arch/machine/gic_v3.h
++++ b/include/arch/arm/arch/machine/gic_v3.h
+@@ -359,8 +359,7 @@ static inline void ackInterrupt(irq_t irq)
+     SYSTEM_WRITE_WORD(ICC_EOIR1_EL1, hw_irq);
+ 
+     // If the IRQ is not going to user level then we need to deactivate it too.
+-    if (unlikely(hw_irq > maxIRQ) ||
+-        intStateIRQTable[IRQT_TO_IDX(irq)] != IRQSignal) {
++    if (0) { /* SPIKE */
+         /* There needs to be an isb() to ensure completion of the system
+          * register write in ackInterrupt
+          */
+diff --git a/src/arch/arm/kernel/boot.c b/src/arch/arm/kernel/boot.c
+index db8588d..79584c3 100644
+--- a/src/arch/arm/kernel/boot.c
++++ b/src/arch/arm/kernel/boot.c
+@@ -194,8 +194,10 @@ BOOT_CODE static bool_t init_cpu(void)
+ #ifdef CONFIG_ARCH_AARCH64
+     /* After activate_kernel_vspace(), so printf() is available. */
+     if (!config_set(CONFIG_ARM_HYPERVISOR_SUPPORT) && !check16BitASID()) {
+-        printf("ERROR: kernel requires 16-bit ASIDs\n");
+-        return false;
++        word_t mmfr0, tcr;
++        MRS("id_aa64mmfr0_el1", mmfr0);
++        MRS("tcr_el1", tcr);
++        printf("SPIKE: 16-bit ASID check failed: ID_AA64MMFR0_EL1=%lx TCR_EL1=%lx, continuing\n", mmfr0, tcr);
+     }
+ #endif
+ 
+diff --git a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
+index 1d9d09c..72722ac 100644
+--- a/src/arch/arm/machine/gic_v3.c
++++ b/src/arch/arm/machine/gic_v3.c
+@@ -172,6 +172,10 @@ BOOT_CODE static void dist_init(void)
+     type = gic_dist->typer;
+ 
+     nr_lines = GIC_REG_WIDTH * ((type & GICD_TYPE_LINESNR) + 1);
++    /* INTIDs 1020-1023 are special and have no configuration registers. */
++    if (nr_lines > 1020) {
++        nr_lines = 1020;
++    }
+ 
+     /* Assume level-triggered */
+     for (i = SPI_START; i < nr_lines; i += 16) {
+@@ -347,7 +351,7 @@ BOOT_CODE static void cpu_iface_init(void)
+ 
+     /* EOI drops priority of the interrupt, deactivation happens separately: ICC_CTLR_EL1 */
+     SYSTEM_READ_WORD(ICC_CTLR_EL1, icc_ctlr);
+-    icc_ctlr |= GICC_CTLR_EL1_EOImode_drop;
++    icc_ctlr &= ~GICC_CTLR_EL1_EOImode_drop; /* SPIKE */
+     SYSTEM_WRITE_WORD(ICC_CTLR_EL1, icc_ctlr);
+ 
+     /* Enable Group1 interrupts: ICC_IGRPEN1_EL1 */
+diff --git a/src/object/interrupt.c b/src/object/interrupt.c
+index a65d5f3..1906fa4 100644
+--- a/src/object/interrupt.c
++++ b/src/object/interrupt.c
+@@ -156,11 +156,7 @@ void invokeIRQHandler_AckIRQ(irq_t irq)
+         return;
+     }
+ #endif
+-    if (config_set(CONFIG_ARM_GIC_V3_SUPPORT)) {
+-        deactivateInterrupt(irq);
+-    } else {
+-        maskInterrupt(false, irq);
+-    }
++    maskInterrupt(false, irq); /* SPIKE */
+ #endif /* CONFIG_ARCH_RISCV */
+ }
+ 
+@@ -229,9 +225,7 @@ void handleInterrupt(irq_t irq)
+ #endif
+         }
+ #ifndef CONFIG_ARCH_RISCV
+-        if (!config_set(CONFIG_ARM_GIC_V3_SUPPORT)) {
+-            maskInterrupt(true, irq);
+-        }
++        maskInterrupt(true, irq); /* SPIKE */
+ #endif
+ 
+         break;

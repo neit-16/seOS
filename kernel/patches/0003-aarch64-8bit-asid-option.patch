@@ -1,0 +1,49 @@
+diff --git a/src/arch/arm/64/kernel/vspace.c b/src/arch/arm/64/kernel/vspace.c
+index a686319..6a60907 100644
+--- a/src/arch/arm/64/kernel/vspace.c
++++ b/src/arch/arm/64/kernel/vspace.c
+@@ -1956,7 +1956,9 @@ exception_t decodeARMMMUInvocation(word_t invLabel, word_t length, cptr_t cptr,
+         for (i = 0; i < (1 << asidLowBits) && (asid + i == 0
+                                                || (asid_map_get_type(pool->array[i]) != asid_map_asid_map_none)); i++);
+ 
+-        if (unlikely(i == 1 << asidLowBits)) {
++        /* With 8-bit hardware ASIDs, larger ones would alias in the TLB. */
++        if (unlikely(i == 1 << asidLowBits ||
++                     (config_set(CONFIG_ARM_ASID_8BIT) && asid + i >= BIT(8)))) {
+             current_syscall_error.type = seL4_DeleteFirst;
+ 
+             return EXCEPTION_SYSCALL_ERROR;
+diff --git a/src/arch/arm/config.cmake b/src/arch/arm/config.cmake
+index 3dd394f..f3f05cb 100644
+--- a/src/arch/arm/config.cmake
++++ b/src/arch/arm/config.cmake
+@@ -95,6 +95,15 @@ config_option(
+   DEPENDS "KernelArmGicV3;NOT KernelArmHypervisorSupport"
+ )
+ 
++config_option(
++  KernelArmASID8Bit ARM_ASID_8BIT
++  "Support CPUs with 8-bit ASIDs, such as Hypervisor.framework guests on Apple M1. ASID pools \
++    then only hand out ASIDs below 256, so that no two VSpaces share TLB tags; at most 255 \
++    VSpaces can exist."
++  DEFAULT OFF
++  DEPENDS "KernelSel4ArchAarch64;NOT KernelArmHypervisorSupport"
++)
++
+ if(KernelArmPASizeBits40 AND ARM_HYPERVISOR_SUPPORT)
+   config_set(KernelAarch64VspaceS2StartL1 AARCH64_VSPACE_S2_START_L1 "ON")
+ else()
+diff --git a/src/arch/arm/kernel/boot.c b/src/arch/arm/kernel/boot.c
+index db8588d..4d033a8 100644
+--- a/src/arch/arm/kernel/boot.c
++++ b/src/arch/arm/kernel/boot.c
+@@ -193,7 +193,8 @@ BOOT_CODE static bool_t init_cpu(void)
+ 
+ #ifdef CONFIG_ARCH_AARCH64
+     /* After activate_kernel_vspace(), so printf() is available. */
+-    if (!config_set(CONFIG_ARM_HYPERVISOR_SUPPORT) && !check16BitASID()) {
++    if (!config_set(CONFIG_ARM_HYPERVISOR_SUPPORT) && !config_set(CONFIG_ARM_ASID_8BIT) &&
++        !check16BitASID()) {
+         printf("ERROR: kernel requires 16-bit ASIDs\n");
+         return false;
+     }

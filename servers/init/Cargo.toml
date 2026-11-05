@@ -9,6 +9,7 @@ panic-test = []
 
 [dependencies]
 dlmalloc.workspace = true
+fdt.workspace = true
 log.workspace = true
 resource.workspace = true
 sel4.workspace = true

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod dtb;
 mod heap;
 mod kernel;
 mod logger;
@@ -8,17 +9,26 @@ mod res;
 mod selftest;
 mod vspace;
 
-use sel4::BootInfoExtraId;
 use sel4_root_task::{Never, root_task};
 
-fn tsc() -> u64 {
-    // SAFETY: rdtsc only reads the timestamp counter; seL4 does not set CR4.TSD.
-    unsafe { core::arch::x86_64::_rdtsc() }
+/// The virtual counter (`KernelArmExportVCNTUser`): ticks since the VM started.
+fn counter() -> u64 {
+    let ticks: u64;
+    // SAFETY: reads a counter register; the kernel lets EL0 read it.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks) };
+    ticks
+}
+
+fn counter_hz() -> u64 {
+    let hz: u64;
+    // SAFETY: CNTFRQ_EL0 is readable from EL0 whenever the counter is.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
+    hz
 }
 
 #[root_task]
 fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
-    let t_start = tsc();
+    let t_start = counter();
     logger::init();
     log::info!("Hello from Rust root task");
     #[cfg(feature = "panic-test")]
@@ -37,17 +47,20 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         ram >> 20,
         bootinfo.empty().range().len()
     );
-    let mut tsc_mhz = 0u64;
     for extra in bootinfo.extra() {
-        let content = extra.content();
-        if extra.id == BootInfoExtraId::X86TscFreq && content.len() >= 4 {
-            tsc_mhz = u32::from_le_bytes(content[..4].try_into().unwrap()).into();
-        }
-        log::info!("bootinfo extra: {:?} ({} bytes)", extra.id, content.len());
+        log::info!(
+            "bootinfo extra: {:?} ({} bytes)",
+            extra.id,
+            extra.content().len()
+        );
     }
+    let hz = counter_hz();
+    log::info!("counter: {} kHz", hz / 1000);
+    let dtb = dtb::from_bootinfo(bootinfo);
+    log::info!("dtb: {}", dtb.root().model());
 
     res::init(bootinfo);
-    selftest::run();
+    selftest::run(&dtb);
 
     let (free, root) = res::with(|r| (r.ram_free(), r.owner(res::ROOT)));
     // Boot image (code, data, .bss incl. allocator metadata) + root CNode + what init allocated.
@@ -63,11 +76,10 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     // Machine-readable lines for `cargo xtask budget` / `bench`.
     sel4::debug_println!("METRIC ram_free_bytes={free}");
     sel4::debug_println!("METRIC init_ram_bytes={init_ram}");
-    // TSC counts from reset, so these include firmware, bootloader and kernel boot.
-    if let (Some(start), Some(ready)) = (t_start.checked_div(tsc_mhz), tsc().checked_div(tsc_mhz)) {
-        sel4::debug_println!("METRIC boot_to_init_us={start}");
-        sel4::debug_println!("METRIC init_ready_us={ready}");
-    }
+    // The counter starts with the VM, so these include firmware, loader and kernel boot.
+    let us = |ticks: u64| ticks * 1_000_000 / hz;
+    sel4::debug_println!("METRIC boot_to_init_us={}", us(t_start));
+    sel4::debug_println!("METRIC init_ready_us={}", us(counter()));
     sel4::debug_println!("INIT READY");
     sel4::init_thread::suspend_self()
 }
