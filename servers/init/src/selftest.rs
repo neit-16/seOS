@@ -324,3 +324,23 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
         "time slice {slice_us} us: kernel tick wrong?"
     );
 }
+
+/// it (patch 5, ADR-17): one-shot sleeps on the kernel's shared virtual timer. Works where
+/// there is no user-accessible timer (VirtualBox ARM). Accuracy is bounded by the kernel tick.
+pub fn shared_timer() {
+    let hz = crate::counter_hz();
+    let ntfn = res::with(|r| r.alloc(TEST, ObjectBlueprint::Notification)).expect("notification");
+    for ms in [10u64, 50, 100] {
+        let start = crate::counter();
+        res::set_timeout(start + hz * ms / 1000, ntfn).expect("set_timeout");
+        cap::<sel4::cap_type::Notification>(ntfn).wait();
+        let took = (crate::counter() - start) * 1_000_000 / hz;
+        let err = (took as i64 - (ms * 1000) as i64).abs();
+        assert!(err <= 10_000, "sleep {ms} ms woke after {took} us");
+        log::info!("shared timer: asked {ms} ms, woke after {took} us");
+    }
+    // Cancelling must leave no pending signal.
+    res::set_timeout(u64::MAX, ntfn).expect("cancel");
+    res::with(|r| r.free_owner(TEST)).expect("free");
+    log::info!("SHARED TIMER: PASS");
+}

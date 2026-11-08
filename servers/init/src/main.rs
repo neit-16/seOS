@@ -85,6 +85,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     sel4::debug_println!("METRIC init_ready_us={}", us(counter()));
     // Waits for RTC seconds, so it runs after the boot-time metrics.
     selftest::irq_and_preemption(&dtb);
+    selftest::shared_timer();
     let mut pm = process::Processes::new();
     proctest::run_all(&mut pm);
     sel4::debug_println!("INIT READY");

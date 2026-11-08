@@ -23,3 +23,6 @@ set(KernelArmASID8Bit ON CACHE BOOL "")
 # The counter runs at 24 MHz on Hypervisor.framework and 62.5 MHz on QEMU TCG: take the kernel
 # tick from CNTFRQ at boot instead of qemu-arm-virt's fixed 62.5 MHz (patch 4, ADR-17).
 set(KernelArmTimerFreqFromCNTFRQ ON CACHE BOOL "")
+# User-level one-shot sleep on the shared virtual timer (patch 5, ADR-17); VirtualBox has no
+# user-accessible timer, so devices registers a deadline + notification with the kernel.
+set(KernelArmUserTimer ON CACHE BOOL "")

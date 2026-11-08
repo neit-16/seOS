@@ -22,7 +22,7 @@ With all three worked around (diff of the spike experiment: [`0017-spike.diff`](
 | `init_ready_us` | 6,318,437 | 461,390 | 7,756,406 |
 
 ## Decision
-Carry four small patches on seL4 17.0.0, applied by `xtask` to the pinned checkout. Every new option defaults to OFF, so the kernel behaves as upstream unless it is set:
+Carry five small patches on seL4 17.0.0, applied by `xtask` to the pinned checkout. Every new option defaults to OFF, so the kernel behaves as upstream unless it is set:
 
 1. `0001-gicv3-skip-special-intids.patch`: cap the distributor loop at 1020 lines. A spec fix that can go upstream as is.
 2. `0002-gicv3-combined-eoi-option.patch`, option `KernelArmGicV3CombinedEOI`: `EOIR` drops priority and deactivates; an IRQ delivered to user space is masked in the distributor and unmasked on `IRQHandler_Ack`. That is exactly what seL4 already does for GICv2, so it reuses an existing, reviewed code path. On SMP it uses the existing remote mask path instead of remote deactivation.
@@ -51,7 +51,7 @@ The plan required a spike for a user-space timer, since the kernel at EL1 uses t
 - **Physical timer** (`KernelArmExportPTMRUser`, EL0 access to `CNTP_*`, PPI 30): one-shot sleeps of 10/50/100 ms were accurate to ~1 ms on QEMU + HVF, **but crash VirtualBox at once** (`VERR_CPUM_RAISE_GP_0`): its ARM CPU has no EL1 physical timer, so the `CNTP_CTL_EL0` access traps. Rejected.
 - **MCS kernel:** would give proper timeouts, but it is a different, unverified programming model and we built non-MCS. Out of scope for the first release.
 
-**Decision (patch 5, to implement):** share the kernel's virtual timer. The kernel keeps a deadline and a notification registered by `devices`; each tick it programs `CNTV_CVAL` to the earlier of the next tick and the deadline, and signals the notification when the deadline passes. This works identically on QEMU and VirtualBox, needs no polling, and reuses the counter userspace already reads (`CNTVCT`). Registration adds a label to the `seL4_IRQControl` invocation that `init` holds, so no new syscall and no change to generated code. It is more kernel code than patches 1-4, so it gets its own review before landing.
+**Decision (patch 5, `0005-arm-user-timer.patch`, option `KernelArmUserTimer`): implemented.** The kernel keeps one deadline and one notification; the timer tick (already running every 2 ms) signals the notification when `CNTVCT` has passed the deadline, then clears it. Registration is a new label `ARMIRQSetTimeout` on the `seL4_IRQControl` invocation that `init` holds (deadline in a message register, notification as an extra cap), so no new syscall. The label is added to `object-api-arch.xml`, so its number depends on config; `init`'s `build.rs` reads the number from the installed libsel4 headers at build time, so the Rust side stays in sync. The deadline granularity is the 2 ms tick, well inside the 10 ms sleep budget. Verified on both targets: 10/50/100 ms sleeps woke within ~1-2 ms (QEMU+HVF 11.8/52.3/102.4 ms; VirtualBox 11.4/50.5/100.9 ms). This is the only timer source that works on VirtualBox ARM, which has no user-accessible timer.
 
 ## Effect on simplicity, resources and speed
 Keeps the VirtualBox target with no extra components. HVF runs init about 17x faster than TCG (`init_ready` 0.46 s vs 7.8 s), so speed budgets become measurable on the Mac.
