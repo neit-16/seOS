@@ -6,10 +6,11 @@
 - **Freeing = `revoke` of the parent piece.** This deletes the object and every cap derived from it, such as badged copies or copies in other processes. The parent then has no children, so seL4 resets its watermark and the piece can be reused at once. The 10,000-round create/destroy test shows no byte is lost.
 - **Untyped classes:** separate free lists for RAM and for device memory, per power-of-two size. `alloc_device(paddr)` splits device untypeds until it gets exactly the frame containing `paddr`.
 - **Pools per owner (`Owner`):**
-  - Each object belongs to an owner (`ROOT`, `TEST`; on, one owner per process).
+  - Each object belongs to an owner: `ROOT`, `TEST`, and one per process (256 owners).
   - An owner has a byte limit; going over it returns `OutOfMemory` and never takes from another pool.
   - Device memory is not charged to the pool.
   - `free_owner` frees everything an owner holds, for use when a process exits.
+- **Leak checks:** `ram_free()` and `slots_free()` must come back to the same values after any create/destroy cycle (untyped pieces split in a first round keep their slots).
 - **No heap:** every list is a doubly linked list inside one `Meta` array, with one entry per slot of the root CNode.
   - This lets `init`'s heap get frames from this allocator without re-entering itself.
   - Rule: code inside `res::with(|r| ...)` **must not use the heap**. If it does, the `RefCell` panics at once instead of hanging silently.

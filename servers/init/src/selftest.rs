@@ -3,6 +3,8 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use resource::{Error, Slot};
 use sel4::{FrameObjectType, ObjectBlueprint, TranslationTableObjectType};
@@ -191,5 +193,123 @@ fn heap() {
         initial / 1024,
         grown / 1024,
         crate::heap::mapped() / 1024
+    );
+}
+
+/// Progress counters of the two preemption-test threads.
+static SPINS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Never blocks: it can only see the other thread's counter move if the kernel timer preempts it.
+extern "C" fn spinner(me: usize, done: usize) -> ! {
+    loop {
+        SPINS[me].fetch_add(1, Ordering::Relaxed);
+        if SPINS[1 - me].load(Ordering::Relaxed) > 0 {
+            // No IPC buffer or TLS here: a register-only send, which signals a notification.
+            let info = sel4::sys::seL4_MessageInfo::new(0, 0, 0, 0);
+            sel4::sys::seL4_SendWithMRsWithoutIPCBuffer(done as _, info, None, None, None, None);
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// a device IRQ reaches user level and is acked three times (GICv3 EOImode 0 on the
+/// patched kernel, ADR-17), and the kernel timer preempts threads that never block.
+pub fn irq_and_preemption(dtb: &fdt::Fdt) {
+    const RTC: usize = 0x40_0000_0000;
+    const STACKS: usize = 0x50_0000_0000;
+    const STACK: usize = 16 << 10;
+    // PL031 registers.
+    const DR: usize = 0x00;
+    const MR: usize = 0x04;
+    const CR: usize = 0x0c;
+    const IMSC: usize = 0x10;
+    const RIS: usize = 0x14;
+    const MIS: usize = 0x18;
+    const ICR: usize = 0x1c;
+
+    let rtc = dtb::device(dtb, "arm,pl031").expect("no PL031 in DTB");
+    let vspace = sel4::init_thread::slot::VSPACE.cap();
+    let ntfn = res::with(|r| -> Result<Slot, Error> {
+        let frame = r.alloc_device(TEST, FrameObjectType::GRANULE.blueprint(), rtc.paddr)?;
+        vspace::map(r, TEST, vspace, frame, RTC, Rights::Device)?;
+        r.alloc(TEST, ObjectBlueprint::Notification)
+    })
+    .expect("RTC mapping and notification");
+    let ntfn = cap::<sel4::cap_type::Notification>(ntfn);
+    let irq = res::irq(rtc.irq.expect("PL031 without interrupt"), false).expect("RTC IRQ");
+    let handler = cap::<sel4::cap_type::IrqHandler>(irq);
+    handler
+        .irq_handler_set_notification(ntfn)
+        .expect("bind IRQ");
+    // SAFETY: RTC maps the PL031's registers (uncached); nothing else uses them.
+    let write = |off: usize, v: u32| unsafe { ptr::write_volatile((RTC + off) as *mut u32, v) };
+    let read = |off: usize| unsafe { ptr::read_volatile((RTC + off) as *const u32) };
+    write(CR, 1);
+    // VirtualBox's PL031 inverts IMSC (1 masks) and ignores RTCICR, so its interrupt stays
+    // latched after the first match. Wait for the match, then pick the IMSC value that makes the
+    // line active: each round is still one full deliver/mask/ack/unmask cycle in the kernel.
+    let mut enable = 1;
+    for _ in 0..3 {
+        write(IMSC, enable ^ 1);
+        write(ICR, 1);
+        write(MR, read(DR).wrapping_add(1));
+        while read(RIS) == 0 {
+            core::hint::spin_loop();
+        }
+        write(IMSC, enable);
+        if read(MIS) == 0 {
+            enable ^= 1;
+            write(IMSC, enable);
+        }
+        ntfn.wait();
+        write(IMSC, enable ^ 1); // drop the line before the kernel unmasks the IRQ on ack
+        handler.irq_handler_ack().expect("ack IRQ");
+    }
+    res::delete(irq).expect("delete IRQ handler");
+    let quirk = if enable == 0 {
+        " (PL031 with inverted IMSC)"
+    } else {
+        ""
+    };
+    log::info!("irq: 3 RTC interrupts delivered to init and acked{quirk}");
+
+    let me = sel4::init_thread::slot::TCB.cap();
+    for (i, stack) in (STACKS..).step_by(1 << 20).take(2).enumerate() {
+        let tcb = res::with(|r| -> Result<Slot, Error> {
+            vspace::map_ram(r, TEST, stack, STACK, PageSize::Small, Rights::RW)?;
+            r.alloc(TEST, ObjectBlueprint::Tcb)
+        })
+        .expect("thread objects");
+        let tcb = cap::<sel4::cap_type::Tcb>(tcb);
+        let cnode_bits = res::CNODE_SLOTS.trailing_zeros() as usize;
+        tcb.tcb_configure(
+            sel4::init_thread::slot::NULL.cptr(),
+            sel4::init_thread::slot::CNODE.cap(),
+            sel4::CNodeCapData::new(0, sel4::WORD_SIZE - cnode_bits),
+            vspace,
+            0,
+            sel4::init_thread::slot::NULL.cap().cast(),
+        )
+        .expect("configure thread");
+        // Same priority for both, below init: init waits, they share the CPU.
+        tcb.tcb_set_priority(me, 100).expect("thread priority");
+        let mut ctx = sel4::UserContext::default();
+        *ctx.pc_mut() = spinner as *const () as sel4::Word;
+        *ctx.sp_mut() = (stack + STACK) as sel4::Word;
+        *ctx.c_param_mut(0) = i as sel4::Word;
+        *ctx.c_param_mut(1) = ntfn.bits();
+        tcb.tcb_write_all_registers(true, &mut ctx)
+            .expect("start thread");
+    }
+    ntfn.wait();
+    let spins = SPINS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    // Deleting the TCBs stops the threads.
+    res::with(|r| r.free_owner(TEST)).expect("free_owner");
+    log::info!(
+        "preemption: two never-blocking threads both ran ({} and {} spins)",
+        spins[0],
+        spins[1]
     );
 }

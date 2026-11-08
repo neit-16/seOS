@@ -8,6 +8,8 @@ edition = "2024"
 panic-test = []
 
 [dependencies]
+abi.workspace = true
+elf.workspace = true
 dlmalloc.workspace = true
 fdt.workspace = true
 log.workspace = true

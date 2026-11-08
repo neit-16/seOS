@@ -6,3 +6,6 @@ RUST_TARGET_PATH = { value = "support/targets", relative = true }
 
 [target.aarch64-sel4-roottask]
 rustflags = ["-Zunstable-options"]
+
+[target.aarch64-sel4]
+rustflags = ["-Zunstable-options"]

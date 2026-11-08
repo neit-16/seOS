@@ -1,0 +1,7 @@
+{
+  "boot_to_init_us": 7990,
+  "init_ready_us": 102555,
+  "spawn_exit_us": 59,
+  "focus_latency_us": 156,
+  "ipc_roundtrip_ns": 205
+}

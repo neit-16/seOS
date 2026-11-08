@@ -34,6 +34,8 @@ const UTIL_LIBS: Repo = Repo {
     commit: "ef49a397b7044fc38b609a99a8c6265a97913b8e",
 };
 const TARGET: &str = "aarch64-sel4-roottask";
+/// Programs started by init (not the root task).
+const APP_TARGET: &str = "aarch64-sel4";
 const PY_DEPS: &[&str] = &[
     "jinja2",
     "lxml",
@@ -46,6 +48,7 @@ const PY_DEPS: &[&str] = &[
     "six",
     "future",
     "libarchive-c",
+    "typing_extensions",
 ];
 /// Must match `QEMU_MEMORY` in kernel/config.cmake: the kernel's memory map comes from that DTB.
 const QEMU_MEM_MIB: usize = 256;
@@ -53,6 +56,9 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const VM: &str = "sel4-os";
 const DISK_SECTORS: u64 = 64 << 11; // 64 MiB
 const ESP_FIRST: u64 = 2048; // 1 MiB aligned
+
+/// Speed budgets from the project plan, checked by `bench` when timings are valid.
+const SPEED_BUDGETS: &[(&str, u64)] = &[("ipc_roundtrip_ns", 2_000), ("spawn_exit_us", 5_000)];
 
 /// MVP budgets from the project plan.
 const BUDGETS: &[(&str, u64)] = &[
@@ -104,15 +110,24 @@ fn main() {
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
         Some("budget") => budget(flag("--save")),
-        Some("bench") => bench(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20)),
+        Some("bench") => bench(
+            args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20),
+            flag("--save"),
+        ),
         Some("image") => image(release).map(|disk| println!("{}", disk.display())),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => vbox_test(),
+        Some("setup") => setup(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
-        _ => Err("usage: cargo xtask <build|run|test [--verbose]|check|budget [--save]|bench [runs]|image|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release]".into()),
+        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release]".into()),
     });
     if let Err(e) = result {
         eprintln!("xtask: {e}");
+        if e.contains("No such file or directory") || e.contains("required") {
+            eprintln!(
+                "hint: `cargo xtask setup` checks every tool this needs and says how to install it"
+            );
+        }
         std::process::exit(1);
     }
 }
@@ -160,10 +175,15 @@ fn git(dir: &Path) -> Command {
 fn fetch(repo: &Repo) -> Result<PathBuf> {
     let dir = root().join(repo.dir);
     if !dir.exists() {
-        sh(Command::new("git")
-            .args(["clone", "-q", repo.url])
-            .arg(&dir))?;
-        sh(git(&dir).args(["checkout", "-q", repo.commit]))?;
+        // Only the pinned commit, not the whole history: much faster on a first setup.
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        sh(git(&dir).args(["init", "-q"]))?;
+        let fetched = sh(git(&dir).args(["fetch", "-q", "--depth", "1", repo.url, repo.commit]));
+        if let Err(e) = fetched.and_then(|()| sh(git(&dir).args(["checkout", "-q", "FETCH_HEAD"])))
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
     }
     let head = stdout(git(&dir).args(["rev-parse", "HEAD"]))?;
     if head != repo.commit {
@@ -214,6 +234,48 @@ fn patch_kernel(src: &Path) -> Result {
     }
 }
 
+/// Host tools: the program to probe and how to install it (macOS; the README has Linux names).
+const TOOLS: &[(&str, &str)] = &[
+    ("cmake", "brew install cmake"),
+    ("ninja", "brew install ninja"),
+    ("python3", "brew install python"),
+    ("dtc", "brew install dtc"),
+    ("mformat", "brew install mtools"),
+    ("qemu-system-aarch64", "brew install qemu"),
+];
+
+/// Checks every host tool, fetches the pinned seL4 sources, applies the kernel patches and
+/// creates the Python venv. `brew bundle` installs all the tools at once.
+fn setup() -> Result {
+    let mut missing: Vec<&str> = TOOLS
+        .iter()
+        .filter(|(tool, _)| !has_tool(tool))
+        .map(|&(_, hint)| hint)
+        .collect();
+    if cross_prefix().is_err() {
+        missing.push("brew install messense/macos-cross-toolchains/aarch64-unknown-linux-gnu");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing tools; install them all with `brew bundle`, or one by one:\n  {}",
+            missing.join("\n  ")
+        ));
+    }
+    let src = fetch(&SEL4)?;
+    patch_kernel(&src)?;
+    fetch(&SEL4_TOOLS)?;
+    fetch(&UTIL_LIBS)?;
+    build_path()?; // venv and GNU cpio
+    match stdout(Command::new("VBoxManage").arg("--version")) {
+        Ok(v) if !v.is_empty() => println!("VirtualBox {v}"),
+        _ => {
+            println!("VirtualBox not found: only needed for vbox-*; brew install --cask virtualbox")
+        }
+    }
+    println!("setup done; next: cargo xtask run");
+    Ok(())
+}
+
 fn kernel_install() -> PathBuf {
     root().join("target/kernel/install")
 }
@@ -248,7 +310,7 @@ fn build_path() -> Result<String> {
     let path = path.to_string_lossy().into_owned();
     let cpio = stdout(Command::new("cpio").arg("--version").env("PATH", &path));
     if !cpio.is_ok_and(|v| v.contains("GNU")) {
-        return Err("GNU cpio is required (macOS: brew install cpio)".into());
+        return Err("GNU cpio is required (brew install cpio)".into());
     }
     Ok(path)
 }
@@ -259,7 +321,8 @@ fn cross_prefix() -> Result<&'static str> {
         .into_iter()
         .find(|p| has_tool(&format!("{p}gcc")))
         .ok_or_else(|| {
-            "no aarch64 cross compiler (aarch64-linux-gnu-gcc or aarch64-elf-gcc) in PATH".into()
+            "an aarch64 cross compiler is required (aarch64-linux-gnu-gcc or aarch64-elf-gcc)"
+                .into()
         })
 }
 
@@ -295,12 +358,19 @@ fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Resul
             .args(defs)
             .stdout(Stdio::null()))?;
     }
-    sh(Command::new("ninja")
+    // Quiet on success; ninja prints compiler errors on stdout, so show it on failure.
+    let out = Command::new("ninja")
         .env("PATH", &path)
         .arg("-C")
         .arg(build)
         .arg(target)
-        .stdout(Stdio::null()))
+        .output()
+        .map_err(|e| format!("ninja: {e}"))?;
+    if !out.status.success() {
+        let log = String::from_utf8_lossy(&out.stdout);
+        return Err(with_tail(format!("ninja {target} failed"), &log));
+    }
+    Ok(())
 }
 
 /// Builds and installs the standalone kernel: libsel4 and its config for the Rust crates.
@@ -326,10 +396,12 @@ fn cargo() -> Command {
     cmd
 }
 
-/// `cargo <subcommand>` for the OS crates on the seL4 target.
+/// `cargo <subcommand>` for `init` on the root task target. It embeds the programs it starts,
+/// so `build_apps` must have run.
 fn cargo_sel4(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
+        .env("DEMO_ELF", demo_elf())
         .args([
             subcommand,
             "-Zunstable-options",
@@ -345,7 +417,39 @@ fn cargo_sel4(subcommand: &str) -> Command {
     cmd
 }
 
+/// `cargo <subcommand>` for the programs `init` starts (always release: they are embedded).
+fn cargo_app(subcommand: &str) -> Command {
+    let mut cmd = cargo();
+    cmd.env("SEL4_PREFIX", kernel_install())
+        .args([
+            subcommand,
+            "-Zunstable-options",
+            "-p",
+            "demo",
+            "--target",
+            APP_TARGET,
+        ])
+        .args([
+            "--release",
+            "-Zbuild-std=core,compiler_builtins",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ]);
+    cmd
+}
+
+fn demo_elf() -> PathBuf {
+    root()
+        .join("target")
+        .join(APP_TARGET)
+        .join("release/demo.elf")
+}
+
+fn build_apps() -> Result {
+    sh(&mut cargo_app("build"))
+}
+
 fn build_init(release: bool) -> Result<PathBuf> {
+    build_apps()?;
     let mut cmd = cargo_sel4("build");
     if release {
         cmd.arg("--release");
@@ -476,7 +580,7 @@ fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
 fn with_tail(e: String, out: &str) -> String {
     let tail: Vec<&str> = out.lines().rev().take(30).collect();
     let tail: Vec<&str> = tail.into_iter().rev().collect();
-    format!("{e}\n--- last serial output ---\n{}", tail.join("\n"))
+    format!("{e}\n--- last output ---\n{}", tail.join("\n"))
 }
 
 fn metrics(out: &str) -> Vec<(String, u64)> {
@@ -494,7 +598,12 @@ fn test(verbose: bool) -> Result {
         &[
             Step::Expect("Hello from Rust root task"),
             Step::Expect("RESOURCE SELFTEST: PASS"),
+            Step::Expect("PROCESS TESTS: PASS"),
             Step::Expect("INIT READY"),
+            // earlier demo: the crash is removed, the counter keeps counting to the end.
+            Step::Expect("(crash): data access fault"),
+            Step::Expect("counter: 10"),
+            Step::Expect("DEMO DONE"),
         ],
     )?;
     if verbose {
@@ -524,6 +633,8 @@ fn check() -> Result {
     build_libsel4()?; // libsel4 headers are needed to type-check the OS crates
     sh(cargo().args(["fmt", "--all", "--check"]))?;
     sh(cargo().args(["clippy", "--", "-D", "warnings"]))?; // host crates (default-members)
+    build_apps()?;
+    sh(cargo_app("clippy").args(["--", "-D", "warnings"]))?;
     sh(cargo_sel4("clippy").args(["--", "-D", "warnings"]))?;
     sh(cargo().arg("test"))
 }
@@ -702,7 +813,7 @@ fn json_get(json: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-fn bench(runs: usize) -> Result {
+fn bench(runs: usize, save: bool) -> Result {
     if accel().is_none() {
         println!(
             "WARNING: no HVF/KVM (QEMU TCG emulation): timings are NOT valid and are not compared to budgets."
@@ -714,7 +825,7 @@ fn bench(runs: usize) -> Result {
         let out = boot(&loader, &[Step::Expect("INIT READY")])?;
         for (k, v) in metrics(&out)
             .into_iter()
-            .filter(|(k, _)| k.ends_with("_us"))
+            .filter(|(k, _)| k.ends_with("_us") || k.ends_with("_ns"))
         {
             match samples.iter_mut().find(|(n, _)| *n == k) {
                 Some((_, vs)) => vs.push(v),
@@ -731,10 +842,30 @@ fn bench(runs: usize) -> Result {
             (k.as_str(), vs[vs.len() / 2])
         })
         .collect();
-    for (k, v) in &medians {
-        println!("{k:<20} {v:>10} (median of {runs})");
+    let mut over = Vec::new();
+    for &(k, v) in &medians {
+        let budget = SPEED_BUDGETS.iter().find(|(n, _)| *n == k).map(|&(_, b)| b);
+        let flag = match budget {
+            Some(b) if v > b => {
+                over.push(k);
+                format!("  OVER BUDGET ({b})")
+            }
+            Some(b) => format!("  budget {b}"),
+            None => String::new(),
+        };
+        println!("{k:<20} {v:>10} (median of {runs}){flag}");
     }
-    fs::write(root().join("target/bench.json"), to_json(&medians)).map_err(|e| e.to_string())
+    let json = to_json(&medians);
+    fs::write(root().join("target/bench.json"), &json).map_err(|e| e.to_string())?;
+    if save {
+        fs::write(root().join("bench.json"), &json).map_err(|e| e.to_string())?;
+        println!("saved bench.json as the new baseline");
+    }
+    if over.is_empty() || accel().is_none() {
+        Ok(())
+    } else {
+        Err(format!("over speed budget: {}", over.join(", ")))
+    }
 }
 
 /// CRC-32 (IEEE), as GPT requires.
@@ -809,7 +940,7 @@ fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
 /// VirtualBox boot disk: GPT with an EFI system partition holding \EFI\BOOT\BOOTAA64.EFI.
 fn image(release: bool) -> Result<PathBuf> {
     if !has_tool("mformat") {
-        return Err("mtools is required (macOS: brew install mtools)".into());
+        return Err("mtools is required (brew install mtools)".into());
     }
     let loader = build(Platform::Vbox, release)?;
     let dir = root().join("target/vbox");
@@ -905,20 +1036,33 @@ fn vbox_create() -> Result {
     Ok(())
 }
 
-fn vm_exists() -> bool {
-    Command::new("VBoxManage")
-        .args(["showvminfo", VM])
-        .stdout(Stdio::null())
+/// A field of `VBoxManage showvminfo --machinereadable` (`None` if the VM does not exist).
+fn vm_info(key: &str) -> Option<String> {
+    let out = Command::new("VBoxManage")
+        .args(["showvminfo", VM, "--machinereadable"])
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let prefix = format!("{key}=");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(|v| v.trim_matches('"').to_owned())
 }
 
 /// Rebuilds the disk, (re)attaches it as the VM's NVMe disk and starts the VM.
 fn vbox_run(release: bool, kind: Option<&str>) -> Result {
     let disk = image(release)?;
-    if !vm_exists() {
-        vbox_create()?;
+    match vm_info("VMState").as_deref() {
+        None => vbox_create()?,
+        // Swapping the disk of a running, paused or saved VM would destroy its state.
+        Some("poweroff" | "aborted") => {}
+        Some(state) => {
+            return Err(format!(
+                "VM {VM} is {state}; stop it first: VBoxManage controlvm {VM} poweroff"
+            ));
+        }
     }
     let vdi = disk.with_extension("vdi");
     let vdi_s = vdi.display().to_string();
@@ -954,9 +1098,11 @@ fn vbox_test() -> Result {
     let start = Instant::now();
     vbox_run(false, Some("headless"))?;
     let booted = Instant::now();
+    let mut checked = Instant::now();
     let result = loop {
         let log = fs::read_to_string(vbox_serial()).unwrap_or_default();
-        if log.contains("INIT READY") {
+        // init's self-tests, then the demo (DoD: the demo runs on VirtualBox).
+        if ["INIT READY", "DEMO DONE"].iter().all(|s| log.contains(s)) {
             break Ok(log);
         }
         if ["halting...", "panicked at"]
@@ -966,7 +1112,19 @@ fn vbox_test() -> Result {
             break Err(with_tail("boot failed".into(), &log));
         }
         if booted.elapsed() > BOOT_TIMEOUT {
-            break Err(with_tail("timed out waiting for INIT READY".into(), &log));
+            break Err(with_tail(
+                "timed out waiting for INIT READY and DEMO DONE".into(),
+                &log,
+            ));
+        }
+        // VirtualBox stops the VM on an emulation assertion; say so instead of waiting it out.
+        if checked.elapsed() > Duration::from_secs(1) {
+            checked = Instant::now();
+            if let Some(state) = vm_info("VMState").filter(|s| s != "running") {
+                let logs = vm_info("LogFldr").unwrap_or_default();
+                let e = format!("VM stopped ({state}); see {logs}/VBox.log");
+                break Err(with_tail(e, &log));
+            }
         }
         thread::sleep(Duration::from_millis(200));
     };

@@ -131,7 +131,8 @@ fn churn_returns_all_memory() {
     let before = a.ram_free();
     assert_eq!(before, (1 << 22) + (1 << 23));
     let mix = [Obj::Small, Obj::Page, Obj::Small, Obj::Large, Obj::Page];
-    for _ in 0..10_000 {
+    let mut slots_after_first = 0;
+    for round in 0..10_000 {
         let slots: Vec<Slot> = mix.iter().map(|&o| a.alloc(1, o).unwrap()).collect();
         for &s in &slots {
             assert_eq!(
@@ -143,7 +144,12 @@ fn churn_returns_all_memory() {
         for s in slots {
             a.free(s).unwrap();
         }
+        // Pieces split off in round 0 keep their slots (no merging); after that, none may leak.
+        if round == 0 {
+            slots_after_first = a.slots_free();
+        }
     }
+    assert_eq!(a.slots_free(), slots_after_first, "slots leaked");
     assert_eq!(a.ram_free(), before);
     assert_eq!(a.owner(1).used, 0);
     assert_eq!(a.owner(1).objects, 0);

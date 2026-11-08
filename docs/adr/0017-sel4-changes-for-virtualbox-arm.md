@@ -40,7 +40,8 @@ We offer patches 1 and 2 upstream to seL4. The verified-kernel guarantee does no
 - We maintain these patches until upstream takes them; every seL4 upgrade re-checks them. `xtask` refuses a `kernel/seL4` checkout that differs from upstream plus exactly these patches.
 - The kernel's timer constant is still 62.5 MHz (`qemu-arm-virt` default) while HVF guests count at 24 MHz: the kernel tick becomes about 5.2 ms instead of 2 ms. Harmless for now; a fourth patch or a per-platform value is needed before MCS or time-slice tuning.
 - Edge-triggered IRQs are masked between delivery and `Ack`, as on GICv2; an edge arriving while masked stays pending and is delivered on unmask.
-- `init` must never need more than 255 VSpaces (earlier adds the check where processes are created).
+- `init` must never need more than 255 VSpaces. Verified in after 254 address spaces besides `init`, `ASIDPool_Assign` refuses and `spawn` returns `TooManyProcesses`.
+- Patch 2 verified on both targets: three RTC interrupts delivered to user level and acked, and timer preemption of two never-blocking threads.
 
 ## Effect on simplicity, resources and speed
 Keeps the VirtualBox target with no extra components. HVF runs init about 17x faster than TCG (`init_ready` 0.46 s vs 7.8 s), so speed budgets become measurable on the Mac.

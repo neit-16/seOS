@@ -5,6 +5,8 @@ mod dtb;
 mod heap;
 mod kernel;
 mod logger;
+mod process;
+mod proctest;
 mod res;
 mod selftest;
 mod vspace;
@@ -27,6 +29,7 @@ fn counter_hz() -> u64 {
 }
 
 #[root_task]
+#[cfg_attr(feature = "panic-test", allow(unreachable_code, unused_variables))]
 fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let t_start = counter();
     logger::init();
@@ -80,6 +83,31 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let us = |ticks: u64| ticks * 1_000_000 / hz;
     sel4::debug_println!("METRIC boot_to_init_us={}", us(t_start));
     sel4::debug_println!("METRIC init_ready_us={}", us(counter()));
+    // Waits for RTC seconds, so it runs after the boot-time metrics.
+    selftest::irq_and_preemption(&dtb);
+    let mut pm = process::Processes::new();
+    proctest::run_all(&mut pm);
     sel4::debug_println!("INIT READY");
-    sel4::init_thread::suspend_self()
+    demo(&mut pm)
+}
+
+/// earlier demo: a crashing program is removed while the others keep running.
+fn demo(pm: &mut process::Processes) -> ! {
+    let mut counter = 0;
+    for name in ["hello", "counter", "spin", "crash"] {
+        match pm.spawn(name, &[], &[], process::Priority::Background) {
+            Ok(pid) if name == "counter" => counter = pid,
+            Ok(_) => {}
+            Err(e) => log::error!("demo: spawn {name}: {e:?}"),
+        }
+    }
+    pm.wait(counter);
+    let spin = pm.alive();
+    pm.kill_all();
+    log::info!(
+        "DEMO DONE: counter finished while spin ran; crash was removed ({spin} left, killed)"
+    );
+    loop {
+        pm.handle_next();
+    }
 }

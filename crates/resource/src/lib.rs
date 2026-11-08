@@ -12,7 +12,8 @@
 pub type Slot = u32;
 pub type Owner = u8;
 
-pub const MAX_OWNERS: usize = 64;
+/// Every `Owner` value is valid: `init` gives one to each process.
+pub const MAX_OWNERS: usize = 256;
 pub const KINDS: usize = 16;
 /// `seL4_MinUntypedBits`.
 pub const MIN_UNTYPED_BITS: usize = 4;
@@ -119,6 +120,7 @@ pub struct Allocator<'m, K: Kernel> {
     kernel: K,
     meta: &'m mut [Meta],
     free_slots: Slot,
+    slots_free: usize,
     free_untyped: [[Slot; CLASSES]; 2],
     owners: [OwnerStats; MAX_OWNERS],
     kinds: [u32; KINDS],
@@ -139,6 +141,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             kernel,
             meta,
             free_slots: NIL,
+            slots_free: 0,
             free_untyped: [[NIL; CLASSES]; 2],
             owners: [owner; MAX_OWNERS],
             kinds: [0; KINDS],
@@ -154,6 +157,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         for s in slots.rev() {
             self.meta[s].state = State::FreeSlot;
             self.push(List::Slots, s as Slot);
+            self.slots_free += 1;
         }
     }
 
@@ -175,6 +179,11 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         self.ram_free
     }
 
+    /// Free CSlots (for leak checks: untyped pieces from splits also hold slots).
+    pub fn slots_free(&self) -> usize {
+        self.slots_free
+    }
+
     pub fn kind_count(&self, kind: usize) -> u32 {
         self.kinds[kind]
     }
@@ -191,6 +200,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             return Err(Error::OutOfSlots);
         }
         self.unlink(List::Slots, s);
+        self.slots_free -= 1;
         self.meta[s as usize].state = State::Reserved;
         Ok(s)
     }
@@ -202,6 +212,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             ..Meta::EMPTY
         };
         self.push(List::Slots, slot);
+        self.slots_free += 1;
     }
 
     /// Allocates a kernel object from RAM, charged to `owner`.

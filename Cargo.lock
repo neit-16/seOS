@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -83,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+ "rt",
+]
+
+[[package]]
 name = "dlmalloc"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -98,6 +109,10 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "elf"
+version = "0.1.0"
 
 [[package]]
 name = "fallible-iterator"
@@ -133,7 +148,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "dlmalloc",
+ "elf",
  "fdt",
  "log",
  "resource",
@@ -351,6 +368,14 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "resource"
 version = "0.1.0"
+
+[[package]]
+name = "rt"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "sel4-sys",
+]
 
 [[package]]
 name = "rustc-hash"

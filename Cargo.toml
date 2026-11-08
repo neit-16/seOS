@@ -1,17 +1,21 @@
 [workspace]
 resolver = "3"
-members = ["crates/resource", "servers/init", "xtask"]
+members = ["crates/abi", "crates/elf", "crates/resource", "crates/rt", "servers/init", "apps/demo", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
-default-members = ["crates/resource", "xtask"]
+default-members = ["crates/abi", "crates/elf", "crates/resource", "xtask"]
 
 [workspace.dependencies]
 sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
 sel4-root-task = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
+sel4-sys = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
 dlmalloc = { version = "0.2.14", default-features = false }
 log = { version = "0.4.35", default-features = false }
 fdt = "0.1.5"
 # Our own crates (not counted as dependencies).
 resource = { path = "crates/resource" }
+abi = { path = "crates/abi" }
+elf = { path = "crates/elf" }
+rt = { path = "crates/rt" }
 
 [profile.dev]
 panic = "abort"
