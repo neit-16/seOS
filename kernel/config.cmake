@@ -20,3 +20,6 @@ set(ElfloaderImage elf CACHE STRING "")
 # VirtualBox's GIC has no ICC_DIR_EL1, and Apple M1 guests have 8-bit ASIDs (at most 255 VSpaces).
 set(KernelArmGicV3CombinedEOI ON CACHE BOOL "")
 set(KernelArmASID8Bit ON CACHE BOOL "")
+# The counter runs at 24 MHz on Hypervisor.framework and 62.5 MHz on QEMU TCG: take the kernel
+# tick from CNTFRQ at boot instead of qemu-arm-virt's fixed 62.5 MHz (patch 4, ADR-17).
+set(KernelArmTimerFreqFromCNTFRQ ON CACHE BOOL "")

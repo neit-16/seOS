@@ -22,13 +22,14 @@ With all three worked around (diff of the spike experiment: [`0017-spike.diff`](
 | `init_ready_us` | 6,318,437 | 461,390 | 7,756,406 |
 
 ## Decision
-Carry three small patches on seL4 17.0.0 (40 added and 8 changed lines), applied by `xtask` to the pinned checkout. Both new options default to OFF, so the kernel behaves as upstream unless they are set:
+Carry four small patches on seL4 17.0.0, applied by `xtask` to the pinned checkout. Every new option defaults to OFF, so the kernel behaves as upstream unless it is set:
 
 1. `0001-gicv3-skip-special-intids.patch`: cap the distributor loop at 1020 lines. A spec fix that can go upstream as is.
 2. `0002-gicv3-combined-eoi-option.patch`, option `KernelArmGicV3CombinedEOI`: `EOIR` drops priority and deactivates; an IRQ delivered to user space is masked in the distributor and unmasked on `IRQHandler_Ack`. That is exactly what seL4 already does for GICv2, so it reuses an existing, reviewed code path. On SMP it uses the existing remote mask path instead of remote deactivation.
 3. `0003-aarch64-8bit-asid-option.patch`, option `KernelArmASID8Bit`: skip the 16-bit check, and make `ASIDPool_Assign` refuse ASIDs of 256 and above (`seL4_DeleteFirst`), so two VSpaces can never share TLB tags. In practice `init` uses the initial ASID pool only, which limits the system to 255 address spaces; that is far above the first release (5 system processes plus apps).
+4. `0004-arm-timer-freq-from-cntfrq.patch`, option `KernelArmTimerFreqFromCNTFRQ`: compute the kernel tick from `CNTFRQ_EL0` at boot instead of the platform's compile-time 62.5 MHz. Hypervisor.framework guests count at 24 MHz, QEMU TCG at 62.5 MHz, so the fixed value made the tick 5.2 ms on HVF. With the patch the time slice is ~9 ms (5 ticks of 2 ms) on both HVF and VirtualBox, measured by the preemption test. A spec-conformant fix that can go upstream (non-MCS only; MCS computes timeouts from CNTFRQ already).
 
-We offer patches 1 and 2 upstream to seL4. The verified-kernel guarantee does not apply to our configuration anyway (aarch64 non-MCS with these options is not a verified configuration).
+We offer patches 1, 2 and 4 upstream to seL4. The verified-kernel guarantee does not apply to our configuration anyway (aarch64 non-MCS with these options is not a verified configuration).
 
 ## Rejected alternatives
 - **QEMU/UTM instead of VirtualBox:** needs only patch 3, but drops the VirtualBox requirement (ADR-8).
@@ -42,6 +43,15 @@ We offer patches 1 and 2 upstream to seL4. The verified-kernel guarantee does no
 - Edge-triggered IRQs are masked between delivery and `Ack`, as on GICv2; an edge arriving while masked stays pending and is delivered on unmask.
 - `init` must never need more than 255 VSpaces. Verified in after 254 address spaces besides `init`, `ASIDPool_Assign` refuses and `spawn` returns `TooManyProcesses`.
 - Patch 2 verified on both targets: three RTC interrupts delivered to user level and acked, and timer preemption of two never-blocking threads.
+
+## earlier spike: a timer source for user-space `sleep`
+
+The plan required a spike for a user-space timer, since the kernel at EL1 uses the virtual timer for its own tick. Results on the reference machine:
+
+- **Physical timer** (`KernelArmExportPTMRUser`, EL0 access to `CNTP_*`, PPI 30): one-shot sleeps of 10/50/100 ms were accurate to ~1 ms on QEMU + HVF, **but crash VirtualBox at once** (`VERR_CPUM_RAISE_GP_0`): its ARM CPU has no EL1 physical timer, so the `CNTP_CTL_EL0` access traps. Rejected.
+- **MCS kernel:** would give proper timeouts, but it is a different, unverified programming model and we built non-MCS. Out of scope for the first release.
+
+**Decision (patch 5, to implement):** share the kernel's virtual timer. The kernel keeps a deadline and a notification registered by `devices`; each tick it programs `CNTV_CVAL` to the earlier of the next tick and the deadline, and signals the notification when the deadline passes. This works identically on QEMU and VirtualBox, needs no polling, and reuses the counter userspace already reads (`CNTVCT`). Registration adds a label to the `seL4_IRQControl` invocation that `init` holds, so no new syscall and no change to generated code. It is more kernel code than patches 1-4, so it gets its own review before landing.
 
 ## Effect on simplicity, resources and speed
 Keeps the VirtualBox target with no extra components. HVF runs init about 17x faster than TCG (`init_ready` 0.46 s vs 7.8 s), so speed budgets become measurable on the Mac.

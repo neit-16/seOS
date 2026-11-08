@@ -209,13 +209,9 @@ fn patch_kernel(src: &Path) -> Result {
             .status()
             .is_ok_and(|s| s.success())
     };
-    if quiet_diff(&mut git(src)) {
-        // One at a time: later patches touch lines next to earlier ones.
-        return patches
-            .iter()
-            .try_for_each(|p| sh(git(src).arg("apply").arg(p)));
-    }
-    // Already patched? Build the expected tree in a scratch index and compare the checkout with it.
+    // Find how many of the patches the checkout already has (a clean checkout has none), by
+    // building HEAD + the first k patches in a scratch index and comparing; then apply the rest.
+    // Anything else is a local change we must not overwrite.
     let index = root().join("target/kernel-expected.index");
     fs::create_dir_all(root().join("target")).map_err(|e| e.to_string())?;
     let scratch = || {
@@ -224,14 +220,21 @@ fn patch_kernel(src: &Path) -> Result {
         cmd
     };
     sh(scratch().args(["read-tree", "HEAD"]))?;
-    for p in &patches {
-        sh(scratch().args(["apply", "--cached"]).arg(p))?;
+    let mut applied = None;
+    for k in 0..=patches.len() {
+        if k > 0 {
+            sh(scratch().args(["apply", "--cached"]).arg(&patches[k - 1]))?;
+        }
+        if quiet_diff(&mut scratch()) {
+            applied = Some(k);
+        }
     }
-    if quiet_diff(&mut scratch()) {
-        Ok(())
-    } else {
-        Err("kernel/seL4 has changes other than kernel/patches; delete it to refetch".into())
-    }
+    let k =
+        applied.ok_or("kernel/seL4 has changes other than kernel/patches; delete it to refetch")?;
+    // One at a time: later patches touch lines next to earlier ones.
+    patches[k..]
+        .iter()
+        .try_for_each(|p| sh(git(src).arg("apply").arg(p)))
 }
 
 /// Host tools: the program to probe and how to install it (macOS; the README has Linux names).

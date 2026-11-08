@@ -198,9 +198,12 @@ fn heap() {
 
 /// Progress counters of the two preemption-test threads.
 static SPINS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Counter value when each thread first ran: the gap is one time slice.
+static FIRST_RUN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Never blocks: it can only see the other thread's counter move if the kernel timer preempts it.
 extern "C" fn spinner(me: usize, done: usize) -> ! {
+    FIRST_RUN[me].store(crate::counter(), Ordering::Relaxed);
     loop {
         SPINS[me].fetch_add(1, Ordering::Relaxed);
         if SPINS[1 - me].load(Ordering::Relaxed) > 0 {
@@ -305,11 +308,19 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     }
     ntfn.wait();
     let spins = SPINS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [a, b] = FIRST_RUN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let slice_us = a.abs_diff(b) * 1_000_000 / crate::counter_hz();
     // Deleting the TCBs stops the threads.
     res::with(|r| r.free_owner(TEST)).expect("free_owner");
     log::info!(
-        "preemption: two never-blocking threads both ran ({} and {} spins)",
+        "preemption: two never-blocking threads both ran ({} and {} spins), time slice {} us",
         spins[0],
-        spins[1]
+        spins[1],
+        slice_us
+    );
+    // 5 ticks of 2 ms (KernelTimerTickMS, patch 4); before patch 4 it was ~26 ms on HVF.
+    assert!(
+        slice_us < 15_000,
+        "time slice {slice_us} us: kernel tick wrong?"
     );
 }

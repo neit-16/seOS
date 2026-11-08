@@ -1,0 +1,73 @@
+diff --git a/include/drivers/timer/arm_generic.h b/include/drivers/timer/arm_generic.h
+index 4c983cd..c5b61b1 100644
+--- a/include/drivers/timer/arm_generic.h
++++ b/include/drivers/timer/arm_generic.h
+@@ -39,9 +39,17 @@ static inline void ackDeadlineIRQ(void)
+ }
+ #else /* CONFIG_KERNEL_MCS */
+ #include <arch/machine/timer.h>
++#ifdef CONFIG_ARM_TIMER_FREQ_FROM_CNTFRQ
++/* Counter ticks per kernel tick, computed from CNTFRQ by initGenericTimer. */
++extern word_t timer_reload;
++#endif
+ static inline void resetTimer(void)
+ {
++#ifdef CONFIG_ARM_TIMER_FREQ_FROM_CNTFRQ
++    SYSTEM_WRITE_WORD(CNT_TVAL, timer_reload);
++#else
+     SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD);
++#endif
+     /* Ensure that the timer deasserts the IRQ before GIC EOIR/DIR.
+      * This is sufficient to remove the pending state from the GICR
+      * and avoid the interrupt happening twice because of the level
+diff --git a/src/arch/arm/config.cmake b/src/arch/arm/config.cmake
+index f3f05cb..1fbca70 100644
+--- a/src/arch/arm/config.cmake
++++ b/src/arch/arm/config.cmake
+@@ -95,6 +95,15 @@ config_option(
+   DEPENDS "KernelArmGicV3;NOT KernelArmHypervisorSupport"
+ )
+ 
++config_option(
++  KernelArmTimerFreqFromCNTFRQ ARM_TIMER_FREQ_FROM_CNTFRQ
++  "Compute the kernel tick from CNTFRQ at boot instead of the platform's compile-time timer \
++    frequency. For platforms whose counter frequency depends on the host, such as virtual \
++    machines on Hypervisor.framework (24 MHz) and QEMU TCG (62.5 MHz)."
++  DEFAULT OFF
++  DEPENDS "KernelArchARM;NOT KernelIsMCS"
++)
++
+ config_option(
+   KernelArmASID8Bit ARM_ASID_8BIT
+   "Support CPUs with 8-bit ASIDs, such as Hypervisor.framework guests on Apple M1. ASID pools \
+diff --git a/src/drivers/timer/generic_timer.c b/src/drivers/timer/generic_timer.c
+index ab6cacd..7447418 100644
+--- a/src/drivers/timer/generic_timer.c
++++ b/src/drivers/timer/generic_timer.c
+@@ -6,8 +6,18 @@
+ 
+ #include <drivers/timer/arm_generic.h>
+ 
++#ifdef CONFIG_ARM_TIMER_FREQ_FROM_CNTFRQ
++word_t timer_reload;
++#endif
++
+ BOOT_CODE void initGenericTimer(void)
+ {
++#ifdef CONFIG_ARM_TIMER_FREQ_FROM_CNTFRQ
++    word_t cntfrq = 0;
++    SYSTEM_READ_WORD(CNTFRQ, cntfrq);
++    /* Fall back to the platform's frequency if firmware left CNTFRQ unset. */
++    timer_reload = cntfrq != 0 ? cntfrq / HZ_IN_KHZ * CONFIG_TIMER_TICK_MS : TIMER_RELOAD;
++#else
+     if (config_set(CONFIG_DEBUG_BUILD)) {
+         /* check the frequency is correct */
+         word_t gpt_cntfrq = 0;
+@@ -22,6 +32,7 @@ BOOT_CODE void initGenericTimer(void)
+                    gpt_cntfrq, TIMER_CLOCK_HZ);
+         }
+     }
++#endif
+ 
+ #ifdef CONFIG_KERNEL_MCS
+     /* this sets the irq to UINT64_MAX */
