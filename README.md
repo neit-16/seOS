@@ -18,7 +18,7 @@ If `cargo` is not found after `brew bundle` (Homebrew's rustup is keg-only), add
 
 On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake ninja-build python3-venv device-tree-compiler mtools qemu-system-arm`, then run the same two `cargo xtask` commands.
 
-`cargo xtask vbox-test` builds the UEFI disk, boots it in VirtualBox and waits for `init` and the demo.
+`cargo xtask vbox-test` builds the UEFI disk, boots it in VirtualBox and runs the boot test and the demo over the VM's serial port (TCP `127.0.0.1:6001`; while `cargo xtask run --platform vbox` runs, `nc 127.0.0.1 6001` is its console).
 
 ## Commands
 
@@ -45,11 +45,17 @@ kernel/config.cmake    seL4 kernel options (the only place they are set)
 kernel/CMakeLists.txt  boot image project: kernel + elfloader (ADR-15)
 kernel/vbox-arm.dts    VirtualBox's device tree plus a chosen node (ADR-16)
 kernel/patches         seL4 patches for VirtualBox and Hypervisor.framework (ADR-17)
-servers/init           root task: resources, process manager
+servers/init           root task: resources, process manager, init services
+servers/ui             console server (PL011, stdin/stdout/stderr)
+servers/devices        time server (sleep, wall clock)
+drivers/pl011          UART driver (used by ui)
 apps/demo              sample programs (one multi-call binary)
-crates/abi             init <-> process contract (layout, caps, requests)
+crates/abi             init <-> process contract (layout, caps, control codes)
+crates/ipc             handle protocol (host-tested, fuzzed)
+crates/libos           runtime and API for every program
+crates/server          server event loop
+crates/usertimer       shared-timer wake-ups (kernel patch 5)
 crates/elf             ELF loader (host-tested)
-crates/rt              runtime for programs started by init
 crates/resource        kernel object and CSlot allocator (host-tested)
 support/targets        Rust target spec aarch64-sel4-roottask (from rust-sel4)
 xtask                  build/test/measure tool

@@ -55,4 +55,8 @@ impl Kernel for Sel4 {
     fn revoke(&mut self, slot: Slot) -> Result<(), u32> {
         abs(slot).revoke().map_err(code)
     }
+
+    fn delete(&mut self, slot: Slot) -> Result<(), u32> {
+        abs(slot).delete().map_err(code)
+    }
 }

@@ -1,10 +1,10 @@
 #![no_std]
 #![no_main]
 
+mod console;
 mod dtb;
 mod heap;
 mod kernel;
-mod logger;
 mod process;
 mod proctest;
 mod res;
@@ -32,7 +32,10 @@ fn counter_hz() -> u64 {
 #[cfg_attr(feature = "panic-test", allow(unreachable_code, unused_variables))]
 fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let t_start = counter();
-    logger::init();
+    // Kernel printing is off (ui owns the UART): set up the allocator and the UART first.
+    res::init(bootinfo);
+    let dtb = dtb::from_bootinfo(bootinfo);
+    console::init(&dtb);
     log::info!("Hello from Rust root task");
     #[cfg(feature = "panic-test")]
     panic!("panic-test requested");
@@ -59,13 +62,10 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     }
     let hz = counter_hz();
     log::info!("counter: {} kHz", hz / 1000);
-    let dtb = dtb::from_bootinfo(bootinfo);
     log::info!("dtb: {}", dtb.root().model());
-
-    res::init(bootinfo);
     selftest::run(&dtb);
 
-    let (free, root) = res::with(|r| (r.ram_free(), r.owner(res::ROOT)));
+    let root = res::with(|r| r.owner(res::ROOT));
     // Boot image (code, data, .bss incl. allocator metadata) + root CNode + what init allocated.
     let image = bootinfo.user_image_frames().len() * 4096;
     let init_ram = image + res::CNODE_SLOTS * 32 + root.used as usize;
@@ -77,37 +77,51 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     );
 
     // Machine-readable lines for `cargo xtask budget` / `bench`.
-    sel4::debug_println!("METRIC ram_free_bytes={free}");
-    sel4::debug_println!("METRIC init_ram_bytes={init_ram}");
+    crate::out!("METRIC init_ram_bytes={init_ram}");
     // The counter starts with the VM, so these include firmware, loader and kernel boot.
     let us = |ticks: u64| ticks * 1_000_000 / hz;
-    sel4::debug_println!("METRIC boot_to_init_us={}", us(t_start));
-    sel4::debug_println!("METRIC init_ready_us={}", us(counter()));
+    crate::out!("METRIC boot_to_init_us={}", us(t_start));
+    crate::out!("METRIC init_ready_us={}", us(counter()));
     // Waits for RTC seconds, so it runs after the boot-time metrics.
     selftest::irq_and_preemption(&dtb);
     selftest::shared_timer();
     let mut pm = process::Processes::new();
+    pm.start_servers(&dtb).expect("system servers");
+    // RAM after boot (budget 8 MB): measured with ui and devices running.
+    let free = res::with(|r| r.ram_free());
+    crate::out!("METRIC ram_free_bytes={free}");
     proctest::run_all(&mut pm);
-    sel4::debug_println!("INIT READY");
+    // Log bytes lost because ui could not keep up with init (expected: 0).
+    crate::out!("METRIC log_dropped_bytes={}", console::dropped());
+    crate::out!("INIT READY");
     demo(&mut pm)
 }
 
-/// earlier demo: a crashing program is removed while the others keep running.
+/// earlier and 03 demos: a crashing program is removed while the others keep running; then
+/// the console: a program asks for a name, sleeps, tells the time; typed input is never lost;
+/// a program starts three children and waits for them.
 fn demo(pm: &mut process::Processes) -> ! {
+    use process::Priority::{Background, Focus};
     let mut counter = 0;
     for name in ["hello", "counter", "spin", "crash"] {
-        match pm.spawn(name, &[], &[], process::Priority::Background) {
+        match pm.spawn(name, &[], None, Background) {
             Ok(pid) if name == "counter" => counter = pid,
             Ok(_) => {}
             Err(e) => log::error!("demo: spawn {name}: {e:?}"),
         }
     }
     pm.wait(counter);
-    let spin = pm.alive();
     pm.kill_all();
-    log::info!(
-        "DEMO DONE: counter finished while spin ran; crash was removed ({spin} left, killed)"
-    );
+    log::info!("demo: counter finished while spin ran; crash was removed");
+    for name in ["echo", "typing", "parent"] {
+        match pm.spawn(name, &[], None, Focus) {
+            Ok(pid) => {
+                pm.wait(pid);
+            }
+            Err(e) => log::error!("demo: spawn {name}: {e:?}"),
+        }
+    }
+    log::info!("DEMO DONE");
     loop {
         pm.handle_next();
     }

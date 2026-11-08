@@ -1,8 +1,8 @@
 {
-  "init_bytes": 109320,
-  "image_bytes": 439408,
-  "ram_used_bytes": 3712816,
-  "init_ram_bytes": 1384448,
-  "rust_loc": 2172,
+  "init_bytes": 168152,
+  "image_bytes": 414320,
+  "ram_used_bytes": 4016032,
+  "init_ram_bytes": 1449984,
+  "rust_loc": 3685,
   "deps": 6
 }

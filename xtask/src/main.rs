@@ -54,11 +54,17 @@ const PY_DEPS: &[&str] = &[
 const QEMU_MEM_MIB: usize = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const VM: &str = "sel4-os";
+/// The VM's UART 1 is a TCP server on this host port: xtask reads output and sends input.
+const VBOX_SERIAL_PORT: &str = "6001";
 const DISK_SECTORS: u64 = 64 << 11; // 64 MiB
 const ESP_FIRST: u64 = 2048; // 1 MiB aligned
 
 /// Speed budgets from the project plan, checked by `bench` when timings are valid.
-const SPEED_BUDGETS: &[(&str, u64)] = &[("ipc_roundtrip_ns", 2_000), ("spawn_exit_us", 5_000)];
+const SPEED_BUDGETS: &[(&str, u64)] = &[
+    ("read_0_ns", 2_000),
+    ("read_64k_ns", 20_000),
+    ("spawn_exit_us", 5_000),
+];
 
 /// MVP budgets from the project plan.
 const BUDGETS: &[(&str, u64)] = &[
@@ -90,7 +96,6 @@ impl Platform {
 
 enum Step<'a> {
     Expect(&'a str),
-    #[allow(dead_code)] // used by interactive tests on
     Send(&'a str),
 }
 
@@ -404,7 +409,9 @@ fn cargo() -> Command {
 fn cargo_sel4(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
-        .env("DEMO_ELF", demo_elf())
+        .env("DEMO_ELF", app_elf("demo"))
+        .env("UI_ELF", app_elf("ui"))
+        .env("DEVICES_ELF", app_elf("devices"))
         .args([
             subcommand,
             "-Zunstable-options",
@@ -424,27 +431,23 @@ fn cargo_sel4(subcommand: &str) -> Command {
 fn cargo_app(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
-        .args([
-            subcommand,
-            "-Zunstable-options",
-            "-p",
-            "demo",
-            "--target",
-            APP_TARGET,
-        ])
+        .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
+        .args(["-p", "demo", "-p", "ui", "-p", "devices"])
         .args([
             "--release",
-            "-Zbuild-std=core,compiler_builtins",
+            "-Zbuild-std=core,alloc,compiler_builtins",
             "-Zbuild-std-features=compiler-builtins-mem",
         ]);
     cmd
 }
 
-fn demo_elf() -> PathBuf {
+/// A program `init` embeds: the sample programs (`demo`) and the system servers.
+fn app_elf(name: &str) -> PathBuf {
     root()
         .join("target")
         .join(APP_TARGET)
-        .join("release/demo.elf")
+        .join("release")
+        .join(format!("{name}.elf"))
 }
 
 fn build_apps() -> Result {
@@ -536,26 +539,43 @@ fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("qemu-system-aarch64: {e}"))?;
-    let mut stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
     let mut stdin = child.stdin.take().unwrap();
+    let result = drive(stdout, &mut stdin, steps, &mut || Ok(()));
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// Runs `steps` against a serial console (QEMU's stdio, VirtualBox's TCP serial port): waits for
+/// each expected string in order, sends input. `alive` is polled every second while waiting, to
+/// fail fast when the machine stops. Returns everything printed.
+fn drive(
+    mut console: impl Read + Send + 'static,
+    input: &mut impl Write,
+    steps: &[Step],
+    alive: &mut dyn FnMut() -> Result,
+) -> Result<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+        while let Ok(n @ 1..) = console.read(&mut buf) {
             if tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
     });
-
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let (mut out, mut cursor) = (String::new(), 0);
     let mut result = Ok(());
     'steps: for step in steps {
         match step {
-            Step::Send(input) => {
-                if let Err(e) = stdin.write_all(input.as_bytes()) {
-                    result = Err(format!("writing to qemu: {e}"));
+            Step::Send(text) => {
+                if let Err(e) = input
+                    .write_all(text.as_bytes())
+                    .and_then(|()| input.flush())
+                {
+                    result = Err(format!("writing to the console: {e}"));
                     break;
                 }
             }
@@ -565,19 +585,56 @@ fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
                     break;
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(left) {
+                if left.is_zero() {
+                    result = Err(format!("timed out waiting for {want:?}"));
+                    break 'steps;
+                }
+                match rx.recv_timeout(left.min(Duration::from_secs(1))) {
                     Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk)),
-                    Err(_) => {
-                        result = Err(format!("timed out waiting for {want:?}"));
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(e) = alive() {
+                            result = Err(e);
+                            break 'steps;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        result = Err(format!("console closed while waiting for {want:?}"));
                         break 'steps;
                     }
                 }
             },
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
     result.map(|()| out.clone()).map_err(|e| with_tail(e, &out))
+}
+
+/// 1,000 characters typed as ten lines, then `end` (none may be lost).
+fn typed_input() -> String {
+    let line: String = ('a'..='z').cycle().take(100).collect();
+    format!("{}end\r", format!("{line}\r").repeat(10))
+}
+
+/// The boot test and the demo, with console input (the same on QEMU and VirtualBox).
+fn demo_steps(typed: &str) -> Vec<Step<'_>> {
+    vec![
+        Step::Expect("Hello from Rust root task"),
+        Step::Expect("RESOURCE SELFTEST: PASS"),
+        Step::Expect("PROCESS TESTS: PASS"),
+        Step::Expect("INIT READY"),
+        // the crash is removed, the counter keeps counting to the end.
+        Step::Expect("(crash): data access fault"),
+        Step::Expect("counter: 10"),
+        // console input to the foreground program, sleep, wall clock, spawn/wait.
+        Step::Expect("What is your name?"),
+        Step::Send("Alice\r"),
+        Step::Expect("Hello, Alice!"),
+        Step::Expect("Time now:"),
+        Step::Expect("Type, then a line with: end"),
+        Step::Send(typed),
+        Step::Expect("typed 1000 chars"),
+        Step::Expect("parent: child"),
+        Step::Expect("DEMO DONE"),
+    ]
 }
 
 fn with_tail(e: String, out: &str) -> String {
@@ -596,19 +653,8 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 fn test(verbose: bool) -> Result {
     let loader = build(Platform::Qemu, false)?;
     let start = Instant::now();
-    let out = boot(
-        &loader,
-        &[
-            Step::Expect("Hello from Rust root task"),
-            Step::Expect("RESOURCE SELFTEST: PASS"),
-            Step::Expect("PROCESS TESTS: PASS"),
-            Step::Expect("INIT READY"),
-            // earlier demo: the crash is removed, the counter keeps counting to the end.
-            Step::Expect("(crash): data access fault"),
-            Step::Expect("counter: 10"),
-            Step::Expect("DEMO DONE"),
-        ],
-    )?;
+    let typed = typed_input();
+    let out = boot(&loader, &demo_steps(&typed))?;
     if verbose {
         print!("{out}");
     }
@@ -993,7 +1039,6 @@ fn vbox_serial() -> PathBuf {
 /// Creates the VirtualBox VM with the README section 6 device set. kernel/vbox-arm.dts was
 /// dumped from exactly this configuration: change both together (ADR-16).
 fn vbox_create() -> Result {
-    let serial = vbox_serial().display().to_string();
     vbox(&[
         "createvm",
         "--name",
@@ -1020,8 +1065,8 @@ fn vbox_create() -> Result {
         "--audio-enabled=off",
         "--uart1=0x3f8",
         "4",
-        "--uart-mode1=file",
-        &serial,
+        "--uart-mode1=tcpserver",
+        VBOX_SERIAL_PORT,
     ])?;
     vbox(&[
         "storagectl",
@@ -1035,7 +1080,7 @@ fn vbox_create() -> Result {
         "--portcount",
         "1",
     ])?;
-    println!("created VM {VM}; serial log: {serial}");
+    println!("created VM {VM}; serial console on tcp://127.0.0.1:{VBOX_SERIAL_PORT}");
     Ok(())
 }
 
@@ -1090,48 +1135,54 @@ fn vbox_run(release: bool, kind: Option<&str>) -> Result {
         "VDI",
     ])?;
     vbox(&[&slot[..], &["--type", "hdd", "--medium", &vdi_s]].concat())?;
-    fs::write(vbox_serial(), "").map_err(|e| e.to_string())?;
+    // VMs made wrote their serial port to a file; console input needs TCP.
+    vbox(&[
+        "modifyvm",
+        VM,
+        "--uart-mode1",
+        "tcpserver",
+        VBOX_SERIAL_PORT,
+    ])?;
     vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
-    println!("serial log: {}", vbox_serial().display());
+    println!("serial console: nc 127.0.0.1 {VBOX_SERIAL_PORT}");
     Ok(())
 }
 
-/// Boots the VM headless and waits for init in the serial log (the VirtualBox check).
+/// Boots the VM headless and runs the boot test and the demo over its serial port, with
+/// console input (the VirtualBox check). The output goes to target/vbox/serial.log.
 fn vbox_test() -> Result {
     let start = Instant::now();
     vbox_run(false, Some("headless"))?;
     let booted = Instant::now();
-    let mut checked = Instant::now();
-    let result = loop {
-        let log = fs::read_to_string(vbox_serial()).unwrap_or_default();
-        // init's self-tests, then the demo (DoD: the demo runs on VirtualBox).
-        if ["INIT READY", "DEMO DONE"].iter().all(|s| log.contains(s)) {
-            break Ok(log);
-        }
-        if ["halting...", "panicked at"]
-            .iter()
-            .any(|s| log.contains(s))
-        {
-            break Err(with_tail("boot failed".into(), &log));
-        }
-        if booted.elapsed() > BOOT_TIMEOUT {
-            break Err(with_tail(
-                "timed out waiting for INIT READY and DEMO DONE".into(),
-                &log,
-            ));
-        }
-        // VirtualBox stops the VM on an emulation assertion; say so instead of waiting it out.
-        if checked.elapsed() > Duration::from_secs(1) {
-            checked = Instant::now();
-            if let Some(state) = vm_info("VMState").filter(|s| s != "running") {
-                let logs = vm_info("LogFldr").unwrap_or_default();
-                let e = format!("VM stopped ({state}); see {logs}/VBox.log");
-                break Err(with_tail(e, &log));
+    let addr = format!("127.0.0.1:{VBOX_SERIAL_PORT}");
+    let console = loop {
+        match std::net::TcpStream::connect(&addr) {
+            Ok(c) => break Ok(c),
+            Err(_) if booted.elapsed() < Duration::from_secs(30) => {
+                thread::sleep(Duration::from_millis(200))
             }
+            Err(e) => break Err(format!("VM serial port {addr}: {e}")),
         }
-        thread::sleep(Duration::from_millis(200));
     };
+    let result = console.and_then(|mut input| {
+        let output = input.try_clone().map_err(|e| e.to_string())?;
+        let typed = typed_input();
+        // VirtualBox stops the VM on an emulation assertion; say so instead of waiting it out.
+        let mut alive = || match vm_info("VMState").filter(|s| s != "running") {
+            Some(state) => {
+                let logs = vm_info("LogFldr").unwrap_or_default();
+                Err(format!("VM stopped ({state}); see {logs}/VBox.log"))
+            }
+            None => Ok(()),
+        };
+        drive(output, &mut input, &demo_steps(&typed), &mut alive)
+    });
     vbox_quiet(&["controlvm", VM, "poweroff"]);
+    let log = match &result {
+        Ok(log) => log.clone(),
+        Err(e) => e.clone(),
+    };
+    fs::write(vbox_serial(), &log).map_err(|e| e.to_string())?;
     let log = result?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");

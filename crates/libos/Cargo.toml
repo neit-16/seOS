@@ -1,8 +1,10 @@
 [package]
-name = "rt"
+name = "libos"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 abi.workspace = true
+ipc.workspace = true
+dlmalloc.workspace = true
 sel4-sys.workspace = true

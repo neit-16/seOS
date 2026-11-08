@@ -44,3 +44,9 @@ pub fn device(dtb: &Fdt, compat: &str) -> Option<Device> {
         irq,
     })
 }
+
+/// Whether the first node with `compatible` string `compat` has property `prop`.
+pub fn has_property(dtb: &Fdt, compat: &str, prop: &str) -> bool {
+    dtb.find_compatible(&[compat])
+        .is_some_and(|n| n.property(prop).is_some())
+}

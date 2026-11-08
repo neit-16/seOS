@@ -154,3 +154,12 @@
 		seL4,kernel-devices = &{/pl011@00000000ffdde000}, &{/intc@00000000fcd30000}, &{/timer};
 	};
 };
+
+/*
+ * Emulation quirk (ours, not from VirtualBox): VirtualBox's PL011 treats a set UARTIMSC bit as
+ * "masked", the opposite of the ARM spec, and never raises TX interrupts, so it cannot be
+ * detected at run time. ui reads this property to set the receive interrupt mask correctly.
+ */
+&{/pl011@00000000ffdde000} {
+	os,imsc-inverted;
+};

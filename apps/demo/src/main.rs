@@ -1,16 +1,20 @@
-//! Sample and test programs, one multi-call binary (ADR-11): the program name
-//! (first argument) picks the command.
+//! Sample and test programs, one multi-call binary (ADR-11): the program name (first argument)
+//! picks the command. Written against `libos` only.
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::ptr;
+use core::time::Duration;
 
-use rt::sys::{seL4_MessageInfo, seL4_Word};
-use rt::{abi, println};
+use libos::{abi, eprintln, println};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 
-rt::entry!(main);
+libos::entry!(main);
 
-fn main(args: rt::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
     match args.get(0).unwrap_or("") {
         "hello" => {
             println!("Hello from a process");
@@ -32,23 +36,28 @@ fn main(args: rt::Args) -> i64 {
             // SAFETY: none; HEAP_BASE is unmapped here (another process's heap is not visible).
             unsafe { ptr::read_volatile(abi::HEAP_BASE as *const u64) as i64 }
         }
-        "pause" => rt::pause(),
-        "ipc-server" => ipc_server(),
+        "pause" => {
+            // Waiting for ourselves never ends: blocks until killed.
+            let _ = libos::wait(libos::getpid());
+            1
+        }
+        "ipc-server" => server::run(&mut Echo),
         "ipc-client" => ipc_client(),
+        "echo" => echo(),
+        "typing" => typing(),
+        "parent" => parent(),
         name => {
-            println!("demo: unknown program {name}");
+            eprintln!("demo: unknown program {name}");
             127
         }
     }
 }
 
-/// Prints `1..=n`, one number about every 100 ms (busy waiting: no timer service yet).
+/// Prints `1..=n`, one number every 100 ms (`sleep`: one-shot timer in `devices`).
 fn counter(n: u64) -> i64 {
-    let step = rt::counter_hz() / 10;
     for i in 1..=n {
-        let until = rt::counter() + step;
-        while rt::counter() < until {
-            core::hint::spin_loop();
+        if libos::sleep(Duration::from_millis(100)).is_err() {
+            return 1;
         }
         println!("counter: {i}");
     }
@@ -68,55 +77,145 @@ fn jump_to_data() -> i64 {
     1
 }
 
-/// Grows the heap 64 KiB at a time until init refuses, touching every page.
+/// Grows a vector 64 KiB at a time until the program's memory pool is exhausted.
 fn hog() -> i64 {
     const STEP: usize = 64 << 10;
-    let mut total = 0;
-    while let Some(p) = rt::grow(STEP) {
-        // SAFETY: init mapped STEP fresh bytes at p.
-        unsafe { ptr::write_bytes(p, 0xa5, STEP) };
-        total += STEP;
+    let mut v: Vec<u8> = Vec::new();
+    while v.try_reserve_exact(STEP).is_ok() {
+        v.resize(v.len() + STEP, 0xa5);
     }
-    println!("hog: out of memory after {} KiB", total / 1024);
+    println!("hog: out of memory after {} KiB", v.len() / 1024);
     0
 }
 
-/// Writes a value into its own heap at HEAP_BASE, then waits to be killed.
-fn keep() -> ! {
-    let p = rt::grow(abi::PAGE).expect("heap") as *mut u64;
-    // SAFETY: one fresh page at p.
-    unsafe { p.write_volatile(0x5ec2e7) };
-    rt::pause()
+/// Puts a value on its heap (at HEAP_BASE), then waits to be killed.
+fn keep() -> i64 {
+    let v: Vec<u64> = alloc::vec![0x5ec2e7; 512];
+    let _ = libos::wait(libos::getpid());
+    v[0] as i64
 }
 
-fn ipc_server() -> ! {
-    let ep = abi::CAP_HANDLES as seL4_Word;
-    let ipc = rt::ipc_buffer();
-    let (mut info, _) = ipc.seL4_Recv(ep, ());
-    loop {
-        // Echo MR0 + 1 back: the message stays in registers (fastpath, ADR-13).
-        ipc.msg[0] += 1;
-        (info, _) = ipc.seL4_ReplyRecv(ep, info, ());
-    }
-}
+/// The sample server: echoes through the session region; also the other end of the
+/// IPC benchmark.
+struct Echo;
 
-/// Times `seL4_Call` + `seL4_ReplyRecv` round trips to `ipc-server`.
-fn ipc_client() -> i64 {
-    const ROUNDS: u64 = 100_000;
-    let ep = abi::CAP_HANDLES as seL4_Word;
-    let ipc = rt::ipc_buffer();
-    let info = seL4_MessageInfo::new(0, 0, 0, 1);
-    let start = rt::counter();
-    for i in 0..ROUNDS {
-        ipc.msg[0] = i as seL4_Word;
-        ipc.seL4_Call(ep, info.clone());
-        if ipc.msg[0] != i as seL4_Word + 1 {
-            println!("ipc-client: wrong reply");
-            return 1;
+impl Handler for Echo {
+    fn request(&mut self, _ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        let (offset, len) = (req.offset as usize, req.len as usize);
+        let Some(region) = server::shm(badge).get_mut(offset..offset.saturating_add(len)) else {
+            return Reply::Now(Response::err(Status::TooLarge));
+        };
+        match req.op {
+            // Read: fill the client's buffer.
+            Op::Read => {
+                region.fill(0x5a);
+                Reply::Now(Response::ok(len as u64))
+            }
+            // Write: report the bytes' sum, proving the server sees the client's data.
+            Op::Write => {
+                let sum: u64 = region.iter().map(|&b| b as u64).sum();
+                Reply::Now(Response::ok(sum))
+            }
+            _ => Reply::Now(Response::err(Status::BadRequest)),
         }
     }
-    let ticks = rt::counter() - start;
-    let ns = ticks * 1_000_000_000 / rt::counter_hz() / ROUNDS;
-    println!("METRIC ipc_roundtrip_ns={ns}");
+}
+
+/// Times handle requests to `ipc-server`: a 0-byte read, a 64 KiB read through the
+/// shared region, and checks that a write reaches the server.
+fn ipc_client() -> i64 {
+    const ROUNDS: u32 = 10_000;
+    let server = libos::connected();
+    let time = |len: usize, rounds: u32| {
+        let start = libos::now();
+        for _ in 0..rounds {
+            if server.read(0, len) != Ok(len) {
+                return None;
+            }
+        }
+        Some((libos::now() - start).as_nanos() as u64 / rounds as u64)
+    };
+    let (Some(empty), Some(big)) = (time(0, ROUNDS), time(abi::SHM_CONNECT_SIZE, ROUNDS / 10))
+    else {
+        eprintln!("ipc-client: read failed");
+        return 1;
+    };
+    let shm = libos::connect_shm();
+    if shm.iter().any(|&b| b != 0x5a) {
+        eprintln!("ipc-client: read data wrong");
+        return 1;
+    }
+    shm[..4].copy_from_slice(&[1, 2, 3, 4]);
+    if server.write(0, 4) != Ok(10) {
+        eprintln!("ipc-client: write not seen by the server");
+        return 1;
+    }
+    println!("METRIC read_0_ns={empty}");
+    println!("METRIC read_64k_ns={big}");
+    0
+}
+
+/// The earlier demo program: asks for a name, greets, sleeps a second, prints the time.
+fn echo() -> i64 {
+    println!("What is your name?");
+    let mut buf = [0u8; 128];
+    let name = match libos::read_line(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("echo: {e:?}");
+            return 1;
+        }
+    };
+    println!("Hello, {name}!");
+    let before = libos::now();
+    if libos::sleep(Duration::from_secs(1)).is_err() {
+        return 1;
+    }
+    let slept = (libos::now() - before).as_millis();
+    let secs = libos::wall_clock().unwrap_or(0);
+    let (h, m, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    println!("Slept {slept} ms. Time now: {h:02}:{m:02}:{s:02} UTC");
+    0
+}
+
+/// Counts typed characters until a line `end` (1,000 characters typed in a row,
+/// none lost).
+fn typing() -> i64 {
+    println!("Type, then a line with: end");
+    let mut buf = [0u8; 256];
+    let mut total = 0;
+    loop {
+        match libos::read_line(&mut buf) {
+            Ok("end") => break,
+            Ok(line) => total += line.len(),
+            Err(e) => {
+                eprintln!("typing: {e:?}");
+                return 1;
+            }
+        }
+    }
+    println!("typed {total} chars");
+    0
+}
+
+/// Starts three children and waits for each (it demo).
+fn parent() -> i64 {
+    let mut pids = [0; 3];
+    for (i, pid) in pids.iter_mut().enumerate() {
+        let code = alloc::format!("{}", i + 1);
+        match libos::spawn("exit", &[&code]) {
+            Ok(p) => *pid = p,
+            Err(e) => {
+                eprintln!("parent: spawn: {e:?}");
+                return 1;
+            }
+        }
+    }
+    for pid in pids {
+        match libos::wait(pid) {
+            Ok(code) => println!("parent: child {pid} exited with {code}"),
+            Err(e) => eprintln!("parent: wait {pid}: {e:?}"),
+        }
+    }
     0
 }

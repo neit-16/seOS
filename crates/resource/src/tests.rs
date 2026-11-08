@@ -97,6 +97,12 @@ impl Kernel for Mock {
         self.revoke_rec(slot);
         Ok(())
     }
+
+    fn delete(&mut self, slot: Slot) -> Result<(), u32> {
+        self.revoke_rec(slot);
+        self.caps[slot as usize] = Cap::default();
+        Ok(())
+    }
 }
 
 /// Root untyped caps live in slots `0..untypeds.len()`, the remaining slots up to `slots` are free.
@@ -221,4 +227,26 @@ fn freeing_wrong_slots_is_an_error() {
     a.free(s).unwrap();
     assert_eq!(a.free(s), Err(Error::NotAllocated));
     assert_eq!(a.free(9999), Err(Error::NotAllocated));
+}
+
+#[test]
+fn copy_slots_are_freed_with_their_owner() {
+    let mut a = setup(64, &[(0x10_0000, 16, false)]);
+    let slots = a.slots_free();
+    let frame = a.alloc(3, Obj::Page).unwrap();
+    let copy = a.alloc_copy(3).unwrap();
+    assert_ne!(frame, copy);
+    a.free_owner(3).unwrap();
+    // Pieces split for the frame keep their slots; the copy slot comes back.
+    a.alloc(3, Obj::Page).unwrap();
+    a.free_owner(3).unwrap();
+    let after_one_round = a.slots_free();
+    for _ in 0..100 {
+        a.alloc(3, Obj::Page).unwrap();
+        a.alloc_copy(3).unwrap();
+        a.free_owner(3).unwrap();
+    }
+    assert_eq!(a.slots_free(), after_one_round);
+    assert!(after_one_round <= slots);
+    assert_eq!(a.owner(3).objects, 0);
 }

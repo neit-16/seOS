@@ -10,6 +10,9 @@ panic-test = []
 [dependencies]
 abi.workspace = true
 elf.workspace = true
+ipc.workspace = true
+pl011.workspace = true
+usertimer.workspace = true
 dlmalloc.workspace = true
 fdt.workspace = true
 log.workspace = true

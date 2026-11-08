@@ -1,9 +1,5 @@
 //! The root task's single resource allocator, plus IRQ handler caps.
 
-mod label {
-    include!(concat!(env!("OUT_DIR"), "/label.rs"));
-}
-
 use core::cell::RefCell;
 
 use resource::{Allocator, Error, Meta, Owner, Slot};
@@ -83,15 +79,11 @@ pub fn irq(irq: usize, edge: bool) -> Result<Slot, Error> {
 /// Registers `ntfn` to be signalled when `CNTVCT` reaches `deadline` (patch 5, ADR-17);
 /// `u64::MAX` cancels. One shared deadline for the whole system: `devices` owns it.
 pub fn set_timeout(deadline: u64, ntfn: Slot) -> Result<(), Error> {
-    use crate::kernel::cptr;
-    let info = sel4::MessageInfo::new(label::SET_TIMEOUT, 0, 1, 1);
-    let out = sel4::with_ipc_buffer_mut(|b| {
-        let raw = b.inner_mut();
-        raw.msg[0] = deadline;
-        raw.caps_or_badges[0] = cptr(ntfn).bits();
-        raw.seL4_Call(IRQ_CONTROL.cptr().bits(), info.into_inner())
-    });
-    match sel4::MessageInfo::from_inner(out).label() {
+    let irq_control = IRQ_CONTROL.cptr().bits();
+    let ntfn = crate::kernel::cptr(ntfn).bits();
+    match sel4::with_ipc_buffer_mut(|b| {
+        usertimer::set_timeout(b.inner_mut(), irq_control, deadline, ntfn)
+    }) {
         0 => Ok(()),
         code => Err(Error::Kernel(code as u32)),
     }

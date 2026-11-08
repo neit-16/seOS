@@ -46,6 +46,8 @@ pub trait Kernel {
     fn retype(&mut self, untyped: Slot, obj: Self::Object, dest: Slot) -> Result<(), u32>;
     /// Deletes every cap derived from `slot`, leaving `slot` itself in place.
     fn revoke(&mut self, slot: Slot) -> Result<(), u32>;
+    /// Deletes the cap in `slot` (a no-op if it is already empty).
+    fn delete(&mut self, slot: Slot) -> Result<(), u32>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,9 @@ enum State {
     /// Untyped with children: split into halves, or holding one object.
     Parent,
     Object,
+    /// A slot holding a copy of some cap (e.g. a frame mapped a second time), owned so that
+    /// `free_owner` deletes it.
+    Copy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,6 +220,19 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         self.slots_free += 1;
     }
 
+    /// An empty slot for a cap copy (minted endpoint, frame mapped twice, ...) that belongs to
+    /// `owner`: `free`/`free_owner` delete the cap and return the slot. Costs no RAM.
+    pub fn alloc_copy(&mut self, owner: Owner) -> Result<Slot, Error> {
+        let s = self.alloc_slot()?;
+        self.meta[s as usize] = Meta {
+            owner,
+            state: State::Copy,
+            ..Meta::EMPTY
+        };
+        self.push(List::Owner(owner), s);
+        Ok(s)
+    }
+
     /// Allocates a kernel object from RAM, charged to `owner`.
     pub fn alloc(&mut self, owner: Owner, obj: K::Object) -> Result<Slot, Error> {
         let bits = K::size_bits(obj).max(MIN_UNTYPED_BITS);
@@ -266,6 +284,12 @@ impl<'m, K: Kernel> Allocator<'m, K> {
     /// Frees an object from `alloc`/`alloc_device`, deleting all caps derived from it.
     pub fn free(&mut self, slot: Slot) -> Result<(), Error> {
         let m = *self.meta.get(slot as usize).ok_or(Error::NotAllocated)?;
+        if m.state == State::Copy {
+            self.kernel.delete(slot).map_err(Error::Kernel)?;
+            self.unlink(List::Owner(m.owner), slot);
+            self.free_slot(slot);
+            return Ok(());
+        }
         if m.state != State::Object {
             return Err(Error::NotAllocated);
         }

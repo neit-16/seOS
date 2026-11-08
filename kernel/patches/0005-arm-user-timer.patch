@@ -1,8 +1,8 @@
 diff --git a/include/model/statedata.h b/include/model/statedata.h
-index e1b4830..04989b4 100644
+index e1b4830..8f1305a 100644
 --- a/include/model/statedata.h
 +++ b/include/model/statedata.h
-@@ -106,6 +106,11 @@ extern word_t ksDomScheduleIdx;
+@@ -106,6 +106,12 @@ extern word_t ksDomScheduleIdx;
  extern dom_t ksCurDomain;
  extern word_t ksDomScheduleStart;
  extern ticks_t ksDomainTime;
@@ -10,6 +10,7 @@ index e1b4830..04989b4 100644
 +/* One-shot user wake-up: ksUserTimerNtfn is signalled once ksUserTimerDeadline passes. */
 +extern ticks_t ksUserTimerDeadline;
 +extern notification_t *ksUserTimerNtfn;
++extern word_t ksUserTimerBadge;
 +#endif
  
  extern char ksIdleThreadTCB[CONFIG_MAX_NUM_NODES][BIT(seL4_TCBBits)];
@@ -61,7 +62,7 @@ index 1fbca70..e84228c 100644
    config_set(KernelAarch64VspaceS2StartL1 AARCH64_VSPACE_S2_START_L1 "ON")
  else()
 diff --git a/src/arch/arm/object/interrupt.c b/src/arch/arm/object/interrupt.c
-index 097d4ba..686b434 100644
+index 097d4ba..a663ae6 100644
 --- a/src/arch/arm/object/interrupt.c
 +++ b/src/arch/arm/object/interrupt.c
 @@ -9,6 +9,10 @@
@@ -75,7 +76,7 @@ index 097d4ba..686b434 100644
  
  static exception_t Arch_invokeIRQControl(irq_t irq, cte_t *handlerSlot, cte_t *controlSlot, bool_t trigger)
  {
-@@ -199,6 +203,25 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length,
+@@ -199,6 +203,27 @@ exception_t Arch_decodeIRQControlInvocation(word_t invLabel, word_t length,
          }
          return Arch_invokeIRQControl(irq, destSlot, srcSlot, trigger);
  #endif /* ENABLE_SMP_SUPPORT */
@@ -94,6 +95,8 @@ index 097d4ba..686b434 100644
 +            return EXCEPTION_SYSCALL_ERROR;
 +        }
 +        ksUserTimerNtfn = NTFN_PTR(cap_notification_cap_get_capNtfnPtr(ntfnCap));
++        /* Signal with the cap's badge, so a server sharing a bound notification can tell it apart. */
++        ksUserTimerBadge = cap_notification_cap_get_capNtfnBadge(ntfnCap);
 +        ksUserTimerDeadline = getSyscallArg(0, buffer);
 +        setThreadState(NODE_STATE(ksCurThread), ThreadState_Restart);
 +        return EXCEPTION_NONE;
@@ -102,7 +105,7 @@ index 097d4ba..686b434 100644
          current_syscall_error.type = seL4_IllegalOperation;
          return EXCEPTION_SYSCALL_ERROR;
 diff --git a/src/kernel/thread.c b/src/kernel/thread.c
-index 581327f..1cbc645 100644
+index 581327f..793623e 100644
 --- a/src/kernel/thread.c
 +++ b/src/kernel/thread.c
 @@ -6,6 +6,7 @@
@@ -124,7 +127,7 @@ index 581327f..1cbc645 100644
 +        SYSTEM_READ_64(CNT_CT, now);
 +        if (now >= ksUserTimerDeadline) {
 +            ksUserTimerDeadline = (ticks_t) -1;
-+            sendSignal(ksUserTimerNtfn, 0);
++            sendSignal(ksUserTimerNtfn, ksUserTimerBadge);
 +        }
 +    }
 +#endif
@@ -132,16 +135,17 @@ index 581327f..1cbc645 100644
  #endif
  
 diff --git a/src/model/statedata.c b/src/model/statedata.c
-index fa03458..d979728 100644
+index fa03458..92c7609 100644
 --- a/src/model/statedata.c
 +++ b/src/model/statedata.c
-@@ -85,6 +85,10 @@ dom_t ksCurDomain;
+@@ -85,6 +85,11 @@ dom_t ksCurDomain;
  
  /* Domain timeslice remaining */
  ticks_t ksDomainTime;
 +#ifdef CONFIG_ARM_USER_TIMER
 +ticks_t ksUserTimerDeadline = (ticks_t) -1;
 +notification_t *ksUserTimerNtfn = NULL;
++word_t ksUserTimerBadge;
 +#endif
  
  /* An index into ksDomSchedule for active domain and duration. */

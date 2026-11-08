@@ -9,6 +9,7 @@ seL4 has no platform for VirtualBox's ARMv8Virtual machine. Adding one means ker
 - Build the `qemu-arm-virt` platform with `KernelCustomDTS=kernel/vbox-arm.dts` for VirtualBox (`--platform vbox` in xtask). The kernel then takes RAM, GIC, timer and UART addresses from that file.
 - `kernel/vbox-arm.dts` is VirtualBox's own DTB for the `vbox-create` VM, dumped with `VBoxManage setextradata <vm> VBoxInternal2/DumpDtb <file>`, plus a `chosen` node naming the console (PL011) and the kernel's devices (GIC, timer). VirtualBox provides no `chosen` node.
 - `init` reads device addresses and IRQs from the DTB it gets in bootinfo, never from constants.
+- Emulation quirks that cannot be detected at run time are described in that DTS with our own properties (`os,imsc-inverted` on the PL011, ADR-19).
 
 ## Rejected alternatives
 A new seL4 platform directory: more kernel code than the three small patches of ADR-17.

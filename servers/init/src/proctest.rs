@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use resource::Slot;
-use sel4::{ObjectBlueprint, TranslationTableObjectType};
+use sel4::TranslationTableObjectType;
 
 use crate::kernel::cap;
 use crate::process::{Exit, Pid, Priority, Processes, SpawnError};
@@ -17,7 +17,7 @@ fn us(ticks: u64) -> u64 {
 }
 
 fn spawn(pm: &mut Processes, name: &str, args: &[&str], prio: Priority) -> Pid {
-    pm.spawn(name, args, &[], prio)
+    pm.spawn(name, args, None, prio)
         .unwrap_or_else(|e| panic!("spawn {name}: {e:?}"))
 }
 
@@ -45,7 +45,7 @@ fn exit_codes(pm: &mut Processes) {
     assert_eq!(run(pm, "hello", &[]), Exit::Code(0));
     assert_eq!(run(pm, "exit", &["42"]), Exit::Code(42));
     assert!(matches!(
-        pm.spawn("nope", &[], &[], Priority::Focus),
+        pm.spawn("nope", &[], None, Priority::Focus),
         Err(SpawnError::NoSuchProgram)
     ));
     log::info!("exit codes: hello 0, exit 42; unknown program refused");
@@ -60,7 +60,7 @@ fn process_cost(pm: &mut Processes) {
         ram <= 256 << 10,
         "a process costs {ram} bytes (budget 256 KiB)"
     );
-    sel4::debug_println!("METRIC process_ram_bytes={ram}");
+    crate::out!("METRIC process_ram_bytes={ram}");
     log::info!("process cost: {} KiB", ram >> 10);
 }
 
@@ -76,7 +76,7 @@ fn spawn_exit_churn(pm: &mut Processes) {
     let each = us(counter() - start) / 1000;
     let after = res::with(|r| (r.ram_free(), r.slots_free()));
     assert_eq!(before, after, "1000 spawn/exit rounds leaked (ram, slots)");
-    sel4::debug_println!("METRIC spawn_exit_us={each}");
+    crate::out!("METRIC spawn_exit_us={each}");
     log::info!("1000 spawn/exit: no RAM or slot leaked, {each} us each");
 }
 
@@ -119,16 +119,18 @@ fn asid_limit(pm: &mut Processes) {
             Err(e) => panic!("ASID assign: {e:?}"),
         }
     }
-    let refused = pm.spawn("hello", &[], &[], Priority::Focus);
+    let refused = pm.spawn("hello", &[], None, Priority::Focus);
     assert!(
         matches!(refused, Err(SpawnError::TooManyProcesses)),
         "{refused:?}"
     );
     res::with(|r| r.free_owner(TEST)).expect("free VSpaces");
     assert_eq!(run(pm, "hello", &[]), Exit::Code(0));
-    // ASID 0 is invalid and init has 1, so 254 are free.
-    assert_eq!(taken.len(), 254);
-    log::info!("ASID limit: 254 address spaces besides init, then spawn refused cleanly");
+    // ASID 0 is invalid, init has 1, ui and devices one each: 252 are free.
+    assert_eq!(taken.len(), 252);
+    log::info!(
+        "ASID limit: 252 address spaces besides init, ui, devices; then spawn refused cleanly"
+    );
 }
 
 /// faults are reported and the process is removed; others are not affected.
@@ -166,7 +168,7 @@ fn scheduling(pm: &mut Processes) {
         focus_us < 50_000,
         "focused hello took {focus_us} us with 4 spinners"
     );
-    sel4::debug_println!("METRIC focus_latency_us={focus_us}");
+    crate::out!("METRIC focus_latency_us={focus_us}");
     log::info!(
         "scheduling: with 4 spinners, background hello {rr_us} us (round-robin), focused hello {focus_us} us"
     );
@@ -188,17 +190,18 @@ fn memory_budget(pm: &mut Processes) {
     );
 }
 
-/// IPC round trip between two processes (fastpath, ADR-13).
+/// handle requests between two programs (fastpath, ADR-13): a 0-byte read and a
+/// 64 KiB read through the session's shared region; also checks the parent/child services.
 fn ipc_benchmark(pm: &mut Processes) {
-    let ep = res::with(|r| r.alloc(TEST, ObjectBlueprint::Endpoint)).expect("endpoint");
     let server = pm
-        .spawn("ipc-server", &[], &[ep], Priority::Focus)
+        .spawn("ipc-server", &[], None, Priority::Focus)
         .expect("ipc-server");
     let client = pm
-        .spawn("ipc-client", &[], &[ep], Priority::Focus)
+        .spawn("ipc-client", &[], Some(server), Priority::Focus)
         .expect("ipc-client");
     assert_eq!(pm.wait(client), Exit::Code(0));
     pm.kill(server);
-    res::with(|r| r.free_owner(TEST)).expect("free endpoint");
-    log::info!("ipc: benchmark done (METRIC ipc_roundtrip_ns above)");
+    // libos spawn/wait from a program: three children, each waited for.
+    assert_eq!(run(pm, "parent", &[]), Exit::Code(0));
+    log::info!("ipc: handle benchmark done (METRIC read_* above); spawn/wait from a program ok");
 }

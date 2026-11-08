@@ -1,10 +1,17 @@
-# Process layout and the init contract. Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
+# Process layout and the init contract
+
+earlier, extended (sessions, servers). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
 
 ## Address space
 
 | Virtual address | Contents | Rights |
 |---|---|---|
 | ELF segments (link address, `0x20_0000` today) | Program image, copied page by page from the ELF | From the segment flags: `R`, `RX` or `RW`. A page that would be both writable and executable is refused (`SpawnError::WriteExecute`) |
+| `0x20_0000_0000` (`SHM_INIT`) | Session with `init`: 4 KiB (`spawn` arguments) | `RW` |
+| `0x20_0001_0000` (`SHM_UI`) | Session with `ui`: 64 KiB (console data) | `RW` |
+| `0x20_0002_0000` (`SHM_CONNECT`) | Session with the server given to `spawn(.., connect)`: 64 KiB | `RW` |
+| `0x30_0000_0000` (`SESSIONS`) | Servers only: client `i`'s session region at `SESSIONS + i * 64 KiB` | `RW` |
+| `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`) | `RW` / device |
 | `0x10_0000_0000` (`HEAP_BASE`) upward | Heap, grown by `GROW` requests, at most 1 GiB | `RW` |
 | `0x7f_000f_0000`..`0x7f_0010_0000` | Stack, 64 KiB; `sp` starts at `STACK_TOP` = `0x7f_0010_0000` | `RW` |
 | `0x7f_000e_f000` | Guard page: never mapped, a stack overflow faults | — |
@@ -15,33 +22,36 @@ All pages without `X` are mapped `ExecuteNever` (W^X enforced by the CPU). Stack
 
 ## Caps
 
-Each process has its own CNode of 16 slots (`CNODE_BITS = 4`):
+Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 
 | Slot | Cap |
 |---|---|
-| 1 (`CAP_INIT`) | Endpoint to `init`, badged with the PID, rights Write + GrantReply. Also the thread's fault endpoint, so `init` gets requests and faults on one endpoint and knows the sender from the badge |
-| 2..15 (`CAP_HANDLES`) | Caps passed by `spawn(.., handles)`, copied from `init`'s CSpace |
+| 1 `CAP_INIT` | Handle to `init` (process services), badge = process index |
+| 2 `CAP_FAULT` | `init`'s endpoint with `FAULT_BADGE` set: the thread's fault endpoint, so `init` tells faults from requests |
+| 3, 4, 5 | stdin, stdout, stderr: handles to `ui` (handles 0, 1, 2) |
+| 6 `CAP_DEVICES` | Handle to `devices` (time) |
+| 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
+| 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
+| 16-19 | Servers only: IRQ handler (`ui`), `IRQControl` (`devices`), send cap to the bound notification (`devices`, for timer wake-ups), own CNode (to save reply caps) |
+| 32-63 | Servers only: saved reply caps of deferred requests |
 
-## Requests to init (earlier handle protocol)
+Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.
 
-| Label | Arguments | Reply |
-|---|---|---|
-| `EXIT` (0x100) | MR0 = exit code | none: `init` frees the process |
-| `GROW` (0x101) | MR0 = bytes | MR0 = start of the new memory, 0 = out of memory (all or nothing) |
-| `PAUSE` (0x102) | — | never (tests) |
+## Requests to init
 
-Any other label is a seL4 fault message: `init` logs PID, program, fault kind, address and pc, then frees the process.
+Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPAWN`, `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`. `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server.
 
 ## Ownership and cleanup
 
-- Each process slot in `init` has its own allocator owner (2..255), with a pool of `PROCESS_LIMIT` = 16 MiB. Every object of the process (VSpace, page tables, frames, CNode, TCB) is allocated to that owner, so `free_owner` frees all of it: no per-cap bookkeeping and no RAII wrappers.
+- Each process slot in `init` has its own allocator owner (2..255), with a pool of 16 MiB for programs and 2 MiB for system servers. Every object of the process (VSpace, page tables, frames, CNode, TCB, own endpoint) and every cap copy made for it (`alloc_copy`) is charged to that owner, so `free_owner` frees all of it: no per-cap bookkeeping and no RAII wrappers.
+- Session regions are frames owned by the client, mapped into the server through cap copies also owned by the client: when the client ends, they vanish from the server too.
 - Processes can never take the last `SYSTEM_RESERVE` = 8 MiB of RAM (kept for system servers).
 - Deleting the TCB stops the thread; deleting the VSpace returns its ASID.
-- 8-bit ASIDs (ADR-17): at most 254 processes besides `init`. `spawn` then returns `TooManyProcesses`.
+- 8-bit ASIDs (ADR-17): at most 254 processes besides `init` (252 with `ui` and `devices` running). `spawn` then returns `TooManyProcesses`.
 
 ## Priorities (ADR-14)
 
-`init` 255, focused app 60 (`Priority::Focus`), background app 50 (`Priority::Background`); `Processes::set_priority` switches between the two. Equal priorities are time-sliced by the kernel.
+`init` 255, `ui` 200, `devices` 190, focused program 60 (`Priority::Focus`, also gets the console's input), background program 50. Equal priorities are time-sliced by the kernel (2 ms tick).
 
 ## Programs
 
