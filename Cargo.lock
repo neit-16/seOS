@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmdline"
+version = "0.1.0"
+
+[[package]]
 name = "demo"
 version = "0.1.0"
 dependencies = [
@@ -684,6 +688,15 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "ipc",
+ "libos",
+]
+
+[[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "cmdline",
  "libos",
 ]
 

@@ -23,8 +23,10 @@ struct Ui {
     page: &'static UiPage,
     input: [u8; INPUT],
     len: usize,
-    /// Finished lines in `input`.
+    /// Finished lines in `input` (line mode).
     lines: usize,
+    /// Clients in raw mode (the shell): every byte, no echo, no editing.
+    raw: [bool; 256],
     /// The foreground program's pending read: (badge, token, offset, max length).
     reader: Option<(u64, Token, usize, usize)>,
 }
@@ -51,7 +53,28 @@ impl Ui {
         self.page.tail.store(tail, Ordering::Release);
     }
 
+    fn raw(&self, client: u64) -> bool {
+        self.raw.get(client as usize).copied().unwrap_or(false)
+    }
+
     fn input(&mut self, b: u8) {
+        if self.raw(self.foreground()) {
+            if self.len < INPUT {
+                self.input[self.len] = b;
+                self.len += 1;
+            }
+            return;
+        }
+        if b == 0x03 {
+            // Ctrl+C in line mode: init ends the foreground program (never the shell).
+            for c in b"^C\n" {
+                self.put(*c);
+            }
+            (self.len, self.lines) = (0, 0);
+            let init = libos::Handle::from_slot(abi::CAP_INIT);
+            let _ = init.control(abi::init::INTERRUPT, 0);
+            return;
+        }
         let editing = self.len > 0 && self.input[self.len - 1] != b'\n';
         match b {
             b'\r' | b'\n' if self.len < INPUT => {
@@ -81,7 +104,23 @@ impl Ui {
         let Some((badge, token, offset, max)) = self.reader else {
             return;
         };
-        if self.lines == 0 || ipc::badge_client(badge) != self.foreground() {
+        let client = ipc::badge_client(badge);
+        if client != self.foreground() {
+            return;
+        }
+        if self.raw(client) {
+            if self.len == 0 {
+                return;
+            }
+            let n = self.len.min(max);
+            server::shm(badge)[offset..offset + n].copy_from_slice(&self.input[..n]);
+            ctx.respond(token, Response::ok(n as u64));
+            self.input.copy_within(n..self.len, 0);
+            self.len -= n;
+            self.reader = None;
+            return;
+        }
+        if self.lines == 0 {
             return;
         }
         let end = self.input[..self.len]
@@ -115,6 +154,15 @@ impl Handler for Ui {
                 }
                 Reply::Now(Response::ok(len as u64))
             }
+            Op::Control if stdin && req.handle == abi::ui::RAW => {
+                let client = ipc::badge_client(badge) as usize;
+                if let Some(r) = self.raw.get_mut(client) {
+                    *r = req.offset != 0;
+                }
+                // Bytes typed in the other mode are meaningless in this one.
+                (self.len, self.lines) = (0, 0);
+                Reply::Now(Response::ok(0))
+            }
             Op::Read if stdin => {
                 if self.reader.is_some() {
                     return Reply::Now(Response::err(Status::WouldBlock));
@@ -135,10 +183,11 @@ impl Handler for Ui {
             self.drain_log();
         }
         if bits & NOTIFY_IRQ != 0 {
+            // Clear first: a byte arriving while the FIFO drains raises the interrupt again.
+            self.uart.clear_rx_irq();
             while let Some(b) = self.uart.get() {
                 self.input(b);
             }
-            self.uart.clear_rx_irq();
             irq_ack();
         }
         // The foreground may have changed: a waiting reader may now get its line.
@@ -167,6 +216,7 @@ fn main(args: libos::Args) -> i64 {
         input: [0; INPUT],
         len: 0,
         lines: 0,
+        raw: [false; 256],
         reader: None,
     };
     ui.drain_log();

@@ -1,4 +1,4 @@
-# os — an operating system on seL4, written in Rust
+# seOS — an operating system on seL4, written in Rust
 
 Architecture decisions: [`docs/adr/`](docs/adr/).
 
@@ -29,14 +29,16 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 | `cargo xtask setup` | Check host tools (prints the install command for each missing one), fetch pinned sources, create `.venv` |
 | `cargo xtask build [--platform P] [--release]` | Build kernel, `init` and the elfloader boot image |
 | `cargo xtask run [--platform P] [--release]` | QEMU: boot with HVF/KVM if available, else TCG. VirtualBox: rebuild the disk and start the VM window |
-| `cargo xtask test [--verbose]` | Automated QEMU boot tests: wait for expected serial output |
+| `cargo xtask test [--verbose]` | Automated QEMU tests (self-test build): boot, drive the shell through the demo, reboot, shutdown, power button, panic |
 | `cargo xtask check` | `fmt --check`, `clippy -D warnings`, unit tests (Definition of Done) |
 | `cargo xtask budget [--save]` | Measure resource and simplicity budgets on QEMU, compare with `budget.json` |
 | `cargo xtask bench [runs] [--save]` | Timings (valid only with HVF/KVM): boot, spawn, IPC; writes `target/bench.json`, `--save` makes it the baseline `bench.json` |
 | `cargo xtask image [--release]` | VirtualBox boot disk `target/vbox/disk.img`: GPT, EFI system partition, `\EFI\BOOT\BOOTAA64.EFI` |
-| `cargo xtask vbox-create` | Create the VirtualBox VM `sel4-os` with the supported devices |
-| `cargo xtask vbox-test` | Refresh the VM's disk, boot it headless, wait for `INIT READY` in `target/vbox/serial.log` |
+| `cargo xtask vbox-create` | Create the VirtualBox VM `seOS` with the supported devices |
+| `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP) |
 | `cargo xtask clean` | Remove `target/` |
+
+Every boot by `test`, `vbox-test`, `budget` and `bench` keeps its full console log, pass or fail, in `logs/<date-time>-<command>/` (not removed by `clean`).
 
 ## Layout
 
@@ -47,11 +49,13 @@ kernel/vbox-arm.dts    VirtualBox's device tree plus a chosen node (ADR-16)
 kernel/patches         seL4 patches for VirtualBox and Hypervisor.framework (ADR-17)
 servers/init           root task: resources, process manager, init services
 servers/ui             console server (PL011, stdin/stdout/stderr)
-servers/devices        time server (sleep, wall clock)
+servers/devices        time and power server (sleep, wall clock, shutdown, reboot, power button)
 drivers/pl011          UART driver (used by ui)
+apps/shell             the shell (docs/user-guide/shell.md)
 apps/demo              sample programs (one multi-call binary)
 crates/abi             init <-> process contract (layout, caps, control codes)
 crates/ipc             handle protocol (host-tested, fuzzed)
+crates/cmdline         shell line editor, VT100 key decoder, word splitting (host-tested)
 crates/libos           runtime and API for every program
 crates/server          server event loop
 crates/usertimer       shared-timer wake-ups (kernel patch 5)
@@ -59,5 +63,5 @@ crates/elf             ELF loader (host-tested)
 crates/resource        kernel object and CSlot allocator (host-tested)
 support/targets        Rust target spec aarch64-sel4-roottask (from rust-sel4)
 xtask                  build/test/measure tool
-docs/adr  docs/architecture  docs/deps.md  docs/perf
+docs/adr  docs/architecture  docs/user-guide  docs/deps.md  docs/perf
 ```

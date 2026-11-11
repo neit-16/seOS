@@ -29,3 +29,7 @@ set(KernelArmTimerFreqFromCNTFRQ ON CACHE BOOL "")
 # User-level one-shot sleep on the shared virtual timer (patch 5, ADR-17); VirtualBox has no
 # user-accessible timer, so devices registers a deadline + notification with the kernel.
 set(KernelArmUserTimer ON CACHE BOOL "")
+# Power off and reset (PSCI SYSTEM_OFF/SYSTEM_RESET) through seL4's SMC cap, given only to
+# devices. Both VMs reach PSCI with HVC, so the call issues HVC (patch 6, ADR-20).
+set(KernelAllowSMCCalls ON CACHE BOOL "")
+set(KernelArmSMCConduitHVC ON CACHE BOOL "")

@@ -3,3 +3,4 @@
 /kernel/seL4
 /kernel/seL4_tools
 /kernel/util_libs
+/logs

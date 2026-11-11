@@ -73,7 +73,8 @@ impl Pl011 {
         (self.read(FR) & FR_RXFE == 0).then(|| self.read(DR) as u8)
     }
 
-    /// Acknowledges the receive interrupts once the FIFO has been drained.
+    /// Acknowledges the receive interrupts; call before draining the FIFO, so a byte arriving
+    /// meanwhile raises them again.
     pub fn clear_rx_irq(&self) {
         self.write(ICR, RX_IRQS);
     }

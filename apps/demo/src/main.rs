@@ -43,7 +43,7 @@ fn main(args: libos::Args) -> i64 {
         }
         "ipc-server" => server::run(&mut Echo),
         "ipc-client" => ipc_client(),
-        "echo" => echo(),
+        "greet" => greet(),
         "typing" => typing(),
         "parent" => parent(),
         name => {
@@ -156,7 +156,7 @@ fn ipc_client() -> i64 {
 }
 
 /// The earlier demo program: asks for a name, greets, sleeps a second, prints the time.
-fn echo() -> i64 {
+fn greet() -> i64 {
     println!("What is your name?");
     let mut buf = [0u8; 128];
     let name = match libos::read_line(&mut buf) {

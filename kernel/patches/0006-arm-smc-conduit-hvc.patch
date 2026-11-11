@@ -1,0 +1,36 @@
+diff --git a/src/arch/arm/config.cmake b/src/arch/arm/config.cmake
+index e84228c..0e0af2f 100644
+--- a/src/arch/arm/config.cmake
++++ b/src/arch/arm/config.cmake
+@@ -113,6 +113,15 @@ config_option(
+   DEPENDS "KernelSel4ArchAarch64;NOT KernelArmHypervisorSupport"
+ )
+ 
++config_option(
++  KernelArmSMCConduitHVC ARM_SMC_CONDUIT_HVC
++  "Make seL4_ARM_SMC_Call issue HVC instead of SMC. For virtual machines whose firmware \
++    interface (PSCI) is reached with HVC, such as QEMU with HVF and VirtualBox ARM; there an \
++    SMC from EL1 is undefined."
++  DEFAULT OFF
++  DEPENDS "KernelAllowSMCCalls;NOT KernelArmHypervisorSupport"
++)
++
+ config_option(
+   KernelArmUserTimer ARM_USER_TIMER
+   "Let a user thread register a one-shot wake-up on the kernel's generic timer tick \
+diff --git a/src/arch/arm/object/smc.c b/src/arch/arm/object/smc.c
+index ccbb18d..9f636ea 100644
+--- a/src/arch/arm/object/smc.c
++++ b/src/arch/arm/object/smc.c
+@@ -27,7 +27,11 @@ static inline smc_args_t doSMC(smc_args_t smc_args)
+     register seL4_Word r6 asm("x6") = smc_args.arg[6];
+     register seL4_Word r7 asm("x7") = smc_args.arg[7];
+ 
++#ifdef CONFIG_ARM_SMC_CONDUIT_HVC
++    asm volatile("hvc #0\n"
++#else
+     asm volatile("smc #0\n"
++#endif
+                  : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3),
+                  "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+                  :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");

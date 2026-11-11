@@ -6,14 +6,17 @@ mod dtb;
 mod heap;
 mod kernel;
 mod process;
+#[cfg(feature = "selftest")]
 mod proctest;
 mod res;
+#[cfg(feature = "selftest")]
 mod selftest;
 mod vspace;
 
 use sel4_root_task::{Never, root_task};
 
 /// The virtual counter (`KernelArmExportVCNTUser`): ticks since the VM started.
+#[cfg(feature = "selftest")]
 fn counter() -> u64 {
     let ticks: u64;
     // SAFETY: reads a counter register; the kernel lets EL0 read it.
@@ -31,6 +34,7 @@ fn counter_hz() -> u64 {
 #[root_task]
 #[cfg_attr(feature = "panic-test", allow(unreachable_code, unused_variables))]
 fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
+    #[cfg(feature = "selftest")]
     let t_start = counter();
     // Kernel printing is off (ui owns the UART): set up the allocator and the UART first.
     res::init(bootinfo);
@@ -63,8 +67,35 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let hz = counter_hz();
     log::info!("counter: {} kHz", hz / 1000);
     log::info!("dtb: {}", dtb.root().model());
-    selftest::run(&dtb);
 
+    #[cfg(feature = "selftest")]
+    let tests_start = selftests_before_servers(bootinfo, &dtb, t_start);
+    let mut pm = process::Processes::new(ram as u64);
+    pm.start_servers(&dtb).expect("system servers");
+    #[cfg(feature = "selftest")]
+    selftests_with_servers(&mut pm, tests_start);
+
+    // Test builds have the shell report when its first prompt is up (boot time).
+    let shell_args: &[&str] = if cfg!(feature = "selftest") {
+        &["--metrics"]
+    } else {
+        &[]
+    };
+    pm.start_shell(shell_args).expect("shell");
+    loop {
+        pm.handle_next();
+    }
+}
+
+/// Self-tests (`--features selftest`: `cargo xtask test`, `budget`, `bench`, `vbox-test`); a
+/// normal boot goes straight to the shell. These need `init`'s IRQ control and run before the
+/// servers start. Returns when the tests began.
+#[cfg(feature = "selftest")]
+fn selftests_before_servers(bootinfo: &sel4::BootInfoPtr, dtb: &fdt::Fdt, t_start: u64) -> u64 {
+    let hz = counter_hz();
+    let us = |ticks: u64| ticks * 1_000_000 / hz;
+    let start = counter();
+    selftest::run(dtb);
     let root = res::with(|r| r.owner(res::ROOT));
     // Boot image (code, data, .bss incl. allocator metadata) + root CNode + what init allocated.
     let image = bootinfo.user_image_frames().len() * 4096;
@@ -75,54 +106,27 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         root.used >> 10,
         heap::mapped() >> 10
     );
-
     // Machine-readable lines for `cargo xtask budget` / `bench`.
     crate::out!("METRIC init_ram_bytes={init_ram}");
     // The counter starts with the VM, so these include firmware, loader and kernel boot.
-    let us = |ticks: u64| ticks * 1_000_000 / hz;
     crate::out!("METRIC boot_to_init_us={}", us(t_start));
     crate::out!("METRIC init_ready_us={}", us(counter()));
-    // Waits for RTC seconds, so it runs after the boot-time metrics.
-    selftest::irq_and_preemption(&dtb);
+    selftest::irq_and_preemption(dtb);
     selftest::shared_timer();
-    let mut pm = process::Processes::new();
-    pm.start_servers(&dtb).expect("system servers");
+    start
+}
+
+/// The process tests, with `ui` and `devices` running.
+#[cfg(feature = "selftest")]
+fn selftests_with_servers(pm: &mut process::Processes, start: u64) {
+    let us = |ticks: u64| ticks * 1_000_000 / counter_hz();
     // RAM after boot (budget 8 MB): measured with ui and devices running.
     let free = res::with(|r| r.ram_free());
     crate::out!("METRIC ram_free_bytes={free}");
-    proctest::run_all(&mut pm);
+    proctest::run_all(pm);
     // Log bytes lost because ui could not keep up with init (expected: 0).
     crate::out!("METRIC log_dropped_bytes={}", console::dropped());
+    // Time spent in self-tests: bench subtracts it from the shell's prompt time.
+    crate::out!("METRIC selftest_us={}", us(counter() - start));
     crate::out!("INIT READY");
-    demo(&mut pm)
-}
-
-/// earlier and 03 demos: a crashing program is removed while the others keep running; then
-/// the console: a program asks for a name, sleeps, tells the time; typed input is never lost;
-/// a program starts three children and waits for them.
-fn demo(pm: &mut process::Processes) -> ! {
-    use process::Priority::{Background, Focus};
-    let mut counter = 0;
-    for name in ["hello", "counter", "spin", "crash"] {
-        match pm.spawn(name, &[], None, Background) {
-            Ok(pid) if name == "counter" => counter = pid,
-            Ok(_) => {}
-            Err(e) => log::error!("demo: spawn {name}: {e:?}"),
-        }
-    }
-    pm.wait(counter);
-    pm.kill_all();
-    log::info!("demo: counter finished while spin ran; crash was removed");
-    for name in ["echo", "typing", "parent"] {
-        match pm.spawn(name, &[], None, Focus) {
-            Ok(pid) => {
-                pm.wait(pid);
-            }
-            Err(e) => log::error!("demo: spawn {name}: {e:?}"),
-        }
-    }
-    log::info!("DEMO DONE");
-    loop {
-        pm.handle_next();
-    }
 }

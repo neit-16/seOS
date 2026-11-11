@@ -5,7 +5,7 @@
   "default-uwtable": true,
   "disable-redzone": true,
   "exe-suffix": ".elf",
-  "features": "+v8a,+strict-align,+neon",
+  "features": "+v8a,+neon",
   "has-thread-local": true,
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",

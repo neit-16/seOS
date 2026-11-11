@@ -132,6 +132,7 @@ static HEAP: Heap = Heap(RefCell::new(Dlmalloc::new_with_allocator(Frames {
 })));
 
 /// Bytes of address space mapped for the heap so far.
+#[cfg(feature = "selftest")]
 pub fn mapped() -> usize {
     HEAP.0.borrow().allocator().top.get()
 }

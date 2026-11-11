@@ -195,6 +195,68 @@ pub fn read_line(buf: &mut [u8]) -> Result<&str> {
     core::str::from_utf8(&buf[..n]).map_err(|_| Error::BadRequest)
 }
 
+/// Raw console input (`true`): every byte as typed, Ctrl+C and escape sequences included, no echo.
+/// For programs that edit lines themselves, like the shell.
+pub fn set_raw(raw: bool) -> Result<()> {
+    stdin().control(abi::ui::RAW, raw as u64).map(drop)
+}
+
+/// Reads at least one byte of stdin into `buf` (raw mode), blocking until some is typed.
+pub fn read_stdin(buf: &mut [u8]) -> Result<usize> {
+    let n = stdin().read(0, buf.len().min(abi::SHM_UI_SIZE))?;
+    buf[..n].copy_from_slice(&ui_shm()[..n]);
+    Ok(n)
+}
+
+/// The init session page (requests with data in or out).
+fn init_shm() -> &'static mut [u8] {
+    // SAFETY: init maps SHM_INIT_SIZE bytes there for every program; programs are single-threaded.
+    unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) }
+}
+
+/// The processes, into `out`; returns how many were written.
+pub fn ps(out: &mut [abi::ProcInfo]) -> Result<usize> {
+    let n = init().control(abi::init::PS, 0)? as usize;
+    let records = init_shm().as_ptr().cast::<abi::ProcInfo>();
+    for (i, slot) in out.iter_mut().take(n).enumerate() {
+        // SAFETY: init wrote `n` records into the page; read unaligned, they are plain data.
+        *slot = unsafe { records.add(i).read_unaligned() };
+    }
+    Ok(n.min(out.len()))
+}
+
+/// Total and free RAM.
+pub fn meminfo() -> Result<abi::MemInfo> {
+    init().control(abi::init::MEMINFO, 0)?;
+    // SAFETY: init wrote a MemInfo at the start of the page.
+    Ok(unsafe { init_shm().as_ptr().cast::<abi::MemInfo>().read_unaligned() })
+}
+
+/// The names of the programs that can be started.
+pub fn programs() -> Result<impl Iterator<Item = &'static str>> {
+    let len = init().control(abi::init::PROGRAMS, 0)? as usize;
+    Ok(init_shm()[..len.min(abi::SHM_INIT_SIZE)]
+        .split(|&b| b == 0)
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| core::str::from_utf8(n).ok()))
+}
+
+/// Powers the machine off. Returns only if that failed.
+pub fn shutdown() -> Error {
+    devices()
+        .control(abi::devices::SHUTDOWN, 0)
+        .err()
+        .unwrap_or(Error::NotPermitted)
+}
+
+/// Resets the machine. Returns only if that failed.
+pub fn reboot() -> Error {
+    devices()
+        .control(abi::devices::REBOOT, 0)
+        .err()
+        .unwrap_or(Error::NotPermitted)
+}
+
 /// Starts program `name` with `args`; it gets its own console streams. Returns its PID.
 pub fn spawn(name: &str, args: &[&str]) -> Result<Pid> {
     // SAFETY: init maps SHM_INIT_SIZE bytes there for every program.

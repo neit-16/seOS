@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 # Panics right after boot, to test panic reporting (`cargo xtask test`).
 panic-test = []
+# Boot-time self-tests and METRIC lines (`cargo xtask test`, `budget`, `bench`, `vbox-test`).
+selftest = []
 
 [dependencies]
 abi.workspace = true

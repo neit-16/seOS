@@ -1,7 +1,9 @@
 //! Mapping frames into a VSpace, creating missing paging structures on the way.
 
 use resource::{Allocator, Error, Owner, Slot};
-use sel4::{CapRights, FrameObjectType, TranslationTableObjectType, VmAttributes};
+#[cfg(feature = "selftest")]
+use sel4::FrameObjectType;
+use sel4::{CapRights, TranslationTableObjectType, VmAttributes};
 
 use crate::kernel::{Sel4, cap, err};
 
@@ -17,12 +19,14 @@ pub enum Rights {
     Device,
 }
 
+#[cfg(feature = "selftest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageSize {
     Small,
     Large,
 }
 
+#[cfg(feature = "selftest")]
 impl PageSize {
     pub const fn frame(self) -> FrameObjectType {
         match self {
@@ -72,6 +76,7 @@ pub fn map(
 }
 
 /// Allocates and maps `len` bytes of zeroed RAM at `vaddr` (both page aligned) for `owner`.
+#[cfg(feature = "selftest")]
 pub fn map_ram(
     r: &mut Allocator<Sel4>,
     owner: Owner,

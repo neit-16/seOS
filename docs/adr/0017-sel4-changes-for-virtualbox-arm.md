@@ -1,4 +1,4 @@
-# ADR-17: Three seL4 changes needed to run on VirtualBox ARM (Apple silicon)
+# ADR-17: seL4 changes needed to run on VirtualBox ARM (Apple silicon)
 
 **Status:** Accepted.
 
@@ -22,12 +22,14 @@ With all three worked around (diff of the spike experiment: [`0017-spike.diff`](
 | `init_ready_us` | 6,318,437 | 461,390 | 7,756,406 |
 
 ## Decision
-Carry five small patches on seL4 17.0.0, applied by `xtask` to the pinned checkout. Every new option defaults to OFF, so the kernel behaves as upstream unless it is set:
+Carry six small patches on seL4 17.0.0, applied by `xtask` to the pinned checkout. Every new option defaults to OFF, so the kernel behaves as upstream unless it is set:
 
 1. `0001-gicv3-skip-special-intids.patch`: cap the distributor loop at 1020 lines. A spec fix that can go upstream as is.
 2. `0002-gicv3-combined-eoi-option.patch`, option `KernelArmGicV3CombinedEOI`: `EOIR` drops priority and deactivates; an IRQ delivered to user space is masked in the distributor and unmasked on `IRQHandler_Ack`. That is exactly what seL4 already does for GICv2, so it reuses an existing, reviewed code path. On SMP it uses the existing remote mask path instead of remote deactivation.
 3. `0003-aarch64-8bit-asid-option.patch`, option `KernelArmASID8Bit`: skip the 16-bit check, and make `ASIDPool_Assign` refuse ASIDs of 256 and above (`seL4_DeleteFirst`), so two VSpaces can never share TLB tags. In practice `init` uses the initial ASID pool only, which limits the system to 255 address spaces; that is far above the first release (5 system processes plus apps).
 4. `0004-arm-timer-freq-from-cntfrq.patch`, option `KernelArmTimerFreqFromCNTFRQ`: compute the kernel tick from `CNTFRQ_EL0` at boot instead of the platform's compile-time 62.5 MHz. Hypervisor.framework guests count at 24 MHz, QEMU TCG at 62.5 MHz, so the fixed value made the tick 5.2 ms on HVF. With the patch the time slice is ~9 ms (5 ticks of 2 ms) on both HVF and VirtualBox, measured by the preemption test. A spec-conformant fix that can go upstream (non-MCS only; MCS computes timeouts from CNTFRQ already).
+5. `0005-arm-user-timer.patch`, option `KernelArmUserTimer`: one shared wake-up deadline on the kernel's virtual timer tick, for user-space `sleep`. See the earlier spike below.
+6. `0006-arm-smc-conduit-hvc.patch`, option `KernelArmSMCConduitHVC` (ADR-20): `seL4_ARM_SMC_Call` issues `hvc #0` instead of `smc #0`, because both VMs reach PSCI with HVC (their DTBs say `method = "hvc"`); an SMC from EL1 hangs the kernel under HVF. Used only for PSCI `SYSTEM_OFF`/`SYSTEM_RESET`, through the SMC cap that only `devices` holds.
 
 We offer patches 1, 2 and 4 upstream to seL4. The verified-kernel guarantee does not apply to our configuration anyway (aarch64 non-MCS with these options is not a verified configuration).
 
@@ -39,7 +41,7 @@ We offer patches 1, 2 and 4 upstream to seL4. The verified-kernel guarantee does
 
 ## Consequences
 - We maintain these patches until upstream takes them; every seL4 upgrade re-checks them. `xtask` refuses a `kernel/seL4` checkout that differs from upstream plus exactly these patches.
-- The kernel's timer constant is still 62.5 MHz (`qemu-arm-virt` default) while HVF guests count at 24 MHz: the kernel tick becomes about 5.2 ms instead of 2 ms. Harmless for now; a fourth patch or a per-platform value is needed before MCS or time-slice tuning.
+- The kernel's timer constant was 62.5 MHz (`qemu-arm-virt` default) while HVF guests count at 24 MHz, making the tick 5.2 ms; patch 4 fixed it.
 - Edge-triggered IRQs are masked between delivery and `Ack`, as on GICv2; an edge arriving while masked stays pending and is delivered on unmask.
 - `init` must never need more than 255 VSpaces. Verified in after 254 address spaces besides `init`, `ASIDPool_Assign` refuses and `spawn` returns `TooManyProcesses`.
 - Patch 2 verified on both targets: three RTC interrupts delivered to user level and acked, and timer preemption of two never-blocking threads.

@@ -50,3 +50,12 @@ pub fn has_property(dtb: &Fdt, compat: &str, prop: &str) -> bool {
     dtb.find_compatible(&[compat])
         .is_some_and(|n| n.property(prop).is_some())
 }
+
+/// The GPIO pin of the power button (`gpio-keys`/`poweroff`, `gpios = <&pl061 pin flags>`).
+pub fn power_button_pin(dtb: &Fdt) -> Option<u32> {
+    let gpios = dtb
+        .find_node("/gpio-keys/poweroff")?
+        .property("gpios")?
+        .value;
+    Some(u32::from_be_bytes(gpios.get(4..8)?.try_into().ok()?))
+}

@@ -52,6 +52,7 @@ pub fn hand_over(page: usize, signal: Slot) {
     SIGNAL.store(signal as u64, Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }

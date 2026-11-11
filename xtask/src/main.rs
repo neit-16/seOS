@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -53,7 +53,7 @@ const PY_DEPS: &[&str] = &[
 /// Must match `QEMU_MEMORY` in kernel/config.cmake: the kernel's memory map comes from that DTB.
 const QEMU_MEM_MIB: usize = 256;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
-const VM: &str = "sel4-os";
+const VM: &str = "seOS";
 /// The VM's UART 1 is a TCP server on this host port: xtask reads output and sends input.
 const VBOX_SERIAL_PORT: &str = "6001";
 const DISK_SECTORS: u64 = 64 << 11; // 64 MiB
@@ -64,6 +64,8 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("read_0_ns", 2_000),
     ("read_64k_ns", 20_000),
     ("spawn_exit_us", 5_000),
+    // VM start to the shell's prompt, self-tests excluded.
+    ("boot_to_prompt_us", 1_000_000),
 ];
 
 /// MVP budgets from the project plan.
@@ -73,6 +75,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("ram_used_bytes", 16 << 20),
     // earlier target for the root task after its self-test.
     ("init_ram_bytes", 2 << 20),
+    // the shell (release, stripped).
+    ("shell_bytes", 256 << 10),
     ("rust_loc", 50_000),
     ("deps", 20),
 ];
@@ -97,6 +101,10 @@ impl Platform {
 enum Step<'a> {
     Expect(&'a str),
     Send(&'a str),
+    /// Runs a host command (e.g. presses the VM's power button).
+    Do(&'a dyn Fn() -> Result),
+    /// Waits for the machine to power off: the console closes or `alive` fails.
+    Off,
 }
 
 fn main() {
@@ -109,9 +117,9 @@ fn main() {
         _ => Ok(Platform::Qemu),
     };
     let result = platform.and_then(|platform| match args.first().map(String::as_str) {
-        Some("build") => build(platform, release).map(drop),
-        Some("run") if platform == Platform::Vbox => vbox_run(release, None),
-        Some("run") => build(platform, release).and_then(|loader| sh(&mut qemu(&loader))),
+        Some("build") => build(platform, release, false).map(drop),
+        Some("run") if platform == Platform::Vbox => vbox_run(release, None, false),
+        Some("run") => build(platform, release, false).and_then(|loader| sh(&mut qemu(&loader))),
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
         Some("budget") => budget(flag("--save")),
@@ -119,7 +127,7 @@ fn main() {
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20),
             flag("--save"),
         ),
-        Some("image") => image(release).map(|disk| println!("{}", disk.display())),
+        Some("image") => image(release, false).map(|disk| println!("{}", disk.display())),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => vbox_test(),
         Some("setup") => setup(),
@@ -159,6 +167,16 @@ fn stdout(cmd: &mut Command) -> Result<String> {
         .output()
         .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// This xtask run's console logs, kept after the run: logs/<date-time>-<command>/.
+fn log_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let stamp = stdout(Command::new("date").arg("+%Y%m%d-%H%M%S")).unwrap_or_default();
+        let command = env::args().nth(1).unwrap_or_default();
+        root().join("logs").join(format!("{stamp}-{command}"))
+    })
 }
 
 fn has_tool(name: &str) -> bool {
@@ -412,6 +430,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("DEMO_ELF", app_elf("demo"))
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
+        .env("SHELL_ELF", app_elf("shell"))
         .args([
             subcommand,
             "-Zunstable-options",
@@ -432,7 +451,7 @@ fn cargo_app(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
         .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
-        .args(["-p", "demo", "-p", "ui", "-p", "devices"])
+        .args(["-p", "demo", "-p", "ui", "-p", "devices", "-p", "shell"])
         .args([
             "--release",
             "-Zbuild-std=core,alloc,compiler_builtins",
@@ -454,11 +473,15 @@ fn build_apps() -> Result {
     sh(&mut cargo_app("build"))
 }
 
-fn build_init(release: bool) -> Result<PathBuf> {
+/// `selftest`: `init` runs its self-tests and prints METRIC lines (test, budget, bench).
+fn build_init(release: bool, selftest: bool) -> Result<PathBuf> {
     build_apps()?;
     let mut cmd = cargo_sel4("build");
     if release {
         cmd.arg("--release");
+    }
+    if selftest {
+        cmd.args(["--features", "selftest"]);
     }
     sh(&mut cmd)?;
     let profile = if release { "release" } else { "debug" };
@@ -470,9 +493,9 @@ fn build_init(release: bool) -> Result<PathBuf> {
 }
 
 /// Builds kernel, init and the elfloader image that carries both (ADR-15); returns the image.
-fn build(platform: Platform, release: bool) -> Result<PathBuf> {
+fn build(platform: Platform, release: bool, selftest: bool) -> Result<PathBuf> {
     build_libsel4()?;
-    let init = build_init(release)?;
+    let init = build_init(release, selftest)?;
     boot_image(platform, &init)
 }
 
@@ -531,8 +554,9 @@ fn qemu(loader: &Path) -> Command {
     cmd
 }
 
-/// Boots the image on QEMU, runs `steps` against the serial console and returns everything printed.
-fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
+/// Boots the image on QEMU, runs `steps` against the serial console and returns everything
+/// printed; the output is kept in `log_dir()/<log>.log`.
+fn boot(log: &str, loader: &Path, steps: &[Step]) -> Result<String> {
     let mut child = qemu(loader)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -541,7 +565,7 @@ fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
         .map_err(|e| format!("qemu-system-aarch64: {e}"))?;
     let stdout = child.stdout.take().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let result = drive(stdout, &mut stdin, steps, &mut || Ok(()));
+    let result = drive(log, stdout, &mut stdin, steps, &mut || Ok(()));
     let _ = child.kill();
     let _ = child.wait();
     result
@@ -549,8 +573,10 @@ fn boot(loader: &Path, steps: &[Step]) -> Result<String> {
 
 /// Runs `steps` against a serial console (QEMU's stdio, VirtualBox's TCP serial port): waits for
 /// each expected string in order, sends input. `alive` is polled every second while waiting, to
-/// fail fast when the machine stops. Returns everything printed.
+/// fail fast when the machine stops. Returns everything printed, and saves it, pass or fail, to
+/// `log_dir()/<log>.log`.
 fn drive(
+    log: &str,
     mut console: impl Read + Send + 'static,
     input: &mut impl Write,
     steps: &[Step],
@@ -579,6 +605,24 @@ fn drive(
                     break;
                 }
             }
+            Step::Do(action) => {
+                if let Err(e) = action() {
+                    result = Err(e);
+                    break;
+                }
+            }
+            Step::Off => loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    result = Err("timed out waiting for the machine to power off".into());
+                    break 'steps;
+                }
+                match rx.recv_timeout(left.min(Duration::from_secs(1))) {
+                    Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                    Err(mpsc::RecvTimeoutError::Timeout) if alive().is_ok() => {}
+                    Err(_) => break,
+                }
+            },
             Step::Expect(want) => loop {
                 if let Some(pos) = out[cursor..].find(want) {
                     cursor += pos + want.len();
@@ -605,7 +649,35 @@ fn drive(
             },
         }
     }
-    result.map(|()| out.clone()).map_err(|e| with_tail(e, &out))
+    let path = log_dir().join(format!("{log}.log"));
+    let mut text = out.clone();
+    if let Err(e) = &result {
+        text.push_str(&format!("\n--- FAILED: {e}\n"));
+    }
+    if let Err(e) = fs::create_dir_all(log_dir()).and_then(|()| fs::write(&path, text)) {
+        eprintln!("xtask: cannot save {}: {e}", path.display());
+    }
+    match result {
+        Ok(()) => Ok(out),
+        Err(e) => Err(format!(
+            "{}\nfull log: {}",
+            with_tail(e, &out),
+            path.display()
+        )),
+    }
+}
+
+/// 10 KB of junk for the shell: control bytes, stray escapes, printable text; no Enter, and no
+/// Ctrl+A (QEMU's monitor escape) or Ctrl+C.
+fn junk_input() -> String {
+    let mut x: u32 = 1;
+    (0..10_000)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((x >> 16) % 128) as u8 as char
+        })
+        .filter(|c| !matches!(c, '\r' | '\n' | '\x01' | '\x03'))
+        .collect()
 }
 
 /// 1,000 characters typed as ten lines, then `end` (none may be lost).
@@ -614,26 +686,103 @@ fn typed_input() -> String {
     format!("{}end\r", format!("{line}\r").repeat(10))
 }
 
-/// The boot test and the demo, with console input (the same on QEMU and VirtualBox).
-fn demo_steps(typed: &str) -> Vec<Step<'_>> {
+/// The boot test and the demo, driven through the shell with console input (the same
+/// on QEMU and VirtualBox). Ends by powering the machine off from the shell.
+fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
     vec![
         Step::Expect("Hello from Rust root task"),
         Step::Expect("RESOURCE SELFTEST: PASS"),
         Step::Expect("PROCESS TESTS: PASS"),
         Step::Expect("INIT READY"),
-        // the crash is removed, the counter keeps counting to the end.
+        Step::Expect("METRIC prompt_us="),
+        Step::Expect("> "),
+        // built-ins, programs, Ctrl+C, completion, history, `$?`.
+        Step::Send("help\r"),
+        Step::Expect("Programs (type a name"),
+        Step::Send("counter 3\r"),
+        Step::Expect("counter: 3"),
+        Step::Expect("> "),
+        Step::Send("counter 100\r"),
+        Step::Expect("counter: 2"),
+        Step::Send("\x03"),
+        Step::Expect("^C"),
+        Step::Expect("> "),
+        Step::Send("echo status $?\r"),
+        Step::Expect("status 130"),
+        Step::Send("cou\t"),
+        Step::Expect("counter"),
+        Step::Send(" 1\r"),
+        Step::Expect("counter: 1"),
+        Step::Expect("> "),
+        Step::Send("\x1b[A\r"),
+        Step::Expect("counter: 1"),
+        Step::Expect("> "),
+        Step::Send("ps\r"),
+        Step::Expect("server"),
+        Step::Expect("shell"),
+        Step::Send("kill 99999\r"),
+        Step::Expect("kill: no such process: 99999"),
+        Step::Send("free\r"),
+        Step::Expect(" KiB"),
+        Step::Send("uptime\r"),
+        Step::Expect("up 0h"),
+        Step::Send("date\r"),
+        Step::Expect(" UTC"),
+        Step::Send("xyz\r"),
+        Step::Expect("command not found: xyz"),
+        // Garbage must not hurt the shell: unknown escapes, control bytes, an open quote.
+        Step::Send("\x1b[99~\x1b[Z\x1bOQ\x02\x07\x7f\x7f\"unclosed\r"),
+        Step::Expect("unterminated quote"),
+        // 10 KB of junk, then Ctrl+C (twice: a stray ESC may swallow the first) cancels the line.
+        Step::Send(junk),
+        Step::Do(&|| {
+            thread::sleep(Duration::from_secs(2));
+            Ok(())
+        }),
+        Step::Send("\x03\x03echo still alive\r"),
+        Step::Expect("still alive"),
+        // a crashing program is removed; the shell carries on.
+        Step::Send("crash\r"),
         Step::Expect("(crash): data access fault"),
-        Step::Expect("counter: 10"),
+        Step::Expect("> "),
         // console input to the foreground program, sleep, wall clock, spawn/wait.
+        Step::Send("greet\r"),
         Step::Expect("What is your name?"),
         Step::Send("Alice\r"),
         Step::Expect("Hello, Alice!"),
         Step::Expect("Time now:"),
+        Step::Expect("> "),
+        Step::Send("typing\r"),
         Step::Expect("Type, then a line with: end"),
         Step::Send(typed),
         Step::Expect("typed 1000 chars"),
+        Step::Expect("> "),
+        Step::Send("parent\r"),
         Step::Expect("parent: child"),
-        Step::Expect("DEMO DONE"),
+        Step::Expect("> "),
+        // init starts the shell again when it ends.
+        Step::Send("exit\r"),
+        Step::Expect("Type 'help'"),
+        Step::Expect("> "),
+        // The machine restarts and boots to the shell again.
+        Step::Send("reboot\r"),
+        Step::Expect("Restarting."),
+        Step::Expect("Hello from Rust root task"),
+        Step::Expect("INIT READY"),
+        Step::Expect("> "),
+        Step::Send("shutdown\r"),
+        Step::Expect("Powering off."),
+        Step::Off,
+    ]
+}
+
+/// Boots to the prompt, presses the power button, and waits for the machine to power off.
+fn power_button_steps(press: &dyn Fn() -> Result) -> Vec<Step<'_>> {
+    vec![
+        Step::Expect("INIT READY"),
+        Step::Expect("> "),
+        Step::Do(press),
+        Step::Off,
     ]
 }
 
@@ -651,14 +800,21 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 }
 
 fn test(verbose: bool) -> Result {
-    let loader = build(Platform::Qemu, false)?;
+    let loader = build(Platform::Qemu, false, true)?;
     let start = Instant::now();
-    let typed = typed_input();
-    let out = boot(&loader, &demo_steps(&typed))?;
+    let (typed, junk) = (typed_input(), junk_input());
+    let out = boot("demo", &loader, &demo_steps(&typed, &junk))?;
     if verbose {
         print!("{out}");
     }
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
+
+    // QEMU's monitor shares the console (`mon:stdio`): Ctrl+A c switches to it.
+    let press = || Ok(());
+    let mut steps = power_button_steps(&press);
+    steps[2] = Step::Send("\x01csystem_powerdown\r");
+    boot("power-button", &loader, &steps)?;
+    println!("power button test: PASS");
 
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
@@ -667,6 +823,7 @@ fn test(verbose: bool) -> Result {
         .arg(&dir))?;
     let loader = boot_image(Platform::Qemu, &dir.join(TARGET).join("debug/init.elf"))?;
     boot(
+        "panic",
         &loader,
         &[
             Step::Expect("panicked at servers/init/src/main.rs"),
@@ -689,8 +846,8 @@ fn check() -> Result {
 }
 
 fn budget(save: bool) -> Result {
-    let loader = build(Platform::Qemu, true)?;
-    let out = boot(&loader, &[Step::Expect("INIT READY")])?;
+    let loader = build(Platform::Qemu, true, true)?;
+    let out = boot("budget", &loader, &[Step::Expect("INIT READY")])?;
     let metrics = metrics(&out);
     let metric = |name: &str| {
         metrics
@@ -717,6 +874,7 @@ fn budget(save: bool) -> Result {
             ((QEMU_MEM_MIB as u64) << 20).saturating_sub(free),
         ),
         ("init_ram_bytes", metric("init_ram_bytes")?),
+        ("shell_bytes", size(&app_elf("shell"))?),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
     ];
@@ -868,11 +1026,20 @@ fn bench(runs: usize, save: bool) -> Result {
             "WARNING: no HVF/KVM (QEMU TCG emulation): timings are NOT valid and are not compared to budgets."
         );
     }
-    let loader = build(Platform::Qemu, true)?;
+    let loader = build(Platform::Qemu, true, true)?;
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
-        let out = boot(&loader, &[Step::Expect("INIT READY")])?;
-        for (k, v) in metrics(&out)
+        let out = boot(
+            &format!("bench-{i:02}"),
+            &loader,
+            &[Step::Expect("METRIC prompt_us="), Step::Expect("\n")],
+        )?;
+        let mut m = metrics(&out);
+        let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
+        if let (Some(prompt), Some(tests)) = (get("prompt_us"), get("selftest_us")) {
+            m.push(("boot_to_prompt_us".into(), prompt.saturating_sub(tests)));
+        }
+        for (k, v) in m
             .into_iter()
             .filter(|(k, _)| k.ends_with("_us") || k.ends_with("_ns"))
         {
@@ -987,11 +1154,11 @@ fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
 }
 
 /// VirtualBox boot disk: GPT with an EFI system partition holding \EFI\BOOT\BOOTAA64.EFI.
-fn image(release: bool) -> Result<PathBuf> {
+fn image(release: bool, selftest: bool) -> Result<PathBuf> {
     if !has_tool("mformat") {
         return Err("mtools is required (brew install mtools)".into());
     }
-    let loader = build(Platform::Vbox, release)?;
+    let loader = build(Platform::Vbox, release, selftest)?;
     let dir = root().join("target/vbox");
     let efi = dir.join("BOOTAA64.EFI");
     sh(Command::new(format!("{}objcopy", cross_prefix()?))
@@ -1030,10 +1197,6 @@ fn vbox_quiet(args: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-}
-
-fn vbox_serial() -> PathBuf {
-    root().join("target/vbox/serial.log")
 }
 
 /// Creates the VirtualBox VM with the README section 6 device set. kernel/vbox-arm.dts was
@@ -1100,8 +1263,8 @@ fn vm_info(key: &str) -> Option<String> {
 }
 
 /// Rebuilds the disk, (re)attaches it as the VM's NVMe disk and starts the VM.
-fn vbox_run(release: bool, kind: Option<&str>) -> Result {
-    let disk = image(release)?;
+fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
+    let disk = image(release, selftest)?;
     match vm_info("VMState").as_deref() {
         None => vbox_create()?,
         // Swapping the disk of a running, paused or saved VM would destroy its state.
@@ -1149,10 +1312,30 @@ fn vbox_run(release: bool, kind: Option<&str>) -> Result {
 }
 
 /// Boots the VM headless and runs the boot test and the demo over its serial port, with
-/// console input (the VirtualBox check). The output goes to target/vbox/serial.log.
+/// console input (the VirtualBox check), then the power button test. The output goes
+/// to logs/ (`log_dir`).
 fn vbox_test() -> Result {
     let start = Instant::now();
-    vbox_run(false, Some("headless"))?;
+    let (typed, junk) = (typed_input(), junk_input());
+    let log = vbox_session("vbox-demo", true, &demo_steps(&typed, &junk))?;
+    for (k, v) in metrics(&log) {
+        println!("{k}={v}");
+    }
+    println!("vbox test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
+    let press = || vbox(&["controlvm", VM, "acpipowerbutton"]);
+    vbox_session("vbox-power-button", false, &power_button_steps(&press))?;
+    println!("power button test: PASS");
+    Ok(())
+}
+
+/// Starts the VM headless (rebuilding its disk when `rebuild`) and runs `steps` on its serial
+/// port. The VM is powered off afterwards in any case.
+fn vbox_session(log: &str, rebuild: bool, steps: &[Step]) -> Result<String> {
+    if rebuild {
+        vbox_run(false, Some("headless"), true)?;
+    } else {
+        vbox(&["startvm", VM, "--type", "headless"])?;
+    }
     let booted = Instant::now();
     let addr = format!("127.0.0.1:{VBOX_SERIAL_PORT}");
     let console = loop {
@@ -1166,7 +1349,6 @@ fn vbox_test() -> Result {
     };
     let result = console.and_then(|mut input| {
         let output = input.try_clone().map_err(|e| e.to_string())?;
-        let typed = typed_input();
         // VirtualBox stops the VM on an emulation assertion; say so instead of waiting it out.
         let mut alive = || match vm_info("VMState").filter(|s| s != "running") {
             Some(state) => {
@@ -1175,24 +1357,14 @@ fn vbox_test() -> Result {
             }
             None => Ok(()),
         };
-        drive(output, &mut input, &demo_steps(&typed), &mut alive)
+        drive(log, output, &mut input, steps, &mut alive)
     });
     vbox_quiet(&["controlvm", VM, "poweroff"]);
-    let log = match &result {
-        Ok(log) => log.clone(),
-        Err(e) => e.clone(),
-    };
-    fs::write(vbox_serial(), &log).map_err(|e| e.to_string())?;
-    let log = result?;
-    for (k, v) in metrics(&log) {
-        println!("{k}={v}");
+    // The next start fails while the VM is still shutting down.
+    while vm_info("VMState").is_some_and(|s| s != "poweroff" && s != "aborted") {
+        thread::sleep(Duration::from_millis(200));
     }
-    println!(
-        "vbox test: PASS ({:.1}s, {:.1}s from VM start)",
-        start.elapsed().as_secs_f64(),
-        booted.elapsed().as_secs_f64()
-    );
-    Ok(())
+    result
 }
 
 #[cfg(test)]

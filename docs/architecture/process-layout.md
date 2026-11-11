@@ -32,14 +32,14 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | 6 `CAP_DEVICES` | Handle to `devices` (time) |
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
 | 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
-| 16-19 | Servers only: IRQ handler (`ui`), `IRQControl` (`devices`), send cap to the bound notification (`devices`, for timer wake-ups), own CNode (to save reply caps) |
+| 16-20 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button), `IRQControl` (`devices`), send cap to the bound notification (`devices`, for timer wake-ups), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20) |
 | 32-63 | Servers only: saved reply caps of deferred requests |
 
 Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.
 
 ## Requests to init
 
-Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPAWN`, `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`. `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server.
+Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPAWN`, `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `PROGRAMS` (names, NUL-separated), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the shell). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; `ui` calls `init` only for `INTERRUPT`, which cannot form a cycle.
 
 ## Ownership and cleanup
 
@@ -55,4 +55,4 @@ Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPA
 
 ## Programs
 
-earlier has no file system: `init` embeds one multi-call binary (`apps/demo`, ADR-11) and the program name picks the command (`hello`, `counter`, `spin`, `crash`, `hog`, plus test programs). Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.
+There is no file system yet: `init` embeds one multi-call binary (`apps/demo`, ADR-11), where the program name picks the command (`hello`, `counter`, `spin`, `crash`, `greet`, `typing`, `parent`, plus test programs), and the shell (`apps/shell`). After the system servers, `init` starts the shell and starts it again whenever it ends. Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.

@@ -14,10 +14,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use ipc::{Op, Request, Response, Status};
 use resource::{Allocator, Error as ResError, Owner, Slot};
-use sel4::init_thread::slot::{ASID_POOL, IRQ_CONTROL, TCB, VSPACE};
+use sel4::init_thread::slot::{ASID_POOL, IRQ_CONTROL, SMC, TCB, VSPACE};
 use sel4::{CapRights, FrameObjectType, ObjectBlueprint, TranslationTableObjectType};
 
-use crate::kernel::{Sel4, abs, cap, code};
+use crate::kernel::{Sel4, abs, cap, code, cptr};
 use crate::res::{self, ROOT};
 use crate::vspace::{self, Rights};
 
@@ -27,6 +27,7 @@ pub type Pid = u64;
 static DEMO: &[u8] = include_bytes!(env!("DEMO_ELF"));
 static UI: &[u8] = include_bytes!(env!("UI_ELF"));
 static DEVICES: &[u8] = include_bytes!(env!("DEVICES_ELF"));
+static SHELL: &[u8] = include_bytes!(env!("SHELL_ELF"));
 const PROGRAMS: &[&str] = &[
     "hello",
     "exit",
@@ -40,9 +41,10 @@ const PROGRAMS: &[&str] = &[
     "pause",
     "ipc-server",
     "ipc-client",
-    "echo",
+    "greet",
     "typing",
     "parent",
+    "shell",
 ];
 
 /// Owners 0 and 1 are `ROOT` and `TEST`; each process gets one of the rest.
@@ -67,6 +69,7 @@ const EXITED_KEPT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     Focus = 60,
+    #[cfg(feature = "selftest")]
     Background = 50,
 }
 const PRIO_UI: u8 = 200;
@@ -104,6 +107,7 @@ impl SpawnError {
     }
 }
 
+#[cfg(feature = "selftest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     Code(i64),
@@ -122,6 +126,7 @@ struct Process {
     pid: Pid,
     kind: Kind,
     name: [u8; 16],
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // set_priority (tests)
     tcb: Slot,
     vspace: Slot,
     /// The process's own endpoint (`CAP_SERVE`): where its clients send.
@@ -130,6 +135,8 @@ struct Process {
     brk: usize,
     priority: u8,
     parent: Option<usize>,
+    /// The shell `init` started: restarted when it ends, never ended by Ctrl+C.
+    leader: bool,
 }
 
 impl Process {
@@ -157,6 +164,10 @@ pub struct Processes {
     foreground: Option<usize>,
     exited: Vec<(Pid, i64)>,
     waiters: Vec<Waiter>,
+    /// RAM at boot, for `MEMINFO`.
+    total_ram: u64,
+    /// Arguments for the shell when (re)started.
+    shell_args: &'static [&'static str],
 }
 
 fn owner_of(index: usize) -> Owner {
@@ -168,7 +179,7 @@ fn kernel(e: sel4::Error) -> SpawnError {
 }
 
 impl Processes {
-    pub fn new() -> Self {
+    pub fn new(total_ram: u64) -> Self {
         let ep = res::with(|r| r.alloc(ROOT, ObjectBlueprint::Endpoint)).expect("init endpoint");
         Processes {
             ep,
@@ -180,10 +191,24 @@ impl Processes {
             foreground: None,
             exited: Vec::new(),
             waiters: Vec::new(),
+            total_ram,
+            shell_args: &[],
         }
     }
 
+    /// Starts the shell with the console's input; `init` restarts it whenever it ends.
+    pub fn start_shell(&mut self, args: &'static [&'static str]) -> Result<Pid, SpawnError> {
+        self.shell_args = args;
+        let pid = self.spawn_child("shell", args, None, Priority::Focus as u8, None)?;
+        let index = self.find(pid).expect("just started");
+        if let Some(p) = self.procs[index].as_mut() {
+            p.leader = true;
+        }
+        Ok(pid)
+    }
+
     /// Programs alive (system servers not counted).
+    #[cfg(feature = "selftest")]
     pub fn alive(&self) -> usize {
         self.procs
             .iter()
@@ -252,23 +277,57 @@ impl Processes {
         }
 
         let rtc = crate::dtb::device(dtb, "arm,pl031").ok_or(SpawnError::NoSuchProgram)?;
-        let devices = self.create(Kind::Devices, "devices", &[], PRIO_DEVICES, None, |r, p| {
-            let owner = owner_of(p.index);
-            let frame = r.alloc_device(owner, FrameObjectType::GRANULE.blueprint(), rtc.paddr)?;
-            vspace::map(r, owner, p.vspace, frame, abi::RTC, Rights::Device)?;
-            let ntfn = bind_notification(r, owner, p)?;
-            p.mint(
-                abi::CAP_NOTIFICATION,
-                ntfn,
-                abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
-            )?;
-            // IRQControl cannot be copied, only moved: devices becomes its only holder (it
-            // manages devices, and registers the shared-timer wake-ups). Hence ui comes first.
-            p.slot(abi::CAP_IRQ_CONTROL)
-                .move_(&abs(IRQ_CONTROL.cptr().bits() as Slot))
-                .map_err(kernel)?;
-            Ok(())
-        })?;
+        let gpio = crate::dtb::device(dtb, "arm,pl061");
+        let power = crate::dtb::power_button_pin(dtb).filter(|_| gpio.is_some());
+        let power_arg = power.map(|pin| alloc::format!("power={pin}"));
+        let dev_args: Vec<&str> = power_arg.iter().map(|a| a.as_str()).collect();
+        let devices = self.create(
+            Kind::Devices,
+            "devices",
+            &dev_args,
+            PRIO_DEVICES,
+            None,
+            |r, p| {
+                let owner = owner_of(p.index);
+                let device = FrameObjectType::GRANULE.blueprint();
+                let frame = r.alloc_device(owner, device, rtc.paddr)?;
+                vspace::map(r, owner, p.vspace, frame, abi::RTC, Rights::Device)?;
+                let ntfn = bind_notification(r, owner, p)?;
+                p.mint(
+                    abi::CAP_NOTIFICATION,
+                    ntfn,
+                    abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
+                )?;
+                if let (Some(gpio), Some(_)) = (&gpio, power) {
+                    let spi = gpio.irq.ok_or(SpawnError::NoSuchProgram)?;
+                    let frame = r.alloc_device(owner, device, gpio.paddr)?;
+                    vspace::map(r, owner, p.vspace, frame, abi::GPIO, Rights::Device)?;
+                    let irq = r.alloc_copy(owner)?;
+                    IRQ_CONTROL
+                        .cap()
+                        .irq_control_get_trigger(spi as _, false, &abs(irq))
+                        .map_err(kernel)?;
+                    let irq_ntfn = r.alloc_copy(owner)?;
+                    let irq_badge = abi::NOTIFY_BADGE | abi::NOTIFY_IRQ;
+                    abs(irq_ntfn)
+                        .mint(&abs(ntfn), CapRights::write_only(), irq_badge)
+                        .map_err(kernel)?;
+                    cap::<sel4::cap_type::IrqHandler>(irq)
+                        .irq_handler_set_notification(cap(irq_ntfn))
+                        .map_err(kernel)?;
+                    p.copy(abi::CAP_IRQ, irq)?;
+                }
+                // IRQControl and the SMC cap: devices becomes their only holder (IRQControl cannot be
+                // copied; devices registers the shared-timer wake-ups and powers the machine off).
+                p.slot(abi::CAP_IRQ_CONTROL)
+                    .move_(&abs(IRQ_CONTROL.cptr().bits() as Slot))
+                    .map_err(kernel)?;
+                p.slot(abi::CAP_SMC)
+                    .move_(&abs(SMC.cptr().bits() as Slot))
+                    .map_err(kernel)?;
+                Ok(())
+            },
+        )?;
         self.devices = Some(devices);
         Ok(())
     }
@@ -276,6 +335,7 @@ impl Processes {
     /// Starts program `name` with `args` (after the name), connected to the console, `devices`,
     /// `init`, and optionally to the program `connect` as a server. The only way to create a
     /// process (ADR-11). `Focus` also gives it the console's input.
+    #[cfg(feature = "selftest")]
     pub fn spawn(
         &mut self,
         name: &str,
@@ -374,6 +434,7 @@ impl Processes {
         let owner = owner_of(index);
         let pid = self.next_pid;
         let image = match kind {
+            Kind::Program if name == "shell" => SHELL,
             Kind::Program => DEMO,
             Kind::Ui => UI,
             Kind::Devices => DEVICES,
@@ -431,6 +492,7 @@ impl Processes {
             brk: abi::HEAP_BASE,
             priority,
             parent,
+            leader: false,
         });
         Ok(index)
     }
@@ -442,22 +504,11 @@ impl Processes {
     }
 
     /// Ends `pid` and frees everything it held. Unknown PIDs are ignored.
+    #[cfg(feature = "selftest")]
     pub fn kill(&mut self, pid: Pid) {
         if let Some(index) = self.find(pid) {
             self.end(index, abi::init::KILLED);
         }
-    }
-
-    /// Kills every program (not the system servers).
-    pub fn kill_all(&mut self) {
-        let pids: Vec<Pid> = self
-            .procs
-            .iter()
-            .flatten()
-            .filter(|p| p.kind == Kind::Program)
-            .map(|p| p.pid)
-            .collect();
-        pids.into_iter().for_each(|p| self.kill(p));
     }
 
     /// Frees process `index`, wakes whoever waits for it, and keeps its exit code otherwise.
@@ -492,6 +543,12 @@ impl Processes {
             let back = p.parent.filter(|&i| self.procs[i].is_some());
             self.set_foreground(back);
         }
+        if p.leader {
+            log::warn!("shell (pid {}) ended with {code}; restarting it", p.pid);
+            if let Err(e) = self.start_shell(self.shell_args) {
+                log::error!("cannot restart the shell: {e:?}");
+            }
+        }
     }
 
     /// Gives console input to process `index`: written to the page shared with `ui`, then a
@@ -508,11 +565,13 @@ impl Processes {
     }
 
     /// Bytes of RAM charged to `pid`.
+    #[cfg(feature = "selftest")]
     pub fn ram(&self, pid: Pid) -> Option<u64> {
         let index = self.find(pid)?;
         Some(res::with(|r| r.owner(owner_of(index)).used))
     }
 
+    #[cfg(feature = "selftest")]
     pub fn set_priority(&self, pid: Pid, priority: Priority) -> bool {
         let Some(p) = self.find(pid).and_then(|i| self.procs[i].as_ref()) else {
             return false;
@@ -523,6 +582,7 @@ impl Processes {
     }
 
     /// Serves messages until `pid` ends; other processes keep being served meanwhile.
+    #[cfg(feature = "selftest")]
     pub fn wait(&mut self, pid: Pid) -> Exit {
         loop {
             if let Some(i) = self.exited.iter().position(|&(p, _)| p == pid) {
@@ -590,6 +650,38 @@ impl Processes {
         let p = self.procs[index].as_ref()?;
         Some(match req.handle {
             abi::init::GETPID => Response::ok(p.pid),
+            abi::init::PS => Response::ok(self.ps(index)),
+            abi::init::MEMINFO => {
+                let free = res::with(|r| r.ram_free());
+                let info = abi::MemInfo {
+                    total: self.total_ram,
+                    free,
+                };
+                // SAFETY: the caller's session page, mapped in init at spawn; MemInfo is plain data.
+                unsafe { session(index).cast::<abi::MemInfo>().write_unaligned(info) };
+                Response::ok(0)
+            }
+            abi::init::PROGRAMS => {
+                let mut len = 0;
+                // SAFETY: as above.
+                let page = unsafe { core::slice::from_raw_parts_mut(session(index), PAGE) };
+                for name in PROGRAMS.iter().filter(|&&n| n != "shell") {
+                    page[len..len + name.len()].copy_from_slice(name.as_bytes());
+                    page[len + name.len()] = 0;
+                    len += name.len() + 1;
+                }
+                Response::ok(len as u64)
+            }
+            abi::init::INTERRUPT if Some(index) == self.ui => {
+                if let Some(fg) = self.foreground
+                    && self.procs[fg]
+                        .as_ref()
+                        .is_some_and(|p| p.kind == Kind::Program && !p.leader)
+                {
+                    self.end(fg, abi::init::KILLED);
+                }
+                Response::ok(0)
+            }
             abi::init::EXIT => {
                 self.end(index, req.offset as i64);
                 return None;
@@ -635,9 +727,7 @@ impl Processes {
                     return Some(Response::err(Status::TooLarge));
                 }
                 // SAFETY: init maps every live process's session page there at spawn.
-                let shm = unsafe {
-                    core::slice::from_raw_parts((INIT_SESSIONS + index * PAGE) as *const u8, PAGE)
-                };
+                let shm = unsafe { core::slice::from_raw_parts(session(index), PAGE) };
                 let mut buf = [0u8; PAGE];
                 buf[..len].copy_from_slice(&shm[offset..offset + len]);
                 let parts: Vec<&str> = buf[..len]
@@ -656,6 +746,41 @@ impl Processes {
             }
             _ => Response::err(Status::BadRequest),
         })
+    }
+
+    /// The process table as `ProcInfo` records in `index`'s session page; returns their number.
+    fn ps(&self, index: usize) -> u64 {
+        let max = PAGE / core::mem::size_of::<abi::ProcInfo>();
+        let mut n = 0;
+        for (i, p) in self.procs.iter().enumerate() {
+            let Some(p) = p else { continue };
+            if n == max {
+                break;
+            }
+            let state = if p.kind != Kind::Program {
+                abi::state::SERVER
+            } else if self.waiters.iter().any(|w| w.caller == i) {
+                abi::state::WAITING
+            } else {
+                abi::state::RUNNING
+            };
+            let ram = res::with(|r| r.owner(owner_of(i)).used);
+            let info = abi::ProcInfo {
+                pid: p.pid,
+                ram,
+                state,
+                name: p.name,
+            };
+            // SAFETY: the caller's session page; records fit in PAGE (`max`).
+            unsafe {
+                session(index)
+                    .cast::<abi::ProcInfo>()
+                    .add(n)
+                    .write_unaligned(info)
+            };
+            n += 1;
+        }
+        n as u64
     }
 
     /// Maps `bytes` (rounded up to pages) of fresh RAM at the heap top; 0 if out of memory.
@@ -684,6 +809,11 @@ impl Processes {
         p.brk += len;
         start
     }
+}
+
+/// `init`'s mapping of process `index`'s session page.
+fn session(index: usize) -> *mut u8 {
+    (INIT_SESSIONS + index * PAGE) as *mut u8
 }
 
 /// A process being built (not started yet).
@@ -772,15 +902,27 @@ fn map_new(
     Ok(frame)
 }
 
-/// Runs `fill` on a frame through a temporary mapping in `init`, then unmaps it.
+/// Runs `fill` on a frame through a temporary mapping in `init`, then unmaps it. A frame that
+/// will be executed is made visible to instruction fetches: aarch64 caches are not coherent
+/// between data and instructions (Apple cores happen to keep them so; other cores do not).
 fn fill_frame(
     r: &mut Allocator<Sel4>,
     frame: Slot,
+    executable: bool,
     fill: impl FnOnce(&mut [u8]),
 ) -> Result<(), ResError> {
     vspace::map(r, ROOT, VSPACE.cap(), frame, SCRATCH, Rights::RW)?;
     // SAFETY: SCRATCH maps `frame` read-write right now, and nothing else uses SCRATCH.
     fill(unsafe { core::slice::from_raw_parts_mut(SCRATCH as *mut u8, PAGE) });
+    if executable {
+        match sel4::with_ipc_buffer_mut(|b| {
+            b.inner_mut()
+                .seL4_ARM_Page_Unify_Instruction(cptr(frame).bits(), 0, PAGE as _)
+        }) {
+            0 => {}
+            e => return Err(ResError::Kernel(e)),
+        }
+    }
     cap::<sel4::cap_type::UnspecifiedPage>(frame)
         .frame_unmap()
         .map_err(crate::kernel::err)
@@ -847,7 +989,7 @@ fn build(
 
         for &(page, flags) in &pages {
             let frame = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
-            fill_frame(r, frame, |dst| {
+            fill_frame(r, frame, flags & elf::PF_X != 0, |dst| {
                 for s in &segments {
                     // The part of this segment's file data that falls into this page.
                     let from = s.vaddr.max(page);
@@ -865,7 +1007,7 @@ fn build(
         }
         let ipc = map_new(r, owner, vspace, abi::IPC_BUFFER, Rights::RW)?;
         let arg_frame = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
-        fill_frame(r, arg_frame, |dst| dst.copy_from_slice(&argbuf))?;
+        fill_frame(r, arg_frame, false, |dst| dst.copy_from_slice(&argbuf))?;
         vspace::map(r, owner, vspace, arg_frame, abi::ARGS, Rights::R)?;
 
         let cnode = r.alloc(

@@ -1,12 +1,13 @@
-//! `devices`, stage 1: time. `sleep` requests wait in one queue and the earliest
-//! deadline is registered with the kernel's shared timer (patch 5, ADR-17): one wake-up at a
-//! time, no periodic tick in user space. Wall-clock time comes from the PL031 RTC, read once at
-//! start and then advanced with the counter.
+//! `devices`: time and power. `sleep` requests wait in one queue and the earliest deadline is
+//! registered with the kernel's shared timer (patch 5, ADR-17): one wake-up at a time, no
+//! periodic tick in user space. Wall-clock time comes from the PL031 RTC, read once at start
+//! and then advanced with the counter. Power off and reset go to the firmware (PSCI) through
+//! seL4's SMC cap (patch 6, ADR-20); the power button is a PL061 GPIO pin.
 #![no_std]
 #![no_main]
 
-use abi::NOTIFY_TIMER;
-use libos::sys::{seL4_IPCBuffer, seL4_Word};
+use abi::{NOTIFY_IRQ, NOTIFY_TIMER};
+use libos::sys::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 
 libos::entry!(main);
@@ -14,10 +15,59 @@ libos::entry!(main);
 const SLEEPERS: usize = abi::CAP_REPLY_COUNT;
 
 struct Devices {
+    /// The power button's GPIO pin, if the DTB names one.
+    power_pin: Option<u32>,
     hz: u64,
     boot_ticks: u64,
     boot_wall: u64,
     sleepers: [Option<(u64, Token)>; SLEEPERS],
+}
+
+fn ipc() -> &'static mut seL4_IPCBuffer {
+    // SAFETY: init maps the IPC buffer there; devices is single-threaded.
+    unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
+}
+
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+
+/// A PSCI call that does not return when it succeeds.
+fn psci(function: u64) {
+    // SAFETY: a plain register block; all-zero is valid.
+    let mut args: seL4_ARM_SMCContext = unsafe { core::mem::zeroed() };
+    args.x0 = function;
+    let mut out: seL4_ARM_SMCContext = unsafe { core::mem::zeroed() };
+    ipc().seL4_ARM_SMC_Call(abi::CAP_SMC as seL4_Word, &args, &mut out);
+}
+
+// PL061 registers.
+const GPIO_DIR: usize = 0x400;
+const GPIO_IS: usize = 0x404;
+const GPIO_IBE: usize = 0x408;
+const GPIO_IE: usize = 0x410;
+const GPIO_MIS: usize = 0x418;
+const GPIO_IC: usize = 0x41c;
+
+fn gpio_read(reg: usize) -> u32 {
+    // SAFETY: init maps the PL061's registers at abi::GPIO for devices alone.
+    unsafe { core::ptr::read_volatile((abi::GPIO + reg) as *const u32) }
+}
+
+fn gpio_write(reg: usize, v: u32) {
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile((abi::GPIO + reg) as *mut u32, v) }
+}
+
+/// Interrupt on both edges of the power button's pin: VirtualBox's PL061 implements no
+/// single-edge interrupts. Either edge means the button was pressed.
+fn watch_power_button(pin: u32) {
+    let bit = 1 << pin;
+    gpio_write(GPIO_DIR, gpio_read(GPIO_DIR) & !bit);
+    gpio_write(GPIO_IS, gpio_read(GPIO_IS) & !bit);
+    gpio_write(GPIO_IBE, gpio_read(GPIO_IBE) | bit);
+    gpio_write(GPIO_IC, bit);
+    gpio_write(GPIO_IE, gpio_read(GPIO_IE) | bit);
+    ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
 }
 
 fn ticks() -> u64 {
@@ -31,10 +81,8 @@ impl Devices {
     /// Registers the earliest pending deadline with the kernel, or cancels.
     fn rearm(&self) {
         let next = self.sleepers.iter().flatten().map(|&(d, _)| d).min();
-        // SAFETY: init maps the IPC buffer there; devices is single-threaded.
-        let ipc = unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) };
         usertimer::set_timeout(
-            ipc,
+            ipc(),
             abi::CAP_IRQ_CONTROL as seL4_Word,
             next.unwrap_or(u64::MAX),
             abi::CAP_NOTIFICATION as seL4_Word,
@@ -59,6 +107,14 @@ impl Handler for Devices {
                 self.rearm();
                 Reply::Later
             }
+            (Op::Control, abi::devices::SHUTDOWN) => {
+                psci(PSCI_SYSTEM_OFF);
+                Reply::Now(Response::err(Status::NotPermitted))
+            }
+            (Op::Control, abi::devices::REBOOT) => {
+                psci(PSCI_SYSTEM_RESET);
+                Reply::Now(Response::err(Status::NotPermitted))
+            }
             (Op::Control, abi::devices::WALL_CLOCK) => {
                 let since = (ticks() - self.boot_ticks) / self.hz;
                 Reply::Now(Response::ok(self.boot_wall + since))
@@ -68,6 +124,17 @@ impl Handler for Devices {
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
+        if bits & NOTIFY_IRQ != 0
+            && let Some(pin) = self.power_pin
+        {
+            let pressed = gpio_read(GPIO_MIS) & (1 << pin) != 0;
+            gpio_write(GPIO_IC, gpio_read(GPIO_MIS));
+            ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
+            if pressed {
+                // Nothing to flush yet (no file system): power off at once.
+                psci(PSCI_SYSTEM_OFF);
+            }
+        }
         if bits & NOTIFY_TIMER == 0 {
             return;
         }
@@ -84,13 +151,22 @@ impl Handler for Devices {
     }
 }
 
-fn main(_args: libos::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
+    // init passes "power=<pin>" when the DTB wires a power button to the GPIO.
+    let power_pin = args
+        .iter()
+        .find_map(|a| a.strip_prefix("power="))
+        .and_then(|p| p.parse().ok());
+    if let Some(pin) = power_pin {
+        watch_power_button(pin);
+    }
     let hz: u64;
     // SAFETY: CNTFRQ_EL0 is readable from EL0 whenever the counter is.
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
     // SAFETY: init maps the PL031's registers at abi::RTC; RTCDR (offset 0) is the time in seconds.
     let wall = unsafe { core::ptr::read_volatile(abi::RTC as *const u32) } as u64;
     let mut devices = Devices {
+        power_pin,
         hz,
         boot_ticks: ticks(),
         boot_wall: wall,

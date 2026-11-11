@@ -1,8 +1,11 @@
 {
-  "boot_to_init_us": 6384,
-  "init_ready_us": 98616,
-  "spawn_exit_us": 145,
-  "focus_latency_us": 212,
-  "read_0_ns": 243,
-  "read_64k_ns": 2857
+  "boot_to_init_us": 6454,
+  "init_ready_us": 106030,
+  "spawn_exit_us": 197,
+  "focus_latency_us": 263,
+  "read_0_ns": 242,
+  "read_64k_ns": 2866,
+  "selftest_us": 3523790,
+  "prompt_us": 3532503,
+  "boot_to_prompt_us": 8796
 }

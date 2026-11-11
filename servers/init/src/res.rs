@@ -3,11 +3,13 @@
 use core::cell::RefCell;
 
 use resource::{Allocator, Error, Meta, Owner, Slot};
+#[cfg(feature = "selftest")]
 use sel4::init_thread::slot::IRQ_CONTROL;
 
 use crate::kernel::{Sel4, abs, err};
 
 pub const ROOT: Owner = 0;
+#[cfg(feature = "selftest")]
 pub const TEST: Owner = 1;
 
 /// Must match `KernelRootCNodeSizeBits` in kernel/config.cmake.
@@ -57,6 +59,7 @@ pub fn delete(slot: Slot) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 fn issue(f: impl FnOnce(&sel4::AbsoluteCPtr) -> sel4::Result<()>) -> Result<Slot, Error> {
     let slot = with(|r| r.alloc_slot())?;
     f(&abs(slot)).map_err(|e| {
@@ -68,6 +71,7 @@ fn issue(f: impl FnOnce(&sel4::AbsoluteCPtr) -> sel4::Result<()>) -> Result<Slot
 
 /// IRQ handler cap for GIC interrupt `irq` (an SPI from the DTB). The kernel refuses an IRQ
 /// that already has a handler cap.
+#[cfg(feature = "selftest")]
 pub fn irq(irq: usize, edge: bool) -> Result<Slot, Error> {
     issue(|dst| {
         IRQ_CONTROL
@@ -78,6 +82,7 @@ pub fn irq(irq: usize, edge: bool) -> Result<Slot, Error> {
 
 /// Registers `ntfn` to be signalled when `CNTVCT` reaches `deadline` (patch 5, ADR-17);
 /// `u64::MAX` cancels. One shared deadline for the whole system: `devices` owns it.
+#[cfg(feature = "selftest")]
 pub fn set_timeout(deadline: u64, ntfn: Slot) -> Result<(), Error> {
     let irq_control = IRQ_CONTROL.cptr().bits();
     let ntfn = crate::kernel::cptr(ntfn).bits();

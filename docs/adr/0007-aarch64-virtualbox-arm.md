@@ -20,6 +20,8 @@ The first release must run on VirtualBox, and the development machine is an Appl
 - W^X is enforced by hardware: pages without X are mapped `ExecuteNever`.
 - Timer frequency: `qemu-arm-virt` hard-codes 62.5 MHz, Hypervisor.framework guests count at 24 MHz (see ADR-17).
 - Devices: no I/O ports; MMIO and GIC SPIs from the DTB (`init/src/dtb.rs`).
+- Caches: data and instruction caches are not coherent on aarch64 in general, so `init` runs `seL4_ARM_Page_Unify_Instruction` on every code page it writes (Apple cores keep them coherent, which hid this earlier review).
+- The target specs (`support/targets`) do not set `strict-align`: user space always runs with the MMU on and Normal memory allows unaligned access, so the compiler may use it (2% smaller code, measured).
 
 ## Effect on simplicity, resources and speed
 HVF makes the Mac a valid speed reference: `init_ready` 0.10 s (release, median of 20) instead of seconds under TCG.
