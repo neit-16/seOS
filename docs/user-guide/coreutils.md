@@ -1,0 +1,36 @@
+# Commands in /bin/core
+
+All these commands are one program, `/bin/core`; `/bin/ls` and the others are small files that point to it. Every command accepts `--help` (one line about it), exits with 0 when it succeeded and another number when it failed, and reads its input as a stream: it works on files of any size in little memory (except `sort`, which holds its input, at most 4 MiB). Without file arguments, the text commands read their input (`cat file | grep x`).
+
+| Command | Does |
+|---|---|
+| `cat [file]...` | Print files |
+| `cp <from> <to>` | Copy a file (into `<to>` if it is a directory) |
+| `date` | Date and time (UTC) |
+| `df` | Disk size, used and free space |
+| `echo <words>` | Print its arguments |
+| `edit <file>` | Edit a text file (see `editor.md`) |
+| `env` | Print the environment |
+| `false`, `true` | Exit with 1 / 0 |
+| `find [dir] [-name pattern]` | Paths under `dir` whose name matches (`*` and `?` wildcards) |
+| `free` | Memory: total, used, free (KiB) |
+| `grep [-i] [-n] <text> [file]...` | Lines containing `text` (`-i`: ignore ASCII case, `-n`: line numbers). Exit 1 when nothing matched |
+| `head [-n N] [file]...`, `tail [-n N] [file]...` | First / last N lines (10 by default) |
+| `kill <pid>` | End a process |
+| `ls [-l] [path]...` | List directories (`-l`: kind, size, date); directories end with `/` |
+| `lspci` | PCI devices |
+| `mkdir <dir>...` | Create directories |
+| `mv <from> <to>` | Move or rename (into `<to>` if it is a directory; not between `/tmp` and the disk) |
+| `ps` | Processes: PID, state (`running`, `waiting`, `server`), memory, name |
+| `reboot`, `shutdown` | Restart / power off the machine (cached files are written first) |
+| `rm [-r] <path>...` | Remove files; `-r` also directories and their contents |
+| `sleep <N>` | Wait N seconds |
+| `sort [file]...` | Sort lines (byte order) |
+| `sync` | Write cached file data to the disk now |
+| `touch <file>...` | Create empty files |
+| `uniq [file]...` | Drop repeated adjacent lines |
+| `uptime` | Time since the machine started |
+| `wc [-l] [-w] [-c] [file]...` | Count lines, words, bytes |
+| `which <name>...` | Where a command is (searches `PATH`) |
+
+Regular expressions are not supported in this version: `grep` and `find` match plain text and wildcards.

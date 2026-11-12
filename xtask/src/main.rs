@@ -77,6 +77,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // it: `ls -l` of 1,000 files, open + read 4 KB cached, uncached sequential read.
     ("fs_ls_1000_us", 100_000),
     ("fs_open_read_ns", 50_000),
+    // it: Enter to the first line of `ls`; `cat | grep | wc -l` on 10 MiB.
+    ("ls_first_line_us", 10_000),
+    ("pipe_10mib_ms", 1_000),
 ];
 
 /// MVP budgets from the project plan.
@@ -88,6 +91,9 @@ const BUDGETS: &[(&str, u64)] = &[
     ("init_ram_bytes", 2 << 20),
     // the shell (release, stripped).
     ("shell_bytes", 256 << 10),
+    // /bin/core, and everything in /bin.
+    ("core_bytes", 512 << 10),
+    ("bin_bytes", 2 << 20),
     ("rust_loc", 50_000),
     ("deps", 20),
 ];
@@ -147,7 +153,9 @@ fn main() {
             flag("--save"),
         ),
         Some("image") => image(release, false).map(|disk| println!("{}", disk.display())),
-        Some("disk") => disk_image(&qemu_disk(), None).map(|()| println!("{}", qemu_disk().display())),
+        Some("disk") => build_apps()
+            .and_then(|()| disk_image(&qemu_disk(), None))
+            .map(|()| println!("{}", qemu_disk().display())),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => vbox_test(),
         Some("setup") => setup(),
@@ -462,7 +470,6 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("DEMO_ELF", app_elf("demo"))
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
-        .env("SHELL_ELF", app_elf("shell"))
         .env("FS_ELF", app_elf("fs"))
         .args([
             subcommand,
@@ -485,7 +492,22 @@ fn cargo_app(subcommand: &str) -> Command {
     cmd.env("SEL4_PREFIX", kernel_install())
         .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
         .args([
-            "-p", "demo", "-p", "ui", "-p", "devices", "-p", "shell", "-p", "fs",
+            "-p",
+            "demo",
+            "-p",
+            "ui",
+            "-p",
+            "devices",
+            "-p",
+            "shell",
+            "-p",
+            "fs",
+            "-p",
+            "coreutils",
+            "-p",
+            "sample",
+            "-p",
+            "bench",
         ])
         .args([
             "--release",
@@ -669,6 +691,18 @@ fn drive(
     });
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let (mut out, mut cursor) = (String::new(), 0);
+    // Bytes of a UTF-8 character cut between two reads, kept for the next one.
+    let mut partial: Vec<u8> = Vec::new();
+    let mut take = |out: &mut String, chunk: Vec<u8>| {
+        partial.extend(chunk);
+        let valid = match std::str::from_utf8(&partial) {
+            Ok(_) => partial.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => partial.len(),
+        };
+        out.push_str(&String::from_utf8_lossy(&partial[..valid]));
+        partial.drain(..valid);
+    };
     let mut result = Ok(());
     'steps: for step in steps {
         match step {
@@ -694,7 +728,7 @@ fn drive(
                     break 'steps;
                 }
                 match rx.recv_timeout(left.min(Duration::from_secs(1))) {
-                    Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(chunk) => take(&mut out, chunk),
                     Err(mpsc::RecvTimeoutError::Timeout) if alive().is_ok() => {}
                     Err(_) => break,
                 }
@@ -710,7 +744,7 @@ fn drive(
                     break 'steps;
                 }
                 match rx.recv_timeout(left.min(Duration::from_secs(1))) {
-                    Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(chunk) => take(&mut out, chunk),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Err(e) = alive() {
                             result = Err(e);
@@ -775,7 +809,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect("> "),
         // built-ins, programs, Ctrl+C, completion, history, `$?`.
         Step::Send("help\r"),
-        Step::Expect("Programs (type a name"),
+        Step::Expect("Programs in /bin"),
         Step::Send("counter 3\r"),
         Step::Expect("counter: 3"),
         Step::Expect("> "),
@@ -875,6 +909,40 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Send("cat /docs/note.txt\r"),
         Step::Expect("xin chao"),
         Step::Expect("> "),
+        // the editor, pipes, redirections, environment, programs from the disk.
+        Step::Send("edit /home/hello.txt\r"),
+        Step::Expect("^S Save"),
+        Step::Send("xin chao ban\rch\u{e0}o bu\u{1ed5}i s\u{e1}ng"),
+        Step::Send("\x13"),
+        Step::Expect("Saved 2 lines"),
+        Step::Send("\x11"),
+        Step::Expect("> "),
+        Step::Send("cat /home/hello.txt | grep chao | wc -l\r"),
+        Step::Expect("\n1"),
+        Step::Send("ls /bin | sort > /home/apps.txt && head -n 3 /home/apps.txt\r"),
+        Step::Expect("cat"),
+        Step::Send("wc -l < /home/hello.txt\r"),
+        Step::Expect("\n2"),
+        Step::Send("cat /nope 2> /home/err.txt; cat /home/err.txt\r"),
+        Step::Expect("cat: /nope: no such file or directory"),
+        Step::Send("false || echo fallback && echo chained\r"),
+        Step::Expect("fallback"),
+        Step::Expect("chained"),
+        Step::Send("export GREETING=xin; env | grep GREETING; echo $GREETING-$?\r"),
+        Step::Expect("GREETING=xin"),
+        Step::Expect("xin-0"),
+        Step::Send("which ls; find /home -name \"*.txt\"\r"),
+        Step::Expect("/bin/ls"),
+        Step::Expect("/home/apps.txt"),
+        Step::Send("cp /home/sample /bin/hi && hi one\r"),
+        Step::Expect("Hello from hi"),
+        Step::Expect("argument 1: one"),
+        Step::Send("cd /home; ./sample; cd /\r"),
+        Step::Expect("Hello from ./sample"),
+        Step::Send("echo text > /home/notprog; /home/notprog\r"),
+        Step::Expect("/home/notprog: not a valid program"),
+        Step::Send("pipebench\r"),
+        Step::Expect("pipebench: done"),
         // init starts the shell again when it ends.
         Step::Send("exit\r"),
         Step::Expect("Type 'help'"),
@@ -1003,6 +1071,11 @@ fn budget(save: bool) -> Result {
         ),
         ("init_ram_bytes", metric("init_ram_bytes")?),
         ("shell_bytes", size(&app_elf("shell"))?),
+        ("core_bytes", size(&app_elf("coreutils"))?),
+        (
+            "bin_bytes",
+            dir_size(&root().join("target/qemu/rootfs/bin"))?,
+        ),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
     ];
@@ -1048,6 +1121,18 @@ fn budget(save: bool) -> Result {
     } else {
         Err(format!("over budget: {}", over.join(", ")))
     }
+}
+
+/// Total size of the files in `dir`.
+fn dir_size(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        total += e
+            .and_then(|e| e.metadata())
+            .map_err(|e| e.to_string())?
+            .len();
+    }
+    Ok(total)
 }
 
 /// Non-blank, non-comment lines of our own Rust code (xtask excluded).
@@ -1166,6 +1251,8 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("> "),
                 Step::Send("fsbench\r"),
                 Step::Expect("fsbench: done"),
+                Step::Send("pipebench\r"),
+                Step::Expect("pipebench: done"),
             ],
         )?;
         let mut m = metrics(&out);
@@ -1173,10 +1260,9 @@ fn bench(runs: usize, save: bool) -> Result {
         if let (Some(prompt), Some(tests)) = (get("prompt_us"), get("selftest_us")) {
             m.push(("boot_to_prompt_us".into(), prompt.saturating_sub(tests)));
         }
-        for (k, v) in m
-            .into_iter()
-            .filter(|(k, _)| k.ends_with("_us") || k.ends_with("_ns") || k.ends_with("_mbps"))
-        {
+        for (k, v) in m.into_iter().filter(|(k, _)| {
+            k.ends_with("_us") || k.ends_with("_ns") || k.ends_with("_ms") || k.ends_with("_mbps")
+        }) {
             match samples.iter_mut().find(|(n, _)| *n == k) {
                 Some((_, vs)) => vs.push(v),
                 None => samples.push((k, vec![v])),
@@ -1324,14 +1410,19 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     // The system partition: mke2fs into its own file, then copied into place.
     let tree = dir.join("rootfs");
     let _ = fs::remove_dir_all(&tree);
-    for d in ["etc", "home", "tmp"] {
+    for d in ["bin", "etc", "home", "tmp"] {
         fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
     }
-    fs::write(
-        tree.join("etc/fs"),
-        "# Block cache size of fs, in KiB (at most 2024).\ncache_kib=2048\n",
-    )
-    .map_err(|e| e.to_string())?;
+    let write = |p: &str, data: &[u8]| fs::write(tree.join(p), data).map_err(|e| e.to_string());
+    write(
+        "etc/fs",
+        b"# Block cache size of fs, in KiB (at most 2024).\ncache_kib=2048\n",
+    )?;
+    write(
+        "etc/shrc",
+        b"# Run by the shell when it starts, one command per line.\nexport EDITOR=edit\n",
+    )?;
+    install_programs(&tree)?;
     let part = dir.join("system.img");
     let _ = fs::remove_file(&part);
     let kib = (sys_last + 1 - sys_first) / 2; // 512-byte sectors
@@ -1373,6 +1464,45 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
             "mcopy",
             &[&efi.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
         )?;
+    }
+    Ok(())
+}
+
+/// Demo commands installed as `#!/bin/demo` stubs (the others are self-test programs).
+const DEMO_COMMANDS: &[&str] = &[
+    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent",
+];
+/// Measurement commands installed as `#!/bin/bench` stubs.
+const BENCH_COMMANDS: &[&str] = &["fsbench", "fscrash", "mkbig", "pipebench"];
+
+/// `/bin`: `core` and a `#!/bin/core` stub per command of apps/coreutils/commands.txt,
+/// the shell, `demo` with its stubs; `/home/sample`, a program to install by copying it.
+fn install_programs(tree: &Path) -> Result {
+    let copy = |elf: &str, to: &str| {
+        fs::copy(app_elf(elf), tree.join(to))
+            .map(drop)
+            .map_err(|e| format!("{}: {e}", app_elf(elf).display()))
+    };
+    copy("coreutils", "bin/core")?;
+    copy("shell", "bin/shell")?;
+    copy("demo", "bin/demo")?;
+    copy("bench", "bin/bench")?;
+    copy("sample", "home/sample")?;
+    let commands = fs::read_to_string(root().join("apps/coreutils/commands.txt"))
+        .map_err(|e| e.to_string())?;
+    let core = commands
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').next())
+        .filter(|n| !n.is_empty())
+        .map(|n| (n, "core"));
+    let others = DEMO_COMMANDS
+        .iter()
+        .map(|&n| (n, "demo"))
+        .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")));
+    for (name, target) in core.chain(others) {
+        fs::write(tree.join("bin").join(name), format!("#!/bin/{target}\n"))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

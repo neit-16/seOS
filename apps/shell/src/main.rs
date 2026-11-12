@@ -1,66 +1,54 @@
-//! The shell: a prompt with line editing, history and completion; built-in commands;
-//! runs programs and waits for them. Console input is raw: the shell edits lines itself
-//! (`crates/cmdline`). `init` restarts it whenever it ends.
+//! The shell: a prompt with line editing, history and completion; pipelines,
+//! redirections, `&&` `||` `;`, environment variables; runs programs from the disk (`PATH`) and
+//! waits for them. Console input is raw: the shell edits lines itself (`crates/cmdline`).
+//! `init` restarts it whenever it ends. Only commands that change the shell itself are
+//! built in; the others are programs (`/bin/core`).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-mod files;
-
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use cmdline::{Action, Completion, Decoder, Editor};
-use libos::{eprintln, print, println};
+use cmdline::{Action, Completion, Decoder, Editor, Then};
+use libos::fs::{self, File};
+use libos::stdio::{Fd, set_fd};
+use libos::{Command, Error, Stdio, eprintln, print, println};
 
 libos::entry!(main);
 
 const BUILTINS: &[(&str, &str)] = &[
     ("help", "list the commands"),
-    ("echo", "print its arguments"),
-    ("clear", "clear the screen"),
-    ("history", "show the last 100 commands"),
-    ("ps", "list processes: PID, state, memory, name"),
-    ("kill", "end a process: kill <pid>"),
-    ("uptime", "time since boot"),
-    ("date", "current date and time (UTC)"),
-    ("free", "memory: total, used, free"),
-    ("lspci", "list PCI devices"),
-    ("ls", "list a directory: ls [-l] [path]"),
     ("cd", "change directory: cd [path]"),
     ("pwd", "print the current directory"),
-    ("cat", "print files: cat <file>..."),
-    ("touch", "create empty files: touch <file>..."),
-    ("mkdir", "create directories: mkdir <dir>..."),
+    ("export", "set an environment variable: export NAME=value"),
+    ("unset", "remove an environment variable: unset NAME"),
+    ("history", "show the last 100 commands"),
+    ("clear", "clear the screen"),
     (
-        "rm",
-        "remove files, or directories with -r: rm [-r] <path>...",
+        "time",
+        "run a command and print how long it took: time <command>",
     ),
-    ("mv", "move or rename: mv <from> <to>"),
-    ("cp", "copy a file: cp <from> <to>"),
-    ("df", "disk size and free space"),
-    ("sync", "write cached file data to the disk"),
-    ("shutdown", "power the machine off"),
-    ("reboot", "restart the machine"),
     ("exit", "leave the shell (it starts again)"),
 ];
 
 /// `$?` after a program ended by Ctrl+C or a fault, as in other shells.
 const KILLED_STATUS: i64 = 130;
+const STARTUP_FILE: &str = "/etc/shrc";
 
 struct Shell {
     editor: Editor,
-    programs: Vec<String>,
     /// Exit code of the last command (`$?`).
     status: i64,
-    /// The current directory (absolute).
-    cwd: String,
+    /// The environment given to programs (exported variables).
+    env: Vec<(String, String)>,
+    metrics: bool,
 }
 
 fn flush(out: &mut Vec<u8>) {
     if !out.is_empty() {
-        print!("{}", core::str::from_utf8(out).unwrap_or(""));
+        let _ = libos::write_stdout(out);
         out.clear();
     }
 }
@@ -71,15 +59,25 @@ fn main(args: libos::Args) -> i64 {
         eprintln!("shell: no console");
         return 1;
     }
-    let programs = libos::programs()
-        .map(|p| p.map(String::from).collect())
-        .unwrap_or_default();
+    let mut env: Vec<(String, String)> = libos::vars()
+        .map(|(k, v)| (String::from(k), String::from(v)))
+        .collect();
+    for (k, v) in [("PATH", "/bin"), ("HOME", "/home")] {
+        if !env.iter().any(|(n, _)| n == k) {
+            env.push((k.into(), v.into()));
+        }
+    }
     let mut shell = Shell {
         editor: Editor::new("> ", 1024, 100),
-        programs,
         status: 0,
-        cwd: String::from("/"),
+        env,
+        metrics,
     };
+    if let Ok(text) = fs::read_to_string(STARTUP_FILE) {
+        for line in text.lines() {
+            shell.run(line);
+        }
+    }
     println!("Welcome to seOS. Type 'help' for the list of commands.");
     if metrics {
         // Boot to prompt; test builds only.
@@ -119,15 +117,35 @@ fn main(args: libos::Args) -> i64 {
 impl Shell {
     /// The prompt shows the current directory: `/docs> `.
     fn prompt(&mut self, out: &mut Vec<u8>) {
-        self.editor.set_prompt(&alloc::format!("{}> ", self.cwd));
+        self.editor
+            .set_prompt(&alloc::format!("{}> ", libos::cwd()));
         self.editor.prompt(out);
     }
 
-    fn commands(&self) -> impl Iterator<Item = &str> {
-        BUILTINS
+    fn var(&self, name: &str) -> Option<String> {
+        if name == "?" {
+            return Some(self.status.to_string());
+        }
+        self.env
             .iter()
-            .map(|&(n, _)| n)
-            .chain(self.programs.iter().map(String::as_str))
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Program names in the `PATH` directories.
+    fn programs(&self) -> Vec<String> {
+        let path = self.var("PATH").unwrap_or_default();
+        let mut names: Vec<String> = path
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flatten()
+            .filter(|e| e.kind == fs::Kind::File)
+            .map(|e| e.name)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     fn complete(&mut self, out: &mut Vec<u8>) {
@@ -135,8 +153,12 @@ impl Shell {
         if !first {
             return;
         }
-        let names: Vec<&str> = self.commands().collect();
-        match cmdline::complete(&word, names.into_iter()) {
+        let programs = self.programs();
+        let names = BUILTINS
+            .iter()
+            .map(|&(n, _)| n)
+            .chain(programs.iter().map(String::as_str));
+        match cmdline::complete(&word, names) {
             Completion::None => out.push(0x07),
             Completion::One(rest) => self.editor.insert(&rest, out),
             Completion::Many(_, extra) if !extra.is_empty() => self.editor.insert(&extra, out),
@@ -150,77 +172,228 @@ impl Shell {
     }
 
     fn run(&mut self, line: &str) {
-        let words = match cmdline::split(line) {
-            Ok(w) => w,
-            Err(_) => {
-                eprintln!("unterminated quote");
-                self.status = 2;
-                return;
+        // `time <command line>`: run it and print the elapsed time.
+        if let Some(rest) = line.trim_start().strip_prefix("time ") {
+            let start = libos::now();
+            self.run(rest);
+            let ms = (libos::now() - start).as_micros() as f64 / 1000.0;
+            println!("real {ms:.1} ms");
+            if self.metrics {
+                println!("METRIC time_us={}", (libos::now() - start).as_micros());
             }
-        };
-        let status = self.status.to_string();
-        let words: Vec<String> = words
-            .into_iter()
-            .map(|w| w.replace("$?", &status))
-            .collect();
-        let Some((cmd, args)) = words.split_first() else {
             return;
-        };
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let code = match cmd.as_str() {
-            "echo" => files::echo_redirect(&self.cwd, &args),
-            _ => None,
         }
-        .or_else(|| files::run(&mut self.cwd, cmd, &args));
-        self.status = match code.or_else(|| self.builtin(cmd, &args)) {
-            Some(code) => code,
-            None if self.programs.iter().any(|p| p == cmd) => self.program(cmd, &args),
-            None => {
-                eprintln!("command not found: {cmd}");
-                127
+        // Each part is parsed (and its variables expanded) when it runs.
+        let mut run_next = true;
+        for (part, then) in cmdline::split_list(line) {
+            if run_next {
+                self.status = match cmdline::parse(part, &|name| self.var(name)) {
+                    Ok(list) => match list.first() {
+                        Some((pipeline, _)) => self.pipeline(pipeline),
+                        None => self.status,
+                    },
+                    Err(e) => {
+                        let what = match e {
+                            cmdline::ParseError::UnterminatedQuote => "unterminated quote".into(),
+                            cmdline::ParseError::MissingFile(op) => {
+                                alloc::format!("{op}: missing file")
+                            }
+                            cmdline::ParseError::MissingCommand(op) => {
+                                alloc::format!("{op}: missing command")
+                            }
+                            cmdline::ParseError::Background => {
+                                "& (background) is not supported".into()
+                            }
+                        };
+                        eprintln!("{what}");
+                        2
+                    }
+                };
             }
-        };
+            run_next = match then {
+                Then::Always => true,
+                Then::IfOk => self.status == 0,
+                Then::IfFailed => self.status != 0,
+            };
+        }
     }
 
-    /// Runs a program in the foreground (it gets the console's input) and waits for it.
-    fn program(&self, name: &str, args: &[&str]) -> i64 {
-        let pid = match libos::spawn(name, args) {
-            Ok(pid) => pid,
-            Err(e) => {
-                eprintln!("{name}: cannot start: {e:?}");
-                return 126;
-            }
-        };
-        match libos::wait(pid) {
-            Ok(abi::init::KILLED) => KILLED_STATUS,
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("{name}: {e:?}");
-                1
+    /// Runs commands joined by `|`; returns the last one's exit code.
+    fn pipeline(&mut self, cmds: &[cmdline::Command]) -> i64 {
+        let builtin = |c: &cmdline::Command| BUILTINS.iter().any(|&(n, _)| n == c.argv[0]);
+        if cmds.len() == 1 && builtin(&cmds[0]) {
+            return self.with_redirects(&cmds[0]);
+        }
+        if let Some(c) = cmds.iter().find(|c| builtin(c)) {
+            eprintln!("{}: a built-in cannot be part of a pipeline", c.argv[0]);
+            return 2;
+        }
+        // Every program must exist before any starts.
+        for c in cmds {
+            if let Err(e) = libos::which(&c.argv[0]) {
+                return not_found(&c.argv[0], e);
             }
         }
+        let mut keep: Vec<File> = Vec::new(); // our ends: closed once the programs have theirs
+        let mut pids = Vec::new();
+        let mut next_stdin: Option<File> = None;
+        let mut status = 0;
+        for (i, c) in cmds.iter().enumerate() {
+            let last = i + 1 == cmds.len();
+            let mut cmd = Command::new(&c.argv[0]);
+            cmd.args(&c.argv[1..]).envs(self.env.clone()).focus(i == 0);
+            let files = (|| -> libos::Result<Option<File>> {
+                if let Some(p) = &c.stdin {
+                    let f = File::open(p)?;
+                    cmd.stdin(Stdio::Handle(f.handle()));
+                    keep.push(f);
+                } else if let Some(f) = next_stdin.take() {
+                    cmd.stdin(Stdio::Handle(f.handle()));
+                    keep.push(f);
+                }
+                if let Some((p, append)) = &c.stdout {
+                    let f = if *append {
+                        File::append(p)?
+                    } else {
+                        File::create(p)?
+                    };
+                    cmd.stdout(Stdio::Handle(f.handle()));
+                    keep.push(f);
+                }
+                if let Some(p) = &c.stderr {
+                    let f = File::create(p)?;
+                    cmd.stderr(Stdio::Handle(f.handle()));
+                    keep.push(f);
+                }
+                if !last && c.stdout.is_none() {
+                    let (r, w) = fs::pipe()?;
+                    cmd.stdout(Stdio::Handle(w.handle()));
+                    keep.push(w);
+                    return Ok(Some(r));
+                }
+                Ok(None)
+            })();
+            match files {
+                Ok(r) => next_stdin = r,
+                Err(e) => {
+                    eprintln!("{}: {}", c.argv[0], message(e));
+                    status = 1;
+                    break;
+                }
+            }
+            match cmd.spawn() {
+                Ok(pid) => pids.push(pid),
+                Err(e) => {
+                    status = not_found(&c.argv[0], e);
+                    break;
+                }
+            }
+        }
+        drop(keep);
+        drop(next_stdin);
+        for pid in pids {
+            status = match libos::wait(pid) {
+                Ok(abi::init::KILLED) => KILLED_STATUS,
+                Ok(code) => code,
+                Err(_) => 1,
+            };
+        }
+        status
     }
 
-    fn builtin(&self, cmd: &str, args: &[&str]) -> Option<i64> {
-        Some(match cmd {
+    /// A built-in with its `>`/`>>`/`2>` redirections (its input is the console).
+    fn with_redirects(&mut self, c: &cmdline::Command) -> i64 {
+        let open = |p: &str, append: bool| {
+            if append {
+                File::append(p)
+            } else {
+                File::create(p)
+            }
+        };
+        let mut saved = Vec::new();
+        let mut files = Vec::new();
+        for (n, target) in [
+            (1, c.stdout.as_ref().map(|(p, a)| (p, *a))),
+            (2, c.stderr.as_ref().map(|p| (p, false))),
+        ] {
+            if let Some((p, append)) = target {
+                match open(p, append) {
+                    Ok(f) => {
+                        saved.push((n, set_fd(n, Fd::Fs(f.handle()))));
+                        files.push(f);
+                    }
+                    Err(e) => {
+                        for (n, fd) in saved {
+                            set_fd(n, fd);
+                        }
+                        eprintln!("{p}: {}", message(e));
+                        return 1;
+                    }
+                }
+            }
+        }
+        let args: Vec<&str> = c.argv[1..].iter().map(String::as_str).collect();
+        let code = self.builtin(&c.argv[0], &args);
+        for (n, fd) in saved {
+            set_fd(n, fd);
+        }
+        code
+    }
+
+    fn builtin(&mut self, cmd: &str, args: &[&str]) -> i64 {
+        match cmd {
             "help" => {
-                println!("Commands:");
+                println!("Built-in commands:");
                 for (name, what) in BUILTINS {
                     println!("  {name:<10} {what}");
                 }
-                println!("Programs (type a name to run it; Ctrl+C stops it):");
-                println!("  {}", self.programs.join(" "));
+                println!("Programs in /bin (each takes --help; Ctrl+C stops the one running):");
+                for line in self.programs().chunks(8) {
+                    println!("  {}", line.join(" "));
+                }
+                println!("Keys: arrows/Home/End edit, Up/Down history, Tab completes.");
                 println!(
-                    "Keys: arrows/Home/End edit, Up/Down history, Tab completes. $? is the last exit code."
+                    "Join commands with | ; && ||, redirect with > >> < 2>; $? is the last exit code."
                 );
                 0
             }
-            "echo" => {
-                println!("{}", args.join(" "));
+            "cd" => {
+                let to = libos::absolute(args.first().copied().unwrap_or("/"));
+                match fs::metadata(&to) {
+                    Ok(m) if m.is_dir() => {
+                        libos::set_cwd(&to);
+                        0
+                    }
+                    Ok(_) => fail("cd", &to, Error::NotDir),
+                    Err(e) => fail("cd", &to, e),
+                }
+            }
+            "pwd" => {
+                println!("{}", libos::cwd());
                 0
             }
-            "clear" => {
-                print!("\x1b[2J\x1b[H");
+            "export" => {
+                for a in args {
+                    match a.split_once('=') {
+                        Some((k, v)) if !k.is_empty() => {
+                            self.env.retain(|(n, _)| n != k);
+                            self.env.push((k.into(), v.into()));
+                        }
+                        _ => {
+                            eprintln!("usage: export NAME=value");
+                            return 2;
+                        }
+                    }
+                }
+                if args.is_empty() {
+                    for (k, v) in &self.env {
+                        println!("{k}={v}");
+                    }
+                }
+                0
+            }
+            "unset" => {
+                self.env.retain(|(n, _)| !args.contains(&n.as_str()));
                 0
             }
             "history" => {
@@ -229,143 +402,46 @@ impl Shell {
                 }
                 0
             }
-            "ps" => ps(),
-            "kill" => match args.first().and_then(|p| p.parse().ok()) {
-                Some(pid) => match libos::kill(pid) {
-                    Ok(()) => 0,
-                    Err(_) => {
-                        eprintln!("kill: no such process: {pid}");
-                        1
-                    }
-                },
-                None => {
-                    eprintln!("usage: kill <pid>");
-                    2
-                }
-            },
-            "uptime" => {
-                let s = libos::now().as_secs();
-                println!("up {}h {:02}m {:02}s", s / 3600, s / 60 % 60, s % 60);
+            "clear" => {
+                print!("\x1b[2J\x1b[H");
                 0
-            }
-            "date" => {
-                let (y, mo, d, h, mi, s) = civil(libos::wall_clock().unwrap_or(0));
-                println!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC");
-                0
-            }
-            "free" => match libos::meminfo() {
-                Ok(m) => {
-                    let kib = |b: u64| b / 1024;
-                    println!("{:>12} {:>12} {:>12}", "total", "used", "free");
-                    println!(
-                        "{:>9} KiB {:>9} KiB {:>9} KiB",
-                        kib(m.total),
-                        kib(m.total - m.free),
-                        kib(m.free)
-                    );
-                    0
-                }
-                Err(e) => {
-                    eprintln!("free: {e:?}");
-                    1
-                }
-            },
-            "lspci" => lspci(),
-            "shutdown" => {
-                println!("Powering off.");
-                eprintln!("shutdown failed: {:?}", libos::shutdown());
-                1
-            }
-            "reboot" => {
-                println!("Restarting.");
-                eprintln!("reboot failed: {:?}", libos::reboot());
-                1
             }
             "exit" => libos::exit(args.first().and_then(|c| c.parse().ok()).unwrap_or(0)),
-            _ => return None,
-        })
+            _ => 127,
+        }
     }
 }
 
-fn ps() -> i64 {
-    let mut procs = [abi::ProcInfo::default(); 64];
-    let Ok(n) = libos::ps(&mut procs) else {
-        eprintln!("ps: failed");
-        return 1;
-    };
-    println!("{:>6}  {:<8} {:>8}  NAME", "PID", "STATE", "MEM");
-    for p in &procs[..n] {
-        let state = match p.state {
-            abi::state::WAITING => "waiting",
-            abi::state::SERVER => "server",
-            _ => "running",
-        };
-        let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
-        let name = core::str::from_utf8(&p.name[..len]).unwrap_or("?");
-        println!("{:>6}  {state:<8} {:>5} KiB  {name}", p.pid, p.ram / 1024);
+fn message(e: Error) -> &'static str {
+    match e {
+        Error::NotFound => "no such file or directory",
+        Error::NotDir => "not a directory",
+        Error::IsDir => "is a directory",
+        Error::NoSpace => "disk full",
+        Error::NotExecutable => "not a valid program",
+        _ => "failed",
     }
-    0
 }
 
-fn lspci() -> i64 {
-    let mut list = [abi::PciInfo::default(); 32];
-    let n = match libos::pci_devices(&mut list) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("lspci: {e:?}");
-            return 1;
-        }
-    };
-    for d in &list[..n] {
-        let kind = match d.class >> 8 {
-            0x0108 => "NVMe",
-            0x0200 => "Ethernet",
-            0x0300 => "display",
-            0x0600 => "host bridge",
-            0x0604 => "PCI bridge",
-            0x0c03 => "USB",
-            _ => "",
-        };
-        print!(
-            "00:{:02x}.{}  {:04x}:{:04x}  class {:06x}  {kind:<12}",
-            d.bdf >> 3,
-            d.bdf & 7,
-            d.vendor,
-            d.device,
-            d.class
-        );
-        if d.irq != 0 {
-            print!("  irq {}", d.irq);
-        }
-        for (k, (&addr, &len)) in d.bar.iter().zip(&d.bar_len).enumerate() {
-            if len != 0 {
-                print!("  bar{k} {addr:#x}+{}K", len / 1024);
-            }
-        }
-        println!();
-    }
-    0
+fn fail(cmd: &str, path: &str, e: Error) -> i64 {
+    eprintln!("{cmd}: {path}: {}", message(e));
+    1
 }
 
-/// Seconds since 1970 to (year, month, day, hour, minute, second), proleptic Gregorian (UTC).
-pub fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
-    // Howard Hinnant's days-to-civil algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (
-        y as u64,
-        m as u64,
-        d as u64,
-        rem / 3600,
-        rem / 60 % 60,
-        rem % 60,
-    )
+/// `command not found` (127) or `not a valid program` (126), as other shells.
+fn not_found(name: &str, e: Error) -> i64 {
+    match e {
+        Error::NotFound => {
+            eprintln!("command not found: {name}");
+            127
+        }
+        Error::NotExecutable => {
+            eprintln!("{name}: not a valid program");
+            126
+        }
+        e => {
+            eprintln!("{name}: cannot start: {e:?}");
+            126
+        }
+    }
 }

@@ -34,7 +34,7 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 | `cargo xtask budget [--save]` | Measure resource and simplicity budgets on QEMU, compare with `budget.json` |
 | `cargo xtask bench [runs] [--save]` | Timings (valid only with HVF/KVM): boot, spawn, IPC; writes `target/bench.json`, `--save` makes it the baseline `bench.json` |
 | `cargo xtask image [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img`: GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
-| `cargo xtask disk [--disk-mib N]` | A fresh QEMU disk `target/qemu/disk.img` (same layout, empty file system); `run` keeps the existing one |
+| `cargo xtask disk [--disk-mib N]` | A fresh QEMU disk `target/qemu/disk.img` with `/bin` and `/etc` (run it after changing a program); `run` keeps the existing one |
 | `cargo xtask vbox-create` | Create the VirtualBox VM `seOS` with the supported devices |
 | `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP) |
 | `cargo xtask clean` | Remove `target/` |
@@ -55,7 +55,10 @@ servers/fs             files: NVMe driver, block cache, ext2 at /, RAM files at 
 drivers/pl011          UART driver (used by ui)
 drivers/nvme           NVMe driver (used by fs)
 apps/shell             the shell (docs/user-guide/shell.md)
-apps/demo              sample programs (one multi-call binary)
+apps/coreutils         /bin/core: ls, cat, grep, ... and the editor (docs/user-guide/coreutils.md)
+apps/sample            a sample program installed by copying it into /bin
+apps/bench             measurement programs (fsbench, pipebench, ...)
+apps/demo              sample programs (one multi-call binary); the self-tests run it from init
 crates/abi             init <-> process contract (layout, caps, control codes)
 crates/ipc             handle protocol (host-tested, fuzzed)
 crates/cmdline         shell line editor, VT100 key decoder, word splitting, paths (host-tested)

@@ -21,12 +21,15 @@ use crate::vspace::{self, Rights};
 
 pub type Pid = u64;
 
-/// The multi-call binary of sample programs (ADR-11) and the system servers.
-static DEMO: &[u8] = include_bytes!(env!("DEMO_ELF"));
+/// The system servers: all `init` embeds. Programs come from the disk (`/bin`).
 static UI: &[u8] = include_bytes!(env!("UI_ELF"));
 static DEVICES: &[u8] = include_bytes!(env!("DEVICES_ELF"));
-static SHELL: &[u8] = include_bytes!(env!("SHELL_ELF"));
 static FS: &[u8] = include_bytes!(env!("FS_ELF"));
+/// Test builds: the sample programs (ADR-11) for the process self-tests, which run before
+/// any disk access.
+#[cfg(feature = "selftest")]
+static DEMO: &[u8] = include_bytes!(env!("DEMO_ELF"));
+#[cfg(feature = "selftest")]
 const PROGRAMS: &[&str] = &[
     "hello",
     "exit",
@@ -43,10 +46,6 @@ const PROGRAMS: &[&str] = &[
     "greet",
     "typing",
     "parent",
-    "poweroff",
-    "fsbench",
-    "fscrash",
-    "shell",
 ];
 
 /// Owners 0 and 1 are `ROOT` and `TEST`; each process gets one of the rest.
@@ -68,6 +67,8 @@ const INIT_SESSIONS: usize = 0x61_0000_0000;
 const INIT_UI_PAGE: usize = 0x62_0000_0000;
 /// `init`'s mapping of the page it shares with `fs` (clients that ended).
 const INIT_FS_PAGE: usize = 0x62_0000_1000;
+/// `init`'s view of a caller's `EXEC` buffer while it builds a process from it.
+const INIT_EXEC: usize = 0x64_0000_0000;
 /// `fs` is started again after a crash at most this many times.
 const FS_RESTARTS: u32 = 5;
 /// Exit codes kept for a later `wait`.
@@ -77,6 +78,7 @@ const EXITED_KEPT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     Focus = 60,
+    #[cfg(feature = "selftest")]
     Background = 50,
 }
 const PRIO_UI: u8 = 200;
@@ -146,6 +148,8 @@ struct Process {
     mmio_next: usize,
     /// Programs: the frames of their `fs` session, to share again with a restarted `fs`.
     fs_frames: Vec<Slot>,
+    /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
+    exec_frames: Vec<Slot>,
     /// Top of the heap (`GROW`).
     brk: usize,
     priority: u8,
@@ -185,7 +189,11 @@ pub struct Processes {
     /// The page shared with `fs`, and the send cap to its notification (`NOTIFY_CLIENTS`).
     fs_page: Option<Slot>,
     fs_signal: Option<Slot>,
+    /// Send cap to `fs`'s notification with `NOTIFY_POWER` (the power button).
+    fs_power: Option<Slot>,
     fs_restarts: u32,
+    /// The shell's image, from `fs` (`SHELL_IMAGE`); kept to start the shell again.
+    shell_image: Option<Vec<u8>>,
     /// Send cap to `ui`'s notification (`NOTIFY_LOG`).
     ui_signal: Option<Slot>,
     foreground: Option<usize>,
@@ -221,7 +229,9 @@ impl Processes {
             pci_irq_base: 0,
             fs_page: None,
             fs_signal: None,
+            fs_power: None,
             fs_restarts: 0,
+            shell_image: None,
             ui_signal: None,
             foreground: None,
             exited: Vec::new(),
@@ -232,9 +242,35 @@ impl Processes {
     }
 
     /// Starts the shell with the console's input; `init` restarts it whenever it ends.
+    /// Serves requests until `fs` has sent the shell's image (it does so once it has mounted
+    /// the disk).
+    pub fn wait_shell_image(&mut self) {
+        if self.shell_image.is_none() {
+            log::info!("waiting for fs to load /bin/shell");
+        }
+        while self.shell_image.is_none() {
+            self.handle_next();
+        }
+    }
+
+    /// The shell comes from the disk: `fs` sends its image after mounting.
     pub fn start_shell(&mut self, args: &'static [&'static str]) -> Result<Pid, SpawnError> {
         self.shell_args = args;
-        let pid = self.spawn_child("shell", args, None, Priority::Focus as u8, None)?;
+        self.wait_shell_image();
+        let image = self.shell_image.take().unwrap();
+        let mut strings = alloc::vec!["shell"];
+        strings.extend_from_slice(args);
+        let started = self.spawn_child(
+            &image,
+            "shell",
+            &strings,
+            None,
+            Priority::Focus as u8,
+            None,
+            true,
+        );
+        self.shell_image = Some(image);
+        let pid = started?;
         let index = self.find(pid).expect("just started");
         if let Some(p) = self.procs[index].as_mut() {
             p.leader = true;
@@ -259,7 +295,10 @@ impl Processes {
         let mut signal = None;
         let quirk = crate::dtb::has_property(dtb, "arm,pl011", "os,imsc-inverted");
         let ui_args: &[&str] = if quirk { &["imsc-inverted"] } else { &[] };
-        let ui = self.create(Kind::Ui, "ui", ui_args, PRIO_UI, None, |r, p| {
+        let ui_strings: Vec<&str> = core::iter::once("ui")
+            .chain(ui_args.iter().copied())
+            .collect();
+        let ui = self.create(Kind::Ui, UI, "ui", &ui_strings, PRIO_UI, None, |r, p| {
             let owner = owner_of(p.index);
             // The page shared with init (log ring and foreground) belongs to init.
             let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
@@ -329,10 +368,14 @@ impl Processes {
             .collect();
         let mut ecam = Vec::new();
         let mut pci_irqs = [None; 4];
+        let dev_strings: Vec<&str> = core::iter::once("devices")
+            .chain(dev_args.iter().copied())
+            .collect();
         let devices = self.create(
             Kind::Devices,
+            DEVICES,
             "devices",
-            &dev_args,
+            &dev_strings,
             PRIO_DEVICES,
             None,
             |r, p| {
@@ -436,8 +479,14 @@ impl Processes {
         } else {
             &[]
         };
-        let mut signal = None;
-        let fs = self.create(Kind::Fs, "fs", fs_args, PRIO_FS, None, |r, p| {
+        if let Some(old) = self.fs_power.take() {
+            let _ = res::delete(old);
+        }
+        let (mut signal, mut power) = (None, None);
+        let fs_strings: Vec<&str> = core::iter::once("fs")
+            .chain(fs_args.iter().copied())
+            .collect();
+        let fs = self.create(Kind::Fs, FS, "fs", &fs_strings, PRIO_FS, None, |r, p| {
             let owner = owner_of(p.index);
             console(r, p, ui, ui_ep, ui_vspace)?;
             p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
@@ -457,6 +506,15 @@ impl Processes {
                 )
                 .map_err(kernel)?;
             signal = Some(send);
+            let send = r.alloc_copy(ROOT)?;
+            abs(send)
+                .mint(
+                    &abs(ntfn),
+                    CapRights::write_only(),
+                    abi::NOTIFY_BADGE | abi::NOTIFY_POWER,
+                )
+                .map_err(kernel)?;
+            power = Some(send);
             let alarm = slot_in(devices_cnode, abi::CAP_ALARM);
             let _ = alarm.delete();
             alarm
@@ -469,6 +527,7 @@ impl Processes {
         })?;
         self.fs = Some(fs);
         self.fs_signal = signal;
+        self.fs_power = power;
         Ok(())
     }
 
@@ -534,13 +593,19 @@ impl Processes {
 
     /// Tells `fs` that process `index` ended, so it closes that client's handles.
     fn client_ended(&self, index: usize) {
-        let Some(signal) = self.fs_signal else {
-            return;
-        };
-        // SAFETY: mapped in start_fs; init and fs only touch it atomically.
-        let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
-        page.ended[index / 64].fetch_or(1 << (index % 64), Ordering::Release);
-        cap::<sel4::cap_type::Notification>(signal).signal();
+        let bit = 1 << (index % 64);
+        if let Some(signal) = self.ui_signal {
+            // SAFETY: mapped in start_servers; init and ui only touch it atomically.
+            let page = unsafe { &*(INIT_UI_PAGE as *const abi::UiPage) };
+            page.ended[index / 64].fetch_or(bit, Ordering::Release);
+            cap::<sel4::cap_type::Notification>(signal).signal();
+        }
+        if let Some(signal) = self.fs_signal {
+            // SAFETY: mapped in start_fs; init and fs only touch it atomically.
+            let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
+            page.ended[index / 64].fetch_or(bit, Ordering::Release);
+            cap::<sel4::cap_type::Notification>(signal).signal();
+        }
     }
 
     /// Starts program `name` with `args` (after the name), connected to the console, `devices`,
@@ -554,20 +619,27 @@ impl Processes {
         connect: Option<Pid>,
         priority: Priority,
     ) -> Result<Pid, SpawnError> {
-        self.spawn_child(name, args, connect, priority as u8, None)
-    }
-
-    fn spawn_child(
-        &mut self,
-        name: &str,
-        args: &[&str],
-        connect: Option<Pid>,
-        priority: u8,
-        parent: Option<usize>,
-    ) -> Result<Pid, SpawnError> {
         if !PROGRAMS.contains(&name) {
             return Err(SpawnError::NoSuchProgram);
         }
+        let strings: Vec<&str> = core::iter::once(name).chain(args.iter().copied()).collect();
+        let focus = priority == Priority::Focus;
+        self.spawn_child(DEMO, name, &strings, connect, priority as u8, None, focus)
+    }
+
+    /// Starts a program from `image`; `strings` become its `ARGS` page (argv[0] first), `name`
+    /// its name in `ps`. `focus`: it gets the console's input.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_child(
+        &mut self,
+        image: &[u8],
+        name: &str,
+        strings: &[&str],
+        connect: Option<Pid>,
+        priority: u8,
+        parent: Option<usize>,
+        focus: bool,
+    ) -> Result<Pid, SpawnError> {
         let connect = match connect {
             Some(pid) => Some(self.find(pid).ok_or(SpawnError::NoSuchProgram)?),
             None => None,
@@ -575,48 +647,56 @@ impl Processes {
         let servers = [self.ui, self.devices, self.fs, connect]
             .map(|i| i.and_then(|i| self.procs[i].as_ref().map(|p| (i, p.ep, p.vspace))));
         let mut fs_frames = Vec::new();
-        let index = self.create(Kind::Program, name, args, priority, parent, |r, p| {
-            let owner = owner_of(p.index);
-            let me = p.index as u64;
-            if let Some((ui, ep, vspace)) = servers[0] {
-                console(r, p, ui, ep, vspace)?;
-            }
-            if let Some((_, ep, _)) = servers[1] {
-                p.mint(abi::CAP_DEVICES, ep, ipc::badge(me, 0))?;
-            }
-            if let Some((fs, ep, vspace)) = servers[2] {
-                p.mint(abi::CAP_FS, ep, ipc::badge(me, 0))?;
-                let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
-                fs_frames = share(
-                    r,
-                    owner,
-                    p.vspace,
-                    abi::SHM_FS,
-                    owner_of(fs),
-                    cap(vspace),
-                    at,
-                    abi::SHM_FS_SIZE,
-                )?;
-            }
-            if let Some((server, ep, vspace)) = servers[3] {
-                p.mint(abi::CAP_CONNECT, ep, ipc::badge(me, 0))?;
-                let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
-                let size = abi::SHM_CONNECT_SIZE;
-                share(
-                    r,
-                    owner,
-                    p.vspace,
-                    abi::SHM_CONNECT,
-                    owner_of(server),
-                    cap(vspace),
-                    at,
-                    size,
-                )?;
-            }
-            Ok(())
-        })?;
+        let index = self.create(
+            Kind::Program,
+            image,
+            name,
+            strings,
+            priority,
+            parent,
+            |r, p| {
+                let owner = owner_of(p.index);
+                let me = p.index as u64;
+                if let Some((ui, ep, vspace)) = servers[0] {
+                    console(r, p, ui, ep, vspace)?;
+                }
+                if let Some((_, ep, _)) = servers[1] {
+                    p.mint(abi::CAP_DEVICES, ep, ipc::badge(me, 0))?;
+                }
+                if let Some((fs, ep, vspace)) = servers[2] {
+                    p.mint(abi::CAP_FS, ep, ipc::badge(me, 0))?;
+                    let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
+                    fs_frames = share(
+                        r,
+                        owner,
+                        p.vspace,
+                        abi::SHM_FS,
+                        owner_of(fs),
+                        cap(vspace),
+                        at,
+                        abi::SHM_FS_SIZE,
+                    )?;
+                }
+                if let Some((server, ep, vspace)) = servers[3] {
+                    p.mint(abi::CAP_CONNECT, ep, ipc::badge(me, 0))?;
+                    let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
+                    let size = abi::SHM_CONNECT_SIZE;
+                    share(
+                        r,
+                        owner,
+                        p.vspace,
+                        abi::SHM_CONNECT,
+                        owner_of(server),
+                        cap(vspace),
+                        at,
+                        size,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
         self.procs[index].as_mut().unwrap().fs_frames = fs_frames;
-        if priority == Priority::Focus as u8 {
+        if focus {
             self.set_foreground(Some(index));
         }
         Ok(self.procs[index].as_ref().unwrap().pid)
@@ -624,18 +704,17 @@ impl Processes {
 
     /// Builds a process, connects it to `init`, runs `extra` (more caps and mappings), then starts
     /// it. On any error everything allocated for it is freed.
+    #[allow(clippy::too_many_arguments)]
     fn create(
         &mut self,
         kind: Kind,
+        image: &[u8],
         name: &str,
-        args: &[&str],
+        strings: &[&str],
         priority: u8,
         parent: Option<usize>,
         extra: impl FnOnce(&mut Allocator<Sel4>, &mut Built) -> Result<(), SpawnError>,
     ) -> Result<usize, SpawnError> {
-        if name.len() > 16 {
-            return Err(SpawnError::TooManyArgs);
-        }
         let index = self
             .procs
             .iter()
@@ -643,13 +722,6 @@ impl Processes {
             .ok_or(SpawnError::TooManyProcesses)?;
         let owner = owner_of(index);
         let pid = self.next_pid;
-        let image = match kind {
-            Kind::Program if name == "shell" => SHELL,
-            Kind::Program => DEMO,
-            Kind::Ui => UI,
-            Kind::Devices => DEVICES,
-            Kind::Fs => FS,
-        };
         let limit = match kind {
             Kind::Program => PROCESS_LIMIT,
             Kind::Fs => FS_LIMIT,
@@ -657,7 +729,7 @@ impl Processes {
         };
         res::with(|r| r.set_limit(owner, limit));
         let init_ep = self.ep;
-        let built = build(owner, index, image, name, args, priority).and_then(|mut b| {
+        let built = build(owner, index, image, strings, priority).and_then(|mut b| {
             res::with(|r| -> Result<Built, SpawnError> {
                 b.mint(abi::CAP_INIT, init_ep, ipc::badge(index as u64, 0))?;
                 b.mint(abi::CAP_FAULT, init_ep, abi::FAULT_BADGE | index as u64)?;
@@ -691,8 +763,13 @@ impl Processes {
             .tcb_resume()
             .expect("start process");
         self.next_pid += 1;
+        // Names longer than 16 bytes are cut (on a character boundary) for `ps`.
+        let mut cut = name.len().min(16);
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
         let mut stored = [0; 16];
-        stored[..name.len()].copy_from_slice(name.as_bytes());
+        stored[..cut].copy_from_slice(&name.as_bytes()[..cut]);
         self.procs[index] = Some(Process {
             pid,
             kind,
@@ -704,6 +781,7 @@ impl Processes {
             ntfn: b.ntfn,
             mmio_next: abi::MMIO,
             fs_frames: Vec::new(),
+            exec_frames: Vec::new(),
             brk: abi::HEAP_BASE,
             priority,
             parent,
@@ -778,7 +856,7 @@ impl Processes {
                 }
             }
         }
-        if p.leader {
+        if p.leader && self.shell_image.is_some() {
             log::warn!("shell (pid {}) ended with {code}; restarting it", p.pid);
             if let Err(e) = self.start_shell(self.shell_args) {
                 log::error!("cannot restart the shell: {e:?}");
@@ -897,9 +975,24 @@ impl Processes {
                 Ok(pa) => Response::ok(pa),
                 Err(e) => Response::err(e.status()),
             },
-            abi::init::POWER_BUTTON if Some(index) == self.devices => {
-                match self.spawn_child("poweroff", &[], None, Priority::Background as u8, None) {
-                    Ok(_) => Response::ok(0),
+            abi::init::POWER_BUTTON if Some(index) == self.devices => match self.fs_power {
+                Some(power) if self.fs.is_some() => {
+                    cap::<sel4::cap_type::Notification>(power).signal();
+                    Response::ok(0)
+                }
+                _ => Response::err(Status::NotFound),
+            },
+            abi::init::EXEC_BUFFER => match self.exec_buffer(index, req.offset as usize) {
+                Ok(()) => Response::ok(0),
+                Err(e) => Response::err(e.status()),
+            },
+            abi::init::SHELL_IMAGE if Some(index) == self.fs => {
+                let image = self.with_exec(index, req.offset as usize, |image| image.to_vec());
+                match image {
+                    Ok(image) => {
+                        self.shell_image = Some(image);
+                        Response::ok(0)
+                    }
                     Err(e) => Response::err(e.status()),
                 }
             }
@@ -914,17 +1007,6 @@ impl Processes {
                 // SAFETY: the caller's session page, mapped in init at spawn; MemInfo is plain data.
                 unsafe { session(index).cast::<abi::MemInfo>().write_unaligned(info) };
                 Response::ok(0)
-            }
-            abi::init::PROGRAMS => {
-                let mut len = 0;
-                // SAFETY: as above.
-                let page = unsafe { core::slice::from_raw_parts_mut(session(index), PAGE) };
-                for name in PROGRAMS.iter().filter(|&&n| n != "shell") {
-                    page[len..len + name.len()].copy_from_slice(name.as_bytes());
-                    page[len + name.len()] = 0;
-                    len += name.len() + 1;
-                }
-                Response::ok(len as u64)
             }
             abi::init::INTERRUPT if Some(index) == self.ui => {
                 if let Some(fg) = self.foreground
@@ -976,24 +1058,52 @@ impl Processes {
                 }
             }
             abi::init::SPAWN => {
-                let (offset, len) = (req.offset as usize, req.len as usize);
-                if offset.checked_add(len).is_none_or(|end| end > PAGE) {
-                    return Some(Response::err(Status::TooLarge));
-                }
                 // SAFETY: init maps every live process's session page there at spawn.
                 let shm = unsafe { core::slice::from_raw_parts(session(index), PAGE) };
-                let mut buf = [0u8; PAGE];
-                buf[..len].copy_from_slice(&shm[offset..offset + len]);
-                let parts: Vec<&str> = buf[..len]
+                let head = core::mem::size_of::<abi::SpawnHeader>();
+                // SAFETY: plain data at the start of the page, read unaligned.
+                let h = unsafe { (shm.as_ptr() as *const abi::SpawnHeader).read_unaligned() };
+                let len = h.strings as usize;
+                if head + len > PAGE {
+                    self.free_exec(index);
+                    return Some(Response::err(Status::TooLarge));
+                }
+                let text = shm[head..head + len].to_vec();
+                let mut strings: Vec<&str> = text
                     .split(|&b| b == 0)
-                    .filter(|a| !a.is_empty())
-                    .filter_map(|a| core::str::from_utf8(a).ok())
+                    .map(|a| core::str::from_utf8(a).unwrap_or("?"))
                     .collect();
-                let Some((&name, args)) = parts.split_first() else {
+                if strings.last() == Some(&"") {
+                    strings.pop(); // after the last NUL
+                }
+                let Some(&argv0) = strings.first() else {
+                    self.free_exec(index);
                     return Some(Response::err(Status::BadRequest));
                 };
+                let name = argv0.rsplit('/').next().unwrap_or(argv0);
                 let prio = p.priority;
-                match self.spawn_child(name, args, None, prio, Some(index)) {
+                let result = self
+                    .map_exec(index, req.offset as usize)
+                    .and_then(|copies| {
+                        // SAFETY: map_exec mapped `req.offset` bytes of the caller's buffer there,
+                        // read-only, until unmap_exec below.
+                        let image = unsafe {
+                            core::slice::from_raw_parts(INIT_EXEC as *const u8, req.offset as usize)
+                        };
+                        let r = self.spawn_child(
+                            image,
+                            name,
+                            &strings,
+                            None,
+                            prio,
+                            Some(index),
+                            h.focus != 0,
+                        );
+                        unmap_exec(copies);
+                        r
+                    });
+                self.free_exec(index);
+                match result {
                     Ok(pid) => Response::ok(pid),
                     Err(e) => Response::err(e.status()),
                 }
@@ -1116,6 +1226,80 @@ impl Processes {
         })
     }
 
+    /// `EXEC_BUFFER`: `len` bytes of fresh memory at `EXEC` in the caller, replacing a previous
+    /// buffer. The caller reads a program's image into it, then calls `SPAWN`.
+    fn exec_buffer(&mut self, index: usize, len: usize) -> Result<(), SpawnError> {
+        if len == 0 || len > abi::EXEC_MAX {
+            return Err(SpawnError::TooManyArgs);
+        }
+        self.free_exec(index);
+        let p = self.procs[index].as_ref().unwrap();
+        let (owner, vspace) = (owner_of(index), p.vspace);
+        let mut frames = Vec::new();
+        let mapped = res::with(|r| -> Result<(), SpawnError> {
+            for off in (0..len).step_by(PAGE) {
+                frames.push(map_new(r, owner, cap(vspace), abi::EXEC + off, Rights::RW)?);
+            }
+            Ok(())
+        });
+        self.procs[index].as_mut().unwrap().exec_frames = frames;
+        if mapped.is_err() {
+            self.free_exec(index);
+        }
+        mapped
+    }
+
+    /// Frees process `index`'s `EXEC` buffer (unmapping it from the process).
+    fn free_exec(&mut self, index: usize) {
+        if let Some(p) = self.procs[index].as_mut() {
+            let frames = core::mem::take(&mut p.exec_frames);
+            res::with(|r| frames.iter().try_for_each(|&f| r.free(f))).expect("free EXEC buffer");
+        }
+    }
+
+    /// Maps the first `len` bytes of process `index`'s `EXEC` buffer at `INIT_EXEC`, read-only.
+    /// Returns the cap copies to give to `unmap_exec`.
+    fn map_exec(&self, index: usize, len: usize) -> Result<Vec<Slot>, SpawnError> {
+        let frames = &self.procs[index].as_ref().unwrap().exec_frames;
+        if len == 0 || len > frames.len() * PAGE {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let mut copies = Vec::new();
+        let mapped = res::with(|r| -> Result<(), SpawnError> {
+            for (i, &f) in frames.iter().take(len.div_ceil(PAGE)).enumerate() {
+                let copy = r.alloc_copy(ROOT)?;
+                copies.push(copy);
+                abs(copy).copy(&abs(f), CapRights::all()).map_err(kernel)?;
+                vspace::map(r, ROOT, VSPACE.cap(), copy, INIT_EXEC + i * PAGE, Rights::R)?;
+            }
+            Ok(())
+        });
+        match mapped {
+            Ok(()) => Ok(copies),
+            Err(e) => {
+                unmap_exec(copies);
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs `f` on the first `len` bytes of process `index`'s `EXEC` buffer, then frees it.
+    fn with_exec<T>(
+        &mut self,
+        index: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, SpawnError> {
+        let result = self.map_exec(index, len).map(|copies| {
+            // SAFETY: mapped by map_exec until unmap_exec.
+            let out = f(unsafe { core::slice::from_raw_parts(INIT_EXEC as *const u8, len) });
+            unmap_exec(copies);
+            out
+        });
+        self.free_exec(index);
+        result
+    }
+
     fn ps(&self, index: usize) -> u64 {
         let max = PAGE / core::mem::size_of::<abi::ProcInfo>();
         let mut n = 0;
@@ -1176,6 +1360,11 @@ impl Processes {
         p.brk += len;
         start
     }
+}
+
+/// Undoes `map_exec`: deleting the cap copies unmaps them from `init`.
+fn unmap_exec(copies: Vec<Slot>) {
+    res::with(|r| copies.iter().try_for_each(|&c| r.free(c))).expect("unmap EXEC view");
 }
 
 /// `init`'s mapping of process `index`'s session page.
@@ -1355,8 +1544,7 @@ fn build(
     owner: Owner,
     index: usize,
     image: &[u8],
-    name: &str,
-    args: &[&str],
+    strings: &[&str],
     priority: u8,
 ) -> Result<Built, SpawnError> {
     let elf = elf::Elf::parse(image).map_err(SpawnError::BadElf)?;
@@ -1377,7 +1565,7 @@ fn build(
 
     let mut argbuf = [0u8; PAGE];
     let mut len = 0;
-    for a in core::iter::once(name).chain(args.iter().copied()) {
+    for a in strings {
         let end = len + a.len() + 1;
         if end > PAGE {
             return Err(SpawnError::TooManyArgs);

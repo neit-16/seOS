@@ -9,8 +9,12 @@ extern crate alloc;
 
 pub mod fs;
 mod heap;
+mod process;
+pub mod stdio;
 
-use core::fmt::{self, Write};
+pub use process::{Args, Command, Stdio, absolute, cwd, set_cwd, spawn, var, vars, which};
+pub use stdio::{read_line, read_stdin, set_raw, terminal_size, write_stdout};
+
 use core::time::Duration;
 
 pub use abi;
@@ -36,6 +40,8 @@ pub enum Error {
     IsDir,
     NotEmpty,
     NoSpace,
+    /// Not a program (no ELF image, or a `#!` stub pointing at another stub).
+    NotExecutable,
 }
 
 impl From<ipc::Status> for Error {
@@ -108,30 +114,12 @@ impl Handle {
     }
 }
 
-pub fn stdin() -> Handle {
-    Handle::from_slot(abi::CAP_STDIN)
-}
-
-pub fn stdout() -> Handle {
-    Handle::from_slot(abi::CAP_STDOUT)
-}
-
-pub fn stderr() -> Handle {
-    Handle::from_slot(abi::CAP_STDERR)
-}
-
-fn init() -> Handle {
+pub(crate) fn init() -> Handle {
     Handle::from_slot(abi::CAP_INIT)
 }
 
 fn devices() -> Handle {
     Handle::from_slot(abi::CAP_DEVICES)
-}
-
-/// The session region shared with `ui` (console data).
-fn ui_shm() -> &'static mut [u8] {
-    // SAFETY: init maps SHM_UI_SIZE bytes there for every program; programs are single-threaded.
-    unsafe { core::slice::from_raw_parts_mut(abi::SHM_UI as *mut u8, abi::SHM_UI_SIZE) }
 }
 
 /// The region shared with the server given to `spawn(.., connect)`.
@@ -145,82 +133,8 @@ pub fn connected() -> Handle {
     Handle::from_slot(abi::CAP_CONNECT)
 }
 
-/// Writes formatted text to `handle` in whole writes, so lines from different programs never mix
-/// (the console writes each request at once).
-struct Writer {
-    handle: Handle,
-    len: usize,
-}
-
-impl Writer {
-    fn flush(&mut self) {
-        if self.len > 0 {
-            let _ = self.handle.write(0, self.len);
-            self.len = 0;
-        }
-    }
-}
-
-impl Write for Writer {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let shm = ui_shm();
-        for &b in s.as_bytes() {
-            if self.len == shm.len() {
-                self.flush();
-            }
-            shm[self.len] = b;
-            self.len += 1;
-        }
-        Ok(())
-    }
-}
-
-#[doc(hidden)]
-pub fn _print(handle: Handle, args: fmt::Arguments) {
-    let mut w = Writer { handle, len: 0 };
-    let _ = w.write_fmt(args);
-    w.flush();
-}
-
-#[macro_export]
-macro_rules! print {
-    ($($arg:tt)*) => { $crate::_print($crate::stdout(), format_args!($($arg)*)) };
-}
-
-#[macro_export]
-macro_rules! println {
-    () => { $crate::print!("\n") };
-    ($($arg:tt)*) => { $crate::_print($crate::stdout(), format_args!("{}\n", format_args!($($arg)*))) };
-}
-
-#[macro_export]
-macro_rules! eprintln {
-    ($($arg:tt)*) => { $crate::_print($crate::stderr(), format_args!("{}\n", format_args!($($arg)*))) };
-}
-
-/// Reads one line from stdin (without the newline) into `buf`; blocks until the user presses
-/// Enter while this program has the console's focus.
-pub fn read_line(buf: &mut [u8]) -> Result<&str> {
-    let n = stdin().read(0, buf.len().min(abi::SHM_UI_SIZE))?;
-    buf[..n].copy_from_slice(&ui_shm()[..n]);
-    core::str::from_utf8(&buf[..n]).map_err(|_| Error::BadRequest)
-}
-
-/// Raw console input (`true`): every byte as typed, Ctrl+C and escape sequences included, no echo.
-/// For programs that edit lines themselves, like the shell.
-pub fn set_raw(raw: bool) -> Result<()> {
-    stdin().control(abi::ui::RAW, raw as u64).map(drop)
-}
-
-/// Reads at least one byte of stdin into `buf` (raw mode), blocking until some is typed.
-pub fn read_stdin(buf: &mut [u8]) -> Result<usize> {
-    let n = stdin().read(0, buf.len().min(abi::SHM_UI_SIZE))?;
-    buf[..n].copy_from_slice(&ui_shm()[..n]);
-    Ok(n)
-}
-
 /// The init session page (requests with data in or out).
-fn init_shm() -> &'static mut [u8] {
+pub(crate) fn init_shm() -> &'static mut [u8] {
     // SAFETY: init maps SHM_INIT_SIZE bytes there for every program; programs are single-threaded.
     unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) }
 }
@@ -241,15 +155,6 @@ pub fn meminfo() -> Result<abi::MemInfo> {
     init().control(abi::init::MEMINFO, 0)?;
     // SAFETY: init wrote a MemInfo at the start of the page.
     Ok(unsafe { init_shm().as_ptr().cast::<abi::MemInfo>().read_unaligned() })
-}
-
-/// The names of the programs that can be started.
-pub fn programs() -> Result<impl Iterator<Item = &'static str>> {
-    let len = init().control(abi::init::PROGRAMS, 0)? as usize;
-    Ok(init_shm()[..len.min(abi::SHM_INIT_SIZE)]
-        .split(|&b| b == 0)
-        .filter(|n| !n.is_empty())
-        .filter_map(|n| core::str::from_utf8(n).ok()))
 }
 
 /// The PCI functions on bus 0, as `devices` found them.
@@ -314,24 +219,6 @@ pub fn reboot() -> Error {
         .unwrap_or(Error::NotPermitted)
 }
 
-/// Starts program `name` with `args`; it gets its own console streams. Returns its PID.
-pub fn spawn(name: &str, args: &[&str]) -> Result<Pid> {
-    // SAFETY: init maps SHM_INIT_SIZE bytes there for every program.
-    let shm =
-        unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) };
-    let mut len = 0;
-    for a in core::iter::once(name).chain(args.iter().copied()) {
-        let end = len + a.len() + 1;
-        if end > shm.len() {
-            return Err(Error::TooLarge);
-        }
-        shm[len..end - 1].copy_from_slice(a.as_bytes());
-        shm[end - 1] = 0;
-        len = end;
-    }
-    init().call(ipc::Op::Control, abi::init::SPAWN, 0, len as u64)
-}
-
 /// Waits for `pid` to end and returns its exit code (`abi::init::KILLED` after a fault).
 pub fn wait(pid: Pid) -> Result<i64> {
     init().control(abi::init::WAIT, pid).map(|c| c as i64)
@@ -381,25 +268,6 @@ pub fn grow(bytes: usize) -> Result<*mut u8> {
         .map(|a| a as *mut u8)
 }
 
-/// The arguments: the first is the program name.
-#[derive(Clone, Copy)]
-pub struct Args {
-    bytes: &'static [u8],
-}
-
-impl Args {
-    pub fn iter(self) -> impl Iterator<Item = &'static str> {
-        self.bytes
-            .split(|&b| b == 0)
-            .filter(|a| !a.is_empty())
-            .map(|a| core::str::from_utf8(a).unwrap_or("?"))
-    }
-
-    pub fn get(self, i: usize) -> Option<&'static str> {
-        self.iter().nth(i)
-    }
-}
-
 /// Defines the program's entry point: `libos::entry!(main);` with `fn main(args: libos::Args) -> i64`.
 #[macro_export]
 macro_rules! entry {
@@ -421,8 +289,9 @@ extern "C" fn _start(args_len: usize) -> ! {
     let len = args_len.min(abi::PAGE);
     // SAFETY: init maps the read-only arguments page at ARGS before starting the program.
     let bytes = unsafe { core::slice::from_raw_parts(abi::ARGS as *const u8, len) };
+    let args = process::start(bytes);
     // SAFETY: libos_main is defined by `entry!` in the program.
-    let code = unsafe { libos_main(Args { bytes }) };
+    let code = unsafe { libos_main(args) };
     exit(code)
 }
 

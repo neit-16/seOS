@@ -99,6 +99,28 @@ impl Ui {
         }
     }
 
+    /// Processes that ended (`UiPage::ended`, set by `init`): their raw mode and pending read are
+    /// dropped, so a new process reusing the index starts clean.
+    fn forget_ended(&mut self, ctx: &mut Ctx) {
+        for (w, word) in self.page.ended.iter().enumerate() {
+            let mut bits = word.swap(0, Ordering::AcqRel);
+            while bits != 0 {
+                let client = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(r) = self.raw.get_mut(client) {
+                    *r = false;
+                }
+                if let Some((badge, token, _, _)) = self.reader
+                    && ipc::badge_client(badge) as usize == client
+                {
+                    // Its reply cap died with it; this only frees the slot.
+                    ctx.respond(token, Response::err(Status::Closed));
+                    self.reader = None;
+                }
+            }
+        }
+    }
+
     /// Hands the oldest finished line to the foreground program if it is waiting for one.
     fn deliver(&mut self, ctx: &mut Ctx) {
         let Some((badge, token, offset, max)) = self.reader else {
@@ -117,16 +139,21 @@ impl Ui {
             ctx.respond(token, Response::ok(n as u64));
             self.input.copy_within(n..self.len, 0);
             self.len -= n;
+            // Lines typed ahead for a program in line mode may have been read raw here.
+            self.lines = self.input[..self.len]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
             self.reader = None;
             return;
         }
         if self.lines == 0 {
             return;
         }
-        let end = self.input[..self.len]
-            .iter()
-            .position(|&b| b == b'\n')
-            .expect("a finished line");
+        let Some(end) = self.input[..self.len].iter().position(|&b| b == b'\n') else {
+            self.lines = 0;
+            return;
+        };
         let n = end.min(max);
         server::shm(badge)[offset..offset + n].copy_from_slice(&self.input[..n]);
         ctx.respond(token, Response::ok(n as u64));
@@ -153,6 +180,15 @@ impl Handler for Ui {
                     self.put(b);
                 }
                 Reply::Now(Response::ok(len as u64))
+            }
+            Op::Control if stdin && req.handle == abi::ui::PENDING => {
+                let client = ipc::badge_client(badge);
+                let n = if self.raw(client) && client == self.foreground() {
+                    self.len
+                } else {
+                    0
+                };
+                Reply::Now(Response::ok(n as u64))
             }
             Op::Control if stdin && req.handle == abi::ui::RAW => {
                 let client = ipc::badge_client(badge) as usize;
@@ -181,6 +217,7 @@ impl Handler for Ui {
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
         if bits & NOTIFY_LOG != 0 {
             self.drain_log();
+            self.forget_ended(ctx);
         }
         if bits & NOTIFY_IRQ != 0 {
             // Clear first: a byte arriving while the FIFO drains raises the interrupt again.

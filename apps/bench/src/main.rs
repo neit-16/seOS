@@ -1,0 +1,233 @@
+//! Measurements run by `cargo xtask bench` and the tests:
+//! a separate binary, so the sample programs in `demo` stay small (each process carries a copy
+//! of its image).
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use libos::{abi, eprintln, println};
+
+libos::entry!(main);
+
+fn main(args: libos::Args) -> i64 {
+    match args
+        .get(0)
+        .map(|a| a.rsplit('/').next().unwrap_or(a))
+        .unwrap_or("")
+    {
+        "mkbig" => mkbig(
+            args.get(1).unwrap_or("big.txt"),
+            args.get(2).and_then(|m| m.parse().ok()).unwrap_or(10),
+        ),
+        "pipebench" => pipebench(),
+        "fsbench" => fsbench(),
+        "fscrash" => {
+            // Test builds only: fs panics on purpose; init starts it again.
+            let fs = libos::Handle::from_slot(abi::CAP_FS);
+            println!("fscrash: {:?}", fs.control(abi::fs::CRASH, 0));
+            0
+        }
+        name => {
+            eprintln!("bench: unknown program {name}");
+            127
+        }
+    }
+}
+
+/// File system speed (it): `ls -l` of 1,000 files, open + read of a cached 4 KB file,
+/// and a sequential read of a file larger than the cache. Cleans up after itself.
+fn fsbench() -> i64 {
+    use libos::fs;
+    let run = || -> libos::Result<()> {
+        let _ = fs::create_dir("/bench");
+        for i in 0..1000 {
+            fs::File::create(&alloc::format!("/bench/f{i:04}"))?;
+        }
+        let start = libos::now();
+        let n = fs::read_dir("/bench")?.len();
+        let ls = (libos::now() - start).as_micros();
+        println!("METRIC fs_ls_1000_us={ls}");
+        if n != 1002 {
+            eprintln!("fsbench: {n} entries");
+        }
+        fs::write("/bench/f4k", &[0x5a; 4096])?;
+        let mut buf = [0u8; 4096];
+        fs::File::open("/bench/f4k")?.read(&mut buf)?;
+        let start = libos::now();
+        for _ in 0..100 {
+            fs::File::open("/bench/f4k")?.read(&mut buf)?;
+        }
+        println!(
+            "METRIC fs_open_read_ns={}",
+            (libos::now() - start).as_nanos() / 100
+        );
+        // 8 MiB: four times the cache, so most of it comes from the disk.
+        let chunk = alloc::vec![0xa5u8; 64 << 10];
+        let mut f = fs::File::create("/bench/big")?;
+        for _ in 0..128 {
+            f.write_all(&chunk)?;
+        }
+        drop(f);
+        fs::sync()?;
+        let mut f = fs::File::open("/bench/big")?;
+        let mut big = alloc::vec![0u8; 64 << 10];
+        let start = libos::now();
+        let mut total = 0;
+        loop {
+            let n = f.read(&mut big)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        let us = (libos::now() - start).as_micros().max(1) as usize;
+        println!("METRIC fs_read_mbps={}", total / us);
+        for i in 0..1000 {
+            fs::remove_file(&alloc::format!("/bench/f{i:04}"))?;
+        }
+        fs::remove_file("/bench/f4k")?;
+        fs::remove_file("/bench/big")?;
+        fs::remove_dir("/bench")
+    };
+    match run() {
+        Ok(()) => {
+            println!("fsbench: done");
+            0
+        }
+        Err(e) => {
+            eprintln!("fsbench: {e:?}");
+            1
+        }
+    }
+}
+
+/// Writes a text file of `mib` MiB: lines `line N`, every other one ending in ` x`. Prints how
+/// many lines contain `x` (for `grep x | wc -l`).
+fn mkbig(path: &str, mib: usize) -> i64 {
+    use alloc::string::String;
+    let run = || -> libos::Result<u64> {
+        let mut f = libos::fs::File::create(path)?;
+        let (mut chunk, mut total, mut with_x, mut n) = (String::new(), 0, 0u64, 0u64);
+        while total < mib << 20 {
+            n += 1;
+            let line = if n % 2 == 0 {
+                with_x += 1;
+                alloc::format!("line {n} x\n")
+            } else {
+                alloc::format!("line {n}\n")
+            };
+            total += line.len();
+            chunk.push_str(&line);
+            if chunk.len() >= 60 << 10 {
+                f.write_all(chunk.as_bytes())?;
+                chunk.clear();
+            }
+        }
+        f.write_all(chunk.as_bytes())?;
+        Ok(with_x)
+    };
+    match run() {
+        Ok(x) => {
+            println!("mkbig: {mib} MiB, {x} lines with x");
+            0
+        }
+        Err(e) => {
+            eprintln!("mkbig: {e:?}");
+            1
+        }
+    }
+}
+
+/// it timings: Enter to the first line of `ls` (a `#!/bin/core` stub, cached), and
+/// `cat big.txt | grep x | wc -l` on 10 MiB, both through pipes as the shell builds them.
+fn pipebench() -> i64 {
+    use libos::fs::{self, File};
+    use libos::{Command, Stdio};
+    let run = || -> libos::Result<()> {
+        // Warm the cache: the stub, /bin/core, the directory.
+        let (r, w) = fs::pipe()?;
+        let pid = Command::new("ls")
+            .arg("/")
+            .stdout(Stdio::Handle(w.handle()))
+            .focus(false)
+            .spawn()?;
+        drop(w);
+        let mut sink = File::open("/").map(drop);
+        let _ = &mut sink;
+        let mut buf = [0u8; 4096];
+        let mut r = r;
+        while r.read(&mut buf)? > 0 {}
+        libos::wait(pid)?;
+        let (mut r, w) = fs::pipe()?;
+        let start = libos::now();
+        let pid = Command::new("ls")
+            .arg("/")
+            .stdout(Stdio::Handle(w.handle()))
+            .focus(false)
+            .spawn()?;
+        drop(w);
+        let first = r.read(&mut buf)?;
+        let us = (libos::now() - start).as_micros();
+        while r.read(&mut buf)? > 0 {}
+        libos::wait(pid)?;
+        if first == 0 {
+            eprintln!("pipebench: ls printed nothing");
+        }
+        println!("METRIC ls_first_line_us={us}");
+
+        if mkbig("/home/pipebench.txt", 10) != 0 {
+            return Err(libos::Error::NoSpace);
+        }
+        let (r1, w1) = fs::pipe()?;
+        let (r2, w2) = fs::pipe()?;
+        let (mut r3, w3) = fs::pipe()?;
+        let start = libos::now();
+        let cat = Command::new("cat")
+            .arg("/home/pipebench.txt")
+            .stdout(Stdio::Handle(w1.handle()))
+            .focus(false)
+            .spawn()?;
+        let grep = Command::new("grep")
+            .arg("x")
+            .stdin(Stdio::Handle(r1.handle()))
+            .stdout(Stdio::Handle(w2.handle()))
+            .focus(false)
+            .spawn()?;
+        let wc = Command::new("wc")
+            .arg("-l")
+            .stdin(Stdio::Handle(r2.handle()))
+            .stdout(Stdio::Handle(w3.handle()))
+            .focus(false)
+            .spawn()?;
+        drop((r1, w1, r2, w2, w3));
+        let mut out = alloc::vec::Vec::new();
+        loop {
+            let n = r3.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        for pid in [cat, grep, wc] {
+            libos::wait(pid)?;
+        }
+        let ms = (libos::now() - start).as_millis();
+        println!(
+            "pipebench: wc -l printed {}",
+            core::str::from_utf8(&out).unwrap_or("?").trim()
+        );
+        println!("METRIC pipe_10mib_ms={ms}");
+        fs::remove_file("/home/pipebench.txt")
+    };
+    match run() {
+        Ok(()) => {
+            println!("pipebench: done");
+            0
+        }
+        Err(e) => {
+            eprintln!("pipebench: {e:?}");
+            1
+        }
+    }
+}

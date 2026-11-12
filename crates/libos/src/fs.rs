@@ -1,6 +1,6 @@
-//! Files and directories: handles to `fs` (docs/ipc/fs.md). Paths are absolute;
-//! programs that keep a current directory resolve relative paths first (the shell does, with
-//! `cmdline::absolute`). Data goes through the session region shared with `fs`, 64 KiB per call.
+//! Files, directories and pipes: handles to `fs` (docs/ipc/fs.md). Relative
+//! paths are taken from the current directory (`libos::cwd`). Data goes through the session
+//! region shared with `fs`, 64 KiB per call.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,13 +12,17 @@ fn server() -> Handle {
     Handle::from_slot(abi::CAP_FS)
 }
 
-fn shm() -> &'static mut [u8] {
+pub(crate) fn shm() -> &'static mut [u8] {
     // SAFETY: init maps SHM_FS_SIZE bytes there for every program; programs are single-threaded.
     unsafe { core::slice::from_raw_parts_mut(abi::SHM_FS as *mut u8, abi::SHM_FS_SIZE) }
 }
 
-/// Puts `text` at the start of the session region; its length.
-fn put(text: &str) -> Result<u64> {
+/// Puts `path`, made absolute, at the start of the session region; its length.
+fn put(path: &str) -> Result<u64> {
+    put_raw(&crate::absolute(path))
+}
+
+fn put_raw(text: &str) -> Result<u64> {
     let shm = shm();
     if text.len() > shm.len() {
         return Err(Error::TooLarge);
@@ -104,12 +108,15 @@ impl File {
         )
     }
 
-    /// Reads up to `buf.len()` bytes from the current position; 0 at the end.
+    /// Reads up to `buf.len()` bytes from the current position; 0 at the end (of a pipe: when
+    /// every writer closed it).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let len = buf.len().min(abi::SHM_FS_SIZE);
-        let n = server().call(ipc::Op::Read, self.handle, 0, len as u64)? as usize;
-        buf[..n].copy_from_slice(&shm()[..n]);
-        Ok(n)
+        read_handle(self.handle, buf)
+    }
+
+    /// The handle number, to pass to a started program (`Stdio::Handle`).
+    pub fn handle(&self) -> u64 {
+        self.handle
     }
 
     pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize> {
@@ -124,17 +131,10 @@ impl File {
         }
     }
 
-    pub fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
-        while !data.is_empty() {
-            let len = data.len().min(abi::SHM_FS_SIZE);
-            shm()[..len].copy_from_slice(&data[..len]);
-            let n = server().call(ipc::Op::Write, self.handle, 0, len as u64)? as usize;
-            if n == 0 {
-                return Err(Error::NoSpace);
-            }
-            data = &data[n..];
-        }
-        Ok(())
+    /// Writes all of `data`; to a pipe, blocks while it is full. `Err(Closed)`: a pipe whose
+    /// readers all closed it.
+    pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        write_handle(self.handle, data)
     }
 
     pub fn seek(&mut self, pos: u64) -> Result<()> {
@@ -153,6 +153,56 @@ impl Drop for File {
     fn drop(&mut self) {
         let _ = server().call(ipc::Op::Close, self.handle, 0, 0);
     }
+}
+
+pub(crate) fn read_handle(handle: u64, buf: &mut [u8]) -> Result<usize> {
+    let len = buf.len().min(abi::SHM_FS_SIZE);
+    let n = server().call(ipc::Op::Read, handle, 0, len as u64)? as usize;
+    buf[..n].copy_from_slice(&shm()[..n]);
+    Ok(n)
+}
+
+/// Writes the first `len` bytes of the session region (already there) to `handle`.
+pub(crate) fn write_region(handle: u64, len: usize) -> Result<()> {
+    let mut at = 0;
+    while at < len {
+        let n = server().call(ipc::Op::Write, handle, at as u64, (len - at) as u64)? as usize;
+        if n == 0 {
+            return Err(Error::NoSpace);
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_handle(handle: u64, data: &[u8]) -> Result<()> {
+    for chunk in data.chunks(abi::SHM_FS_SIZE) {
+        shm()[..chunk.len()].copy_from_slice(chunk);
+        write_region(handle, chunk.len())?;
+    }
+    Ok(())
+}
+
+/// A pipe: (read end, write end). Its buffer holds `abi::fs::PIPE_SIZE` bytes.
+pub fn pipe() -> Result<(File, File)> {
+    server().control(api::PIPE, 0)?;
+    let shm = shm();
+    let read = u64::from_le_bytes(shm[0..8].try_into().unwrap());
+    let write = u64::from_le_bytes(shm[8..16].try_into().unwrap());
+    Ok((File { handle: read }, File { handle: write }))
+}
+
+/// A single-use token giving another process its own handle to what `handle` refers to.
+pub(crate) fn share(handle: u64) -> Result<u64> {
+    server().call(ipc::Op::Control, api::SHARE, 0, handle)
+}
+
+pub(crate) fn redeem(token: u64) -> Result<u64> {
+    server().control(api::REDEEM, token)
+}
+
+pub(crate) fn drop_token(token: u64) -> Result<()> {
+    server().control(api::DROP_TOKEN, token).map(drop)
 }
 
 pub fn read(path: &str) -> Result<Vec<u8>> {
@@ -226,7 +276,8 @@ pub fn remove_file(path: &str) -> Result<()> {
 }
 
 pub fn rename(from: &str, to: &str) -> Result<()> {
-    let len = put(&alloc::format!("{from}\0{to}"))?;
+    let (from, to) = (crate::absolute(from), crate::absolute(to));
+    let len = put_raw(&alloc::format!("{from}\0{to}"))?;
     server()
         .call(ipc::Op::Control, api::RENAME, 0, len)
         .map(drop)

@@ -10,6 +10,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+mod parse;
+pub use parse::{Command, ParseError, Pipeline, Then, parse, split_list};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SplitError {
     UnterminatedQuote,
@@ -73,6 +76,10 @@ pub enum Key {
     Eof,
     /// Ctrl+L.
     Clear,
+    PageUp,
+    PageDown,
+    /// Another Ctrl+letter (`'s'` for Ctrl+S).
+    Ctrl(char),
 }
 
 #[derive(Default)]
@@ -84,6 +91,8 @@ enum State {
     Csi(u16),
     /// `ESC O`.
     Ss3,
+    /// Inside a UTF-8 sequence: bytes still expected, and the value so far.
+    Utf8(u8, u32),
 }
 
 /// Turns terminal bytes into keys. Unknown or malformed sequences are dropped.
@@ -106,7 +115,23 @@ impl Decoder {
             (State::Normal, 0x01) => return Some(Key::Home),
             (State::Normal, 0x05) => return Some(Key::End),
             (State::Normal, 0x20..=0x7e) => return Some(Key::Char(b as char)),
-            (State::Normal, _) => {} // other control bytes, non-ASCII: ignored
+            (State::Normal, 0x01..=0x1a) => return Some(Key::Ctrl((b'a' + b - 1) as char)),
+            (State::Normal, 0xc2..=0xdf) => self.state = State::Utf8(1, (b & 0x1f) as u32),
+            (State::Normal, 0xe0..=0xef) => self.state = State::Utf8(2, (b & 0x0f) as u32),
+            (State::Normal, 0xf0..=0xf4) => self.state = State::Utf8(3, (b & 0x07) as u32),
+            (State::Normal, _) => {} // other control bytes, stray UTF-8 bytes: ignored
+            (State::Utf8(need, acc), 0x80..=0xbf) => {
+                let acc = acc << 6 | (b & 0x3f) as u32;
+                if need > 1 {
+                    self.state = State::Utf8(need - 1, acc);
+                } else {
+                    // Overlong forms and surrogates come out as None and are dropped.
+                    return char::from_u32(acc)
+                        .filter(|&c| c >= '\u{80}')
+                        .map(Key::Char);
+                }
+            }
+            (State::Utf8(..), _) => return self.feed(b), // broken sequence: start over
             (State::Esc, b'[') => self.state = State::Csi(0),
             (State::Esc, b'O') => self.state = State::Ss3,
             (State::Esc, _) => {}
@@ -118,6 +143,8 @@ impl Decoder {
                     1 | 7 => Some(Key::Home),
                     4 | 8 => Some(Key::End),
                     3 => Some(Key::Delete),
+                    5 => Some(Key::PageUp),
+                    6 => Some(Key::PageDown),
                     _ => None,
                 };
             }
@@ -229,7 +256,7 @@ impl Editor {
                     self.cursor += 1;
                     if self.cursor == self.line.len() {
                         // Typing at the end (the usual case): echo just the character.
-                        out.push(c as u8);
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                     } else {
                         self.redraw(out);
                     }
@@ -418,6 +445,37 @@ mod tests {
     }
 
     #[test]
+    fn decodes_utf8_and_ctrl() {
+        let mut d = Decoder::default();
+        let keys: Vec<Key> = "ch\u{e0}o \u{e9}"
+            .bytes()
+            .chain([0x13, 0x11, 0xff, b'x'])
+            .filter_map(|b| d.feed(b))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                Key::Char('c'),
+                Key::Char('h'),
+                Key::Char('\u{e0}'),
+                Key::Char('o'),
+                Key::Char(' '),
+                Key::Char('\u{e9}'),
+                Key::Ctrl('s'),
+                Key::Ctrl('q'),
+                Key::Char('x'),
+            ]
+        );
+        // A broken sequence is dropped, the next key still comes through.
+        let keys: Vec<Key> = [0xe1, b'a'].iter().filter_map(|&b| d.feed(b)).collect();
+        assert_eq!(keys, [Key::Char('a')]);
+        let mut ed = Editor::new("> ", 10, 5);
+        let mut out = Vec::new();
+        ed.key(Key::Char('\u{e0}'), &mut out);
+        assert_eq!(out, "\u{e0}".as_bytes());
+    }
+
+    #[test]
     fn decodes_vt100_keys() {
         assert_eq!(
             keys(b"a\x1b[A\x1b[B\x1b[C\x1b[D"),
@@ -445,10 +503,10 @@ mod tests {
                 Key::Eof
             ]
         );
-        // Unknown sequences (back-tab, bracketed paste, ESC Z) and non-ASCII bytes vanish.
+        // Unknown sequences (back-tab, bracketed paste, ESC Z) vanish; UTF-8 is a character.
         assert_eq!(
             keys(b"\x1b[1;5Z\x1b[200~x\xc3\xa9\x1bZy"),
-            vec![Key::Char('x'), Key::Char('y')]
+            vec![Key::Char('x'), Key::Char('\u{e9}'), Key::Char('y')]
         );
         // Modified arrows still move (Ctrl+Right is Right).
         assert_eq!(keys(b"\x1b[1;5C"), vec![Key::Right]);
@@ -503,7 +561,7 @@ mod tests {
         assert!(ed.line().chars().count() <= 1024);
         let long = alloc::vec![b'a'; 10_240];
         let _ = type_into(&mut ed, &long);
-        assert_eq!(ed.line().len(), 1024);
+        assert_eq!(ed.line().chars().count(), 1024);
     }
 
     #[test]

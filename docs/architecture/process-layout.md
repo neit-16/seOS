@@ -1,6 +1,6 @@
 # Process layout and the init contract
 
-earlier, extended (sessions, servers) and earlier (`fs`, driver services). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
+earlier, extended (sessions, servers), earlier (`fs`, driver services) and earlier (programs from the disk, environment, standard streams). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
 
 ## Address space
 
@@ -19,7 +19,8 @@ earlier, extended (sessions, servers) and earlier (`fs`, driver services). Const
 | `0x7f_000f_0000`..`0x7f_0010_0000` | Stack, 64 KiB; `sp` starts at `STACK_TOP` = `0x7f_0010_0000` | `RW` |
 | `0x7f_000e_f000` | Guard page: never mapped, a stack overflow faults | — |
 | `0x7f_0011_0000` (`IPC_BUFFER`) | seL4 IPC buffer | `RW` |
-| `0x7f_0012_0000` (`ARGS`) | Arguments: the program name, then each argument, each NUL-terminated; length in `x0` at entry | `R` |
+| `0x7f_0012_0000` (`ARGS`) | NUL-terminated strings, length in `x0` at entry, in three sections separated by a string holding only byte `0x1e`: the arguments (the name typed first), the environment (`KEY=VALUE`), the settings (`cwd=/path`; `stdin=`, `stdout=`, `stderr=` each `console` or `fs:<token>`, ADR-22). Missing sections: no environment, `/`, the console | `R` |
+| `0x58_0000_0000` (`EXEC`) | The image of a program this process is starting (`EXEC_BUFFER`), freed by `SPAWN`; at most 4 MiB | `RW` |
 
 All pages without `X` are mapped `ExecuteNever` (W^X enforced by the CPU). Stack, IPC buffer and arguments share one last-level page table, so a process needs 6 page tables plus its root VSpace. Everything is mapped at `spawn`: no demand paging (ADR-12).
 
@@ -43,7 +44,7 @@ Servers have a notification bound to their thread; IRQs, timer wake-ups and `ini
 
 ## Requests to init
 
-Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPAWN`, `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `PROGRAMS` (names, NUL-separated), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the shell). For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; one holder per line), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (starts `poweroff`, which syncs the disk and powers off). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
+Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXEC_BUFFER` (fresh memory at `EXEC` for a program's image), `SPAWN` (from that image; a `SpawnHeader` and the new `ARGS` strings in the session page; `focus` gives it the console), `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the shell). For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; one holder per line), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (`init` signals `fs`, which syncs the disk and powers off); from `fs`: `SHELL_IMAGE` (the image in its `EXEC` buffer is `/bin/shell`; `init` keeps a copy). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
 
 ## Server crashes
 
@@ -65,4 +66,6 @@ Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `SPA
 
 ## Programs
 
-There is no file system yet: `init` embeds one multi-call binary (`apps/demo`, ADR-11), where the program name picks the command (`hello`, `counter`, `spin`, `crash`, `greet`, `typing`, `parent`, plus test programs), and the shell (`apps/shell`). After the system servers, `init` starts the shell and starts it again whenever it ends. Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.
+Programs are files in `/bin` (ADR-22): `core` (coreutils and `edit`), `demo`, `bench`, the shell, and `#!` stubs (ADR-11). The caller's `libos` reads the image into its `EXEC` buffer and `init` builds the process from it. `init` embeds only `ui`, `devices` and `fs`, plus, in test builds, `apps/demo` for the self-tests that run before the disk is mounted. `fs` hands `init` the shell's image after mounting; `init` starts the shell and starts it again whenever it ends. Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.
+
+`init` tells `ui` and `fs` when a process ends (bits in `UiPage::ended` and `FsPage::ended`): `ui` drops its raw mode and pending read, `fs` closes its handles and the tokens it shared, so a process reusing the index starts clean.

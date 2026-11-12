@@ -1,0 +1,152 @@
+//! System commands: date, echo, env, false, free, kill, lspci, ps, reboot, shutdown, sleep,
+//! sync, true, uptime, which (most were shell built-ins; as programs they work in
+//! pipelines: `ps | grep shell`).
+
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use libos::{eprintln, print, println};
+
+use crate::{fail, usage};
+
+pub fn run(cmd: &str, args: &[&str]) -> i64 {
+    match cmd {
+        "true" => 0,
+        "false" => 1,
+        "echo" => {
+            println!("{}", args.join(" "));
+            0
+        }
+        "env" => {
+            for (k, v) in libos::vars() {
+                println!("{k}={v}");
+            }
+            0
+        }
+        "which" => {
+            let mut code = 0;
+            for name in args {
+                match libos::which(name) {
+                    Ok(path) => println!("{path}"),
+                    Err(_) => {
+                        eprintln!("which: {name}: not found");
+                        code = 1;
+                    }
+                }
+            }
+            code
+        }
+        "sleep" => match args.first().and_then(|s| s.parse::<u64>().ok()) {
+            Some(s) => libos::sleep(Duration::from_secs(s)).map_or(1, |()| 0),
+            None => usage("sleep <seconds>"),
+        },
+        "uptime" => {
+            let s = libos::now().as_secs();
+            println!("up {}h {:02}m {:02}s", s / 3600, s / 60 % 60, s % 60);
+            0
+        }
+        "date" => {
+            let (y, mo, d, h, mi, s) = crate::civil(libos::wall_clock().unwrap_or(0));
+            println!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC");
+            0
+        }
+        "free" => match libos::meminfo() {
+            Ok(m) => {
+                let kib = |b: u64| b / 1024;
+                println!("{:>12} {:>12} {:>12}", "total", "used", "free");
+                println!(
+                    "{:>9} KiB {:>9} KiB {:>9} KiB",
+                    kib(m.total),
+                    kib(m.total - m.free),
+                    kib(m.free)
+                );
+                0
+            }
+            Err(e) => fail("free", "memory", e),
+        },
+        "ps" => ps(),
+        "kill" => match args.first().and_then(|p| p.parse().ok()) {
+            Some(pid) => match libos::kill(pid) {
+                Ok(()) => 0,
+                Err(_) => {
+                    eprintln!("kill: no such process: {pid}");
+                    1
+                }
+            },
+            None => usage("kill <pid>"),
+        },
+        "sync" => libos::fs::sync().map_or_else(|e| fail("sync", "/", e), |()| 0),
+        "shutdown" => {
+            println!("Powering off.");
+            eprintln!("shutdown failed: {:?}", libos::shutdown());
+            1
+        }
+        "reboot" => {
+            println!("Restarting.");
+            eprintln!("reboot failed: {:?}", libos::reboot());
+            1
+        }
+        "lspci" => lspci(),
+        _ => 127,
+    }
+}
+
+fn ps() -> i64 {
+    let mut procs = [abi::ProcInfo::default(); 64];
+    let Ok(n) = libos::ps(&mut procs) else {
+        eprintln!("ps: failed");
+        return 1;
+    };
+    println!("{:>6}  {:<8} {:>8}  NAME", "PID", "STATE", "MEM");
+    for p in &procs[..n] {
+        let state = match p.state {
+            abi::state::WAITING => "waiting",
+            abi::state::SERVER => "server",
+            _ => "running",
+        };
+        let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
+        let name = core::str::from_utf8(&p.name[..len]).unwrap_or("?");
+        println!("{:>6}  {state:<8} {:>5} KiB  {name}", p.pid, p.ram / 1024);
+    }
+    0
+}
+
+fn lspci() -> i64 {
+    let mut list = [abi::PciInfo::default(); 32];
+    let n = match libos::pci_devices(&mut list) {
+        Ok(n) => n,
+        Err(e) => return fail("lspci", "devices", e),
+    };
+    for d in &list[..n] {
+        let kind = match d.class >> 8 {
+            0x0108 => "NVMe",
+            0x0200 => "Ethernet",
+            0x0300 => "display",
+            0x0600 => "host bridge",
+            0x0604 => "PCI bridge",
+            0x0c03 => "USB",
+            _ => "",
+        };
+        let mut line = alloc::format!(
+            "00:{:02x}.{}  {:04x}:{:04x}  class {:06x}  {kind:<12}",
+            d.bdf >> 3,
+            d.bdf & 7,
+            d.vendor,
+            d.device,
+            d.class
+        );
+        if d.irq != 0 {
+            line.push_str(&alloc::format!("  irq {}", d.irq));
+        }
+        let bars: Vec<alloc::string::String> = d
+            .bar
+            .iter()
+            .zip(&d.bar_len)
+            .enumerate()
+            .filter(|(_, (_, len))| **len != 0)
+            .map(|(k, (addr, len))| alloc::format!("  bar{k} {addr:#x}+{}K", len / 1024))
+            .collect();
+        print!("{line}{}\n", bars.concat());
+    }
+    0
+}

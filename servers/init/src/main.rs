@@ -125,7 +125,10 @@ fn selftests_before_servers(bootinfo: &sel4::BootInfoPtr, dtb: &fdt::Fdt, t_star
 #[cfg(feature = "selftest")]
 fn selftests_with_servers(pm: &mut process::Processes, start: u64) {
     let us = |ticks: u64| ticks * 1_000_000 / counter_hz();
-    // RAM after boot (budget 8 MB): measured with ui and devices running.
+    // fs finishes starting (disk, mount, the shell's image) first, so it does not disturb the
+    // measurements below.
+    pm.wait_shell_image();
+    // RAM after boot (budget 8 MB): measured with ui, devices and fs running.
     let free = res::with(|r| r.ram_free());
     crate::out!("METRIC ram_free_bytes={free}");
     proctest::run_all(pm);

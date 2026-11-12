@@ -26,12 +26,22 @@ Request words: label (operation), word 1, `offset`, `len`. Paths are UTF-8 bytes
 | `control` `RENAME` 7 | | `"old\0new"` | 0; replaces a file of the new name; not between `/` and `/tmp` (`NotPermitted`) |
 | `control` `STATFS` 8 | | — | 0; an `FsStat` (total and free bytes of `/`) at region offset 0 |
 | `control` `STAT_PATH` 9 | | path | 0; a `FileStat` at region offset 0 |
+| `control` `PIPE` 10 | | — | 0; the read and write handles of a new pipe, two u64 at region offset 0 |
+| `control` `SHARE` 11 | | `len` = handle | a single-use token for another process |
+| `control` `REDEEM` 12 | | `offset` = token | the caller's own handle to the shared file or pipe end |
+| `control` `DROP_TOKEN` 13 | | `offset` = token | 0; forgets a token nobody will redeem |
 
 `FileStat`: `size: u64`, `mtime: u64` (seconds since the Unix epoch), `kind: u8` (1 file, 2 directory).
 
 Directory records (`read` on a directory): `size: u64`, `mtime: u32`, `kind: u8`, name length `u8`, 2 bytes of padding, the name; each record padded to 8 bytes. As many whole records as fit; `.` and `..` included. `ls -l` of 1,000 files is one or two requests.
 
 Errors: `NotFound`, `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `NoSpace`, `TooLarge` (name over 255 bytes, region overrun), `BadHandle`, `NotPermitted` (write on a read-only handle), `BadRequest` (bad UTF-8, disk error, moving a directory into itself).
+
+## Pipes and shared handles
+
+A pipe has a 16 KiB buffer. `read` on an empty pipe and `write` on a full one wait (the reply is deferred) until the other end moves data; `read` returns 0 once every write end is closed, `write` returns `Closed` once every read end is closed. One request may wait per end.
+
+`SHARE` and `REDEEM` pass a handle to another process: the parent shares, puts the token in the child's settings (`stdout=fs:<token>`, ADR-22), and the child's `libos` redeems it before `main`. The token keeps a pipe end open until it is redeemed, dropped, or its issuer ends; the redeemed handle has its own position.
 
 ## Mounts
 

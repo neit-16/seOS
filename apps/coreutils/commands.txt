@@ -1,0 +1,33 @@
+# Commands of /bin/core (one per line: name, then a one-line description). xtask makes a stub
+# /bin/<name> holding "#!/bin/core" for each.
+cat	print files (or stdin)
+cp	copy a file: cp <from> <to>
+date	current date and time (UTC)
+df	disk size and free space
+echo	print its arguments
+edit	edit a text file: edit <file>
+env	print the environment
+false	do nothing, unsuccessfully
+find	find files by name: find [dir] [-name pattern]
+free	memory: total, used, free
+grep	print lines containing a text: grep [-i] [-n] <text> [file]...
+head	first lines: head [-n N] [file]...
+kill	end a process: kill <pid>
+ls	list a directory: ls [-l] [path]
+lspci	list PCI devices
+mkdir	create directories: mkdir <dir>...
+mv	move or rename: mv <from> <to>
+ps	list processes: PID, state, memory, name
+reboot	restart the machine
+rm	remove files, or directories with -r: rm [-r] <path>...
+shutdown	power the machine off
+sleep	wait N seconds: sleep <N>
+sort	sort lines
+sync	write cached file data to the disk
+tail	last lines: tail [-n N] [file]...
+touch	create empty files: touch <file>...
+true	do nothing, successfully
+uniq	drop repeated adjacent lines
+uptime	time since boot
+wc	count lines, words, bytes: wc [-l] [-w] [-c] [file]...
+which	where a command is: which <name>...

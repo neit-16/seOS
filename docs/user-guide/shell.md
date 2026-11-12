@@ -4,10 +4,10 @@ After the machine starts you see:
 
 ```
 Welcome to seOS. Type 'help' for the list of commands.
-> 
+/> 
 ```
 
-Type a command and press Enter. `help` lists everything below.
+The prompt shows the current directory. Type a command and press Enter. `help` lists everything.
 
 ## Editing the line
 
@@ -20,36 +20,60 @@ Type a command and press Enter. `help` lists everything below.
 | Ctrl+L | Clear the screen |
 | Ctrl+C | Cancel the line; while a program runs, stop that program |
 
-Words are separated by spaces. Quote a word to keep spaces in it: `echo "a  b"`. A backslash keeps the next character as is: `echo a\ b`. `$?` is replaced by the exit code of the last command.
+Accented letters (Vietnamese included) can be typed when the terminal sends UTF-8.
+
+## Words, quotes, variables
+
+Words are separated by spaces. Quote a word to keep spaces in it: `echo "a  b"`; single quotes keep `$` as is: `echo '$HOME'`. A backslash keeps the next character as is. `#` starts a comment.
+
+`$NAME` (or `${NAME}`) is replaced by the variable's value; `$?` by the exit code of the last command. `export NAME=value` sets a variable that programs started afterwards receive; `unset NAME` removes it; `export` alone lists them. `PATH` (default `/bin`) is where programs are looked up; `HOME` is `/home`.
+
+## Joining commands
+
+| Syntax | Does |
+|---|---|
+| `a \| b` | The output of `a` is the input of `b` (any number of commands) |
+| `a > file`, `a >> file` | Output to a file (replace / add at the end) |
+| `a < file` | Input from a file |
+| `a 2> file` | Error messages to a file |
+| `a ; b` | Run `a`, then `b` |
+| `a && b` | Run `b` only if `a` succeeded (exit code 0) |
+| `a \|\| b` | Run `b` only if `a` failed |
+
+Examples: `cat hello.txt | grep chao | wc -l`, `ls /bin | sort > apps.txt && cat apps.txt`, `false || echo fallback`.
+
+Running in the background (`&`), `if` and `for` are not supported in this version.
 
 ## Built-in commands
 
+Only commands that change the shell itself are built in; they cannot be part of a `|` pipeline (their output can be redirected: `history > h.txt`).
+
 | Command | Does |
 |---|---|
-| `help` | List the commands and programs |
-| `echo <words>` | Print its arguments |
-| `clear` | Clear the screen |
+| `help` | List the built-in commands and the programs in `/bin` |
+| `cd [path]` | Change directory (`cd` alone: `/`) |
+| `pwd` | Print the current directory |
+| `export NAME=value`, `unset NAME` | Set or remove an environment variable |
 | `history` | Show the last 100 commands |
-| `ps` | List processes: PID, state (`running`, `waiting`, `server`), memory, name |
-| `kill <pid>` | End a process |
-| `uptime` | Time since the machine started |
-| `date` | Date and time (UTC) |
-| `free` | Memory: total, used, free (KiB) |
-| `shutdown` | Power the machine off (VirtualBox: the VM goes to *Powered Off*; QEMU exits) |
-| `reboot` | Restart the machine |
+| `clear` | Clear the screen |
+| `time <command line>` | Run it, then print how long it took |
 | `exit [code]` | Leave the shell; a new one starts at once |
 
 ## Programs
 
-Type a program's name and its arguments, e.g. `counter 5`. The shell waits until the program ends, then shows the prompt again. While it runs, the program gets what you type and runs at the higher "focus" priority. Ctrl+C stops it; `$?` is then 130.
+Everything else is a program in `/bin`: the commands of `/bin/core` (see `coreutils.md`: `ls`, `cat`, `grep`, `ps`, `shutdown`, …, and the editor `edit`, see `editor.md`) and the sample programs (`hello`, `counter [n]`, `spin`, `crash`, `greet`, `typing`, `parent`). A program elsewhere runs with its path: `./app`, `/home/sample`. Installing a program is copying it into `/bin`: `cp /home/sample /bin/hi`, then `hi`.
 
-Programs in this version: `hello`, `counter [n]`, `spin`, `crash`, `greet`, `typing`, `parent`, plus test programs (`help` lists them all).
+The shell waits until a program ends, then shows the prompt again. While it runs, the program gets what you type and runs at the higher "focus" priority; Ctrl+C stops it (in a pipeline, the first program; the others end when their input closes).
 
-Exit codes in `$?`: the program's own code; 127 when the command does not exist (`command not found: xyz`); 130 when the program was stopped by Ctrl+C or crashed.
+Exit codes in `$?`: the program's own code; 127 when the command does not exist (`command not found: xyz`); 126 when the file is not a program (`not a valid program`); 130 when the program was stopped by Ctrl+C or crashed.
+
+## At start
+
+The shell runs the commands in `/etc/shrc` (one per line) before the first prompt; by default it sets `EDITOR=edit`.
 
 ## Power button
 
-VirtualBox's *Machine → ACPI Shutdown* (on ARM VMs, a power button wired to a GPIO pin) and QEMU's `system_powerdown` power the machine off like `shutdown`.
+VirtualBox's *Machine → ACPI Shutdown* (on ARM VMs, a power button wired to a GPIO pin) and QEMU's `system_powerdown` power the machine off like `shutdown`, after writing cached files to the disk.
 
 ## If something goes wrong
 

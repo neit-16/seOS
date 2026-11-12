@@ -41,18 +41,6 @@ fn main(args: libos::Args) -> i64 {
             let _ = libos::wait(libos::getpid());
             1
         }
-        // Started by init when the power button is pressed: flush the disk, then power off.
-        "poweroff" => {
-            libos::shutdown();
-            1
-        }
-        "fsbench" => fsbench(),
-        "fscrash" => {
-            // Test builds only: fs panics on purpose; init starts it again.
-            let fs = libos::Handle::from_slot(abi::CAP_FS);
-            println!("fscrash: {:?}", fs.control(abi::fs::CRASH, 0));
-            0
-        }
         "ipc-server" => server::run(&mut Echo),
         "ipc-client" => ipc_client(),
         "greet" => greet(),
@@ -230,71 +218,4 @@ fn parent() -> i64 {
         }
     }
     0
-}
-
-/// File system speed (it): `ls -l` of 1,000 files, open + read of a cached 4 KB file,
-/// and a sequential read of a file larger than the cache. Cleans up after itself.
-fn fsbench() -> i64 {
-    use libos::fs;
-    let run = || -> libos::Result<()> {
-        let _ = fs::create_dir("/bench");
-        for i in 0..1000 {
-            fs::File::create(&alloc::format!("/bench/f{i:04}"))?;
-        }
-        let start = libos::now();
-        let n = fs::read_dir("/bench")?.len();
-        let ls = (libos::now() - start).as_micros();
-        println!("METRIC fs_ls_1000_us={ls}");
-        if n != 1002 {
-            eprintln!("fsbench: {n} entries");
-        }
-        fs::write("/bench/f4k", &[0x5a; 4096])?;
-        let mut buf = [0u8; 4096];
-        fs::File::open("/bench/f4k")?.read(&mut buf)?;
-        let start = libos::now();
-        for _ in 0..100 {
-            fs::File::open("/bench/f4k")?.read(&mut buf)?;
-        }
-        println!(
-            "METRIC fs_open_read_ns={}",
-            (libos::now() - start).as_nanos() / 100
-        );
-        // 8 MiB: four times the cache, so most of it comes from the disk.
-        let chunk = alloc::vec![0xa5u8; 64 << 10];
-        let mut f = fs::File::create("/bench/big")?;
-        for _ in 0..128 {
-            f.write_all(&chunk)?;
-        }
-        drop(f);
-        fs::sync()?;
-        let mut f = fs::File::open("/bench/big")?;
-        let mut big = alloc::vec![0u8; 64 << 10];
-        let start = libos::now();
-        let mut total = 0;
-        loop {
-            let n = f.read(&mut big)?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        let us = (libos::now() - start).as_micros().max(1) as usize;
-        println!("METRIC fs_read_mbps={}", total / us);
-        for i in 0..1000 {
-            fs::remove_file(&alloc::format!("/bench/f{i:04}"))?;
-        }
-        fs::remove_file("/bench/f4k")?;
-        fs::remove_file("/bench/big")?;
-        fs::remove_dir("/bench")
-    };
-    match run() {
-        Ok(()) => {
-            println!("fsbench: done");
-            0
-        }
-        Err(e) => {
-            eprintln!("fsbench: {e:?}");
-            1
-        }
-    }
 }

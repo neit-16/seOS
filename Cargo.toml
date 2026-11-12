@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "xtask"]
 

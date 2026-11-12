@@ -8,3 +8,4 @@ abi.workspace = true
 ipc.workspace = true
 dlmalloc.workspace = true
 sel4-sys.workspace = true
+cmdline.workspace = true

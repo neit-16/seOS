@@ -14,9 +14,16 @@ pub const HEAP_MAX: usize = 1 << 30;
 pub const STACK_TOP: usize = 0x7f_0010_0000;
 pub const STACK_SIZE: usize = 64 << 10;
 pub const IPC_BUFFER: usize = 0x7f_0011_0000;
-/// One read-only page: the arguments, each followed by a NUL byte; the first is the program name.
-/// Its length in bytes is passed in `x0`.
+/// One read-only page of NUL-terminated strings; its length in bytes is passed in `x0`. Three
+/// sections, separated by a string holding only `ARGS_SEPARATOR`: the arguments (the program
+/// name first), the environment (`KEY=VALUE`), and the process settings (`cwd=/path`,
+/// `stdin=console` or `stdin=fs:<token>`, the same for `stdout` and `stderr`). Missing sections
+/// mean: no environment, `/`, the console (docs/architecture/process-layout.md).
 pub const ARGS: usize = 0x7f_0012_0000;
+pub const ARGS_SEPARATOR: u8 = 0x1e;
+/// A program's temporary buffer for the image of a program it starts (`init::EXEC_BUFFER`).
+pub const EXEC: usize = 0x58_0000_0000;
+pub const EXEC_MAX: usize = 4 << 20;
 
 /// Shared memory of a process's sessions, on the client side (ADR-9): `read`/`write` name an
 /// offset and length in these regions. All three share one 2 MiB page table.
@@ -76,11 +83,24 @@ pub const NOTIFY_LOG: u64 = 2;
 pub const NOTIFY_TIMER: u64 = 4;
 /// `fs` only: some clients ended (bits in `FsPage::ended`); their handles are closed.
 pub const NOTIFY_CLIENTS: u64 = 8;
+/// `fs` only: the power button was pressed: sync, then `devices::SHUTDOWN`.
+pub const NOTIFY_POWER: u64 = 16;
+
+/// The start of the session page of `init::SPAWN`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnHeader {
+    /// Length of the strings that follow.
+    pub strings: u32,
+    /// 1: the new process gets the console's input (it becomes the foreground).
+    pub focus: u32,
+}
 
 /// `control` codes of `init` (the `handle` word of the request).
 pub mod init {
-    /// Arguments (NUL-separated, program name first) in the session region at `offset`/`len`.
-    /// Reply: the PID.
+    /// Starts a program from the image in the caller's `EXEC` buffer (`offset` = image length),
+    /// which this frees. Session page: `SpawnHeader`, then the strings of the new process's
+    /// `ARGS` page, NUL-separated. Reply: the PID.
     pub const SPAWN: u64 = 1;
     /// `offset` = PID. Reply when it ends: its exit code, or `KILLED` after a fault.
     pub const WAIT: u64 = 2;
@@ -95,8 +115,12 @@ pub mod init {
     pub const PS: u64 = 7;
     /// `MemInfo` into the session page.
     pub const MEMINFO: u64 = 8;
-    /// The program names, NUL-separated, into the session page. Reply: their total length.
-    pub const PROGRAMS: u64 = 9;
+    /// `offset` = bytes (at most `EXEC_MAX`): fresh memory mapped at `EXEC` in the caller, for
+    /// the image of the next `SPAWN`. Replaces a previous buffer.
+    pub const EXEC_BUFFER: u64 = 9;
+    /// From `fs` only: the image in its `EXEC` buffer is the shell (`/bin/shell`). `init` keeps a
+    /// copy and starts the shell from it, again whenever the shell ends.
+    pub const SHELL_IMAGE: u64 = 15;
     /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
     /// caller at the next free place of its `MMIO` window. Reply: the address.
     pub const MAP_PCI: u64 = 11;
@@ -106,8 +130,8 @@ pub mod init {
     /// Servers only: `offset` bytes (at most `DMA_SIZE`) of physically contiguous RAM mapped at
     /// `DMA`. Reply: the physical address.
     pub const DMA_ALLOC: u64 = 13;
-    /// From `devices` when the power button is pressed: `init` starts `poweroff`, which flushes
-    /// the disk and powers off.
+    /// From `devices` when the power button is pressed: `init` signals `fs` (`NOTIFY_POWER`),
+    /// which writes the disk cache back and powers off. An error reply: no `fs`, power off now.
     pub const POWER_BUTTON: u64 = 14;
     /// From `ui` only: Ctrl+C was typed; ends the foreground program (never the shell).
     pub const INTERRUPT: u64 = 10;
@@ -165,6 +189,18 @@ pub mod fs {
     pub const STAT_PATH: u64 = 9;
     /// Test builds only (`fs --selftest`): `fs` panics, to test its restart.
     pub const CRASH: u64 = 99;
+    /// A pipe (`PIPE_SIZE` bytes of buffer): its read and write handles, two u64 at session
+    /// offset 0.
+    pub const PIPE: u64 = 10;
+    /// `len` = handle: a single-use token (reply) that gives another process its own handle to
+    /// the same open file or pipe end (`REDEEM`). The token holds the object open until redeemed.
+    pub const SHARE: u64 = 11;
+    /// `offset` = token: the caller's own handle to the shared object (reply).
+    pub const REDEEM: u64 = 12;
+    /// `offset` = token: forgets a token that will not be redeemed (a failed spawn).
+    pub const DROP_TOKEN: u64 = 13;
+    /// Bytes in a pipe's buffer.
+    pub const PIPE_SIZE: usize = 16 << 10;
 
     pub const KIND_FILE: u8 = 1;
     pub const KIND_DIR: u8 = 2;
@@ -235,6 +271,8 @@ pub mod ui {
     /// `offset` = 1: raw input (no echo, no line editing, every byte delivered, Ctrl+C included);
     /// 0: lines (the default).
     pub const RAW: u64 = 1;
+    /// Raw mode: the number of typed bytes waiting (never blocks).
+    pub const PENDING: u64 = 2;
 }
 
 /// One process in `init::PS`'s answer.
@@ -264,18 +302,21 @@ pub struct MemInfo {
     pub free: u64,
 }
 
-/// Page shared by `init` and `ui`: `init`'s log ring (bytes `init` writes and `ui` prints) and
-/// the foreground process. `init` never calls `ui`; it writes here and signals `NOTIFY_LOG`.
+/// Page shared by `init` and `ui`: `init`'s log ring (bytes `init` writes and `ui` prints), the
+/// foreground process, and the processes that ended (bit `i`: process `i`; `ui` forgets their
+/// raw mode and pending read). `init` never calls `ui`; it writes here and signals `NOTIFY_LOG`.
 #[repr(C)]
 pub struct UiPage {
     /// Process index that gets console input; `u32::MAX` = none.
     pub foreground: core::sync::atomic::AtomicU32,
     pub head: core::sync::atomic::AtomicU32,
     pub tail: core::sync::atomic::AtomicU32,
+    pub _pad: u32,
+    pub ended: [core::sync::atomic::AtomicU64; 4],
     pub ring: [u8; UI_RING],
 }
 
-pub const UI_RING: usize = PAGE - 12;
+pub const UI_RING: usize = PAGE - 48;
 /// Where the `UiPage` is mapped in `ui`.
 pub const UI_PAGE: usize = 0x40_0000_0000;
 /// Where `ui` maps the PL011's registers.
