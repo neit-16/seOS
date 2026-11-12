@@ -8,5 +8,6 @@ brew "python"
 brew "dtc"
 brew "cpio"            # GNU cpio: the elfloader archive needs --append
 brew "mtools"          # FAT32 boot partition without mounting
+brew "e2fsprogs"       # ext2 system partition (mke2fs) and disk checks (e2fsck, debugfs); keg-only
 brew "qemu"
 cask "virtualbox"      # 7.2+, for vbox-create and vbox-test

@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "drivers/pl011", "apps/demo", "apps/shell", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
-default-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ipc", "crates/resource", "drivers/pl011", "xtask"]
+default-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "xtask"]
 
 [workspace.dependencies]
 sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
@@ -20,6 +20,8 @@ cmdline = { path = "crates/cmdline" }
 libos = { path = "crates/libos" }
 server = { path = "crates/server" }
 pl011 = { path = "drivers/pl011" }
+nvme = { path = "drivers/nvme" }
+ext2 = { path = "crates/ext2" }
 usertimer = { path = "crates/usertimer" }
 
 [profile.dev]

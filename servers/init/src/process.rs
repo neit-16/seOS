@@ -7,8 +7,6 @@
 //! badged endpoint cap in the client's CNode plus a region shared with the server; the region's
 //! frames belong to the client, so they disappear from the server when the client ends.
 
-extern crate alloc;
-
 use abi::PAGE;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -28,6 +26,7 @@ static DEMO: &[u8] = include_bytes!(env!("DEMO_ELF"));
 static UI: &[u8] = include_bytes!(env!("UI_ELF"));
 static DEVICES: &[u8] = include_bytes!(env!("DEVICES_ELF"));
 static SHELL: &[u8] = include_bytes!(env!("SHELL_ELF"));
+static FS: &[u8] = include_bytes!(env!("FS_ELF"));
 const PROGRAMS: &[&str] = &[
     "hello",
     "exit",
@@ -44,6 +43,9 @@ const PROGRAMS: &[&str] = &[
     "greet",
     "typing",
     "parent",
+    "poweroff",
+    "fsbench",
+    "fscrash",
     "shell",
 ];
 
@@ -54,6 +56,8 @@ const MAX_PROCESSES: usize = resource::MAX_OWNERS - FIRST_OWNER;
 pub const PROCESS_LIMIT: u64 = 16 << 20;
 /// RAM pool of each system server: their whole budget, fixed at start.
 const SERVER_LIMIT: u64 = 2 << 20;
+/// `fs` also holds the 2 MiB DMA region its block cache lives in (4 MB in all).
+const FS_LIMIT: u64 = 6 << 20;
 /// RAM that programs can never take: kept for the system servers.
 pub const SYSTEM_RESERVE: u64 = 8 << 20;
 /// Where `init` maps a frame for a moment to fill it.
@@ -62,6 +66,10 @@ const SCRATCH: usize = 0x60_0000_0000;
 const INIT_SESSIONS: usize = 0x61_0000_0000;
 /// `init`'s mapping of the page it shares with `ui`.
 const INIT_UI_PAGE: usize = 0x62_0000_0000;
+/// `init`'s mapping of the page it shares with `fs` (clients that ended).
+const INIT_FS_PAGE: usize = 0x62_0000_1000;
+/// `fs` is started again after a crash at most this many times.
+const FS_RESTARTS: u32 = 5;
 /// Exit codes kept for a later `wait`.
 const EXITED_KEPT: usize = 64;
 
@@ -69,11 +77,11 @@ const EXITED_KEPT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     Focus = 60,
-    #[cfg(feature = "selftest")]
     Background = 50,
 }
 const PRIO_UI: u8 = 200;
 const PRIO_DEVICES: u8 = 190;
+const PRIO_FS: u8 = 185;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -120,17 +128,24 @@ enum Kind {
     Program,
     Ui,
     Devices,
+    Fs,
 }
 
 struct Process {
     pid: Pid,
     kind: Kind,
     name: [u8; 16],
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // set_priority (tests)
     tcb: Slot,
     vspace: Slot,
     /// The process's own endpoint (`CAP_SERVE`): where its clients send.
     ep: Slot,
+    cnode: Slot,
+    /// Servers: the notification bound to the thread.
+    ntfn: Option<Slot>,
+    /// Servers: where the next `MAP_PCI` BAR goes.
+    mmio_next: usize,
+    /// Programs: the frames of their `fs` session, to share again with a restarted `fs`.
+    fs_frames: Vec<Slot>,
     /// Top of the heap (`GROW`).
     brk: usize,
     priority: u8,
@@ -155,10 +170,22 @@ struct Waiter {
 
 pub struct Processes {
     ep: Slot,
-    procs: [Option<Process>; MAX_PROCESSES],
+    /// On the heap: `init`'s stack has no guard page, and the table is about 30 KB.
+    procs: Vec<Option<Process>>,
     next_pid: Pid,
     ui: Option<usize>,
     devices: Option<usize>,
+    fs: Option<usize>,
+    /// The ECAM pages of bus 0 (one per function), for reading BARs in `MAP_PCI`.
+    ecam: Vec<Slot>,
+    /// IRQ handler caps of the four PCIe INTx lines, and which process holds each (`PCI_IRQ`).
+    pci_irqs: [Option<Slot>; 4],
+    pci_irq_holder: [Option<usize>; 4],
+    pci_irq_base: usize,
+    /// The page shared with `fs`, and the send cap to its notification (`NOTIFY_CLIENTS`).
+    fs_page: Option<Slot>,
+    fs_signal: Option<Slot>,
+    fs_restarts: u32,
     /// Send cap to `ui`'s notification (`NOTIFY_LOG`).
     ui_signal: Option<Slot>,
     foreground: Option<usize>,
@@ -183,10 +210,18 @@ impl Processes {
         let ep = res::with(|r| r.alloc(ROOT, ObjectBlueprint::Endpoint)).expect("init endpoint");
         Processes {
             ep,
-            procs: [const { None }; MAX_PROCESSES],
+            procs: (0..MAX_PROCESSES).map(|_| None).collect(),
             next_pid: 1,
             ui: None,
             devices: None,
+            fs: None,
+            ecam: Vec::new(),
+            pci_irqs: [None; 4],
+            pci_irq_holder: [None; 4],
+            pci_irq_base: 0,
+            fs_page: None,
+            fs_signal: None,
+            fs_restarts: 0,
             ui_signal: None,
             foreground: None,
             exited: Vec::new(),
@@ -280,7 +315,20 @@ impl Processes {
         let gpio = crate::dtb::device(dtb, "arm,pl061");
         let power = crate::dtb::power_button_pin(dtb).filter(|_| gpio.is_some());
         let power_arg = power.map(|pin| alloc::format!("power={pin}"));
-        let dev_args: Vec<&str> = power_arg.iter().map(|a| a.as_str()).collect();
+        let pcie = crate::dtb::pcie(dtb);
+        let pci_args = pcie.as_ref().map(|p| {
+            [
+                alloc::format!("pci-mmio={:#x}:{:#x}", p.mmio, p.mmio_len),
+                alloc::format!("pci-irq={}", p.irq),
+            ]
+        });
+        let dev_args: Vec<&str> = power_arg
+            .iter()
+            .chain(pci_args.iter().flatten())
+            .map(|a| a.as_str())
+            .collect();
+        let mut ecam = Vec::new();
+        let mut pci_irqs = [None; 4];
         let devices = self.create(
             Kind::Devices,
             "devices",
@@ -317,6 +365,24 @@ impl Processes {
                         .map_err(kernel)?;
                     p.copy(abi::CAP_IRQ, irq)?;
                 }
+                if let Some(pcie) = &pcie {
+                    // Bus 0 of the ECAM: the only bus with devices on both targets.
+                    for off in (0..abi::ECAM_SIZE).step_by(abi::PAGE) {
+                        let frame = r.alloc_device(owner, device, pcie.ecam + off as u64)?;
+                        vspace::map(r, owner, p.vspace, frame, abi::ECAM + off, Rights::Device)?;
+                        ecam.push(frame);
+                    }
+                    // Handler caps for the four INTx lines, while init still holds IRQControl;
+                    // `PCI_IRQ` hands them to drivers.
+                    for (i, slot) in pci_irqs.iter_mut().enumerate() {
+                        let irq = r.alloc_copy(ROOT)?;
+                        IRQ_CONTROL
+                            .cap()
+                            .irq_control_get_trigger((pcie.irq + i) as _, false, &abs(irq))
+                            .map_err(kernel)?;
+                        *slot = Some(irq);
+                    }
+                }
                 // IRQControl and the SMC cap: devices becomes their only holder (IRQControl cannot be
                 // copied; devices registers the shared-timer wake-ups and powers the machine off).
                 p.slot(abi::CAP_IRQ_CONTROL)
@@ -329,7 +395,152 @@ impl Processes {
             },
         )?;
         self.devices = Some(devices);
+        self.ecam = ecam;
+        self.pci_irqs = pci_irqs;
+        self.pci_irq_base = pcie.as_ref().map_or(0, |p| p.irq);
+
+        self.start_fs()
+    }
+
+    /// Starts `fs` (the disk): it prints through `ui`, reads the time from `devices`,
+    /// and waits on its own notification while disk commands are in flight. `devices` gets a
+    /// send cap to that notification for `ALARM`, and `init` one for `NOTIFY_CLIENTS`.
+    fn start_fs(&mut self) -> Result<(), SpawnError> {
+        let (ui, devices) = (
+            self.ui.ok_or(SpawnError::NoSuchProgram)?,
+            self.devices.ok_or(SpawnError::NoSuchProgram)?,
+        );
+        let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let (devices_ep, devices_cnode) = self.procs[devices]
+            .as_ref()
+            .map(|p| (p.ep, p.cnode))
+            .unwrap();
+        let page = match self.fs_page {
+            Some(page) => page,
+            None => {
+                let page = res::with(|r| -> Result<Slot, SpawnError> {
+                    let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+                    vspace::map(r, ROOT, VSPACE.cap(), page, INIT_FS_PAGE, Rights::RW)?;
+                    Ok(page)
+                })?;
+                self.fs_page = Some(page);
+                page
+            }
+        };
+        if let Some(old) = self.fs_signal.take() {
+            // Its notification died with the old fs; the slot is already empty.
+            let _ = res::delete(old);
+        }
+        let fs_args: &[&str] = if cfg!(feature = "selftest") {
+            &["--selftest"]
+        } else {
+            &[]
+        };
+        let mut signal = None;
+        let fs = self.create(Kind::Fs, "fs", fs_args, PRIO_FS, None, |r, p| {
+            let owner = owner_of(p.index);
+            console(r, p, ui, ui_ep, ui_vspace)?;
+            p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
+            let ntfn = bind_notification(r, owner, p)?;
+            p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+            let copy = r.alloc_copy(owner)?;
+            abs(copy)
+                .copy(&abs(page), CapRights::all())
+                .map_err(kernel)?;
+            vspace::map(r, owner, p.vspace, copy, abi::FS_PAGE, Rights::RW)?;
+            let send = r.alloc_copy(ROOT)?;
+            abs(send)
+                .mint(
+                    &abs(ntfn),
+                    CapRights::write_only(),
+                    abi::NOTIFY_BADGE | abi::NOTIFY_CLIENTS,
+                )
+                .map_err(kernel)?;
+            signal = Some(send);
+            let alarm = slot_in(devices_cnode, abi::CAP_ALARM);
+            let _ = alarm.delete();
+            alarm
+                .mint(
+                    &abs(ntfn),
+                    CapRights::write_only(),
+                    abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
+                )
+                .map_err(kernel)
+        })?;
+        self.fs = Some(fs);
+        self.fs_signal = signal;
         Ok(())
+    }
+
+    /// After `fs` was started again: every running program gets a handle to the new `fs`, and
+    /// its session frames are shared with it.
+    fn reconnect_fs(&mut self) -> Result<(), SpawnError> {
+        let fs = self.fs.ok_or(SpawnError::NoSuchProgram)?;
+        let (fs_ep, fs_vspace) = self.procs[fs].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        for (j, p) in self.procs.iter().enumerate() {
+            let Some(p) = p.as_ref().filter(|p| p.kind == Kind::Program) else {
+                continue;
+            };
+            let slot = slot_in(p.cnode, abi::CAP_FS);
+            let _ = slot.delete();
+            slot.mint(
+                &abs(fs_ep),
+                CapRights::new(true, false, false, true),
+                ipc::badge(j as u64, 0),
+            )
+            .map_err(kernel)?;
+            let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
+            res::with(|r| -> Result<(), SpawnError> {
+                for (k, &frame) in p.fs_frames.iter().enumerate() {
+                    let copy = r.alloc_copy(owner_of(j))?;
+                    abs(copy)
+                        .copy(&abs(frame), CapRights::all())
+                        .map_err(kernel)?;
+                    vspace::map(
+                        r,
+                        owner_of(fs),
+                        cap(fs_vspace),
+                        copy,
+                        at + k * PAGE,
+                        Rights::RW,
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Process `index` called a server that died while handling the call. Without MCS, its
+    /// reply cap died with the server, so it would wait forever: make the call return `Closed`
+    /// instead (the instruction after `svc`, with that status as the reply's label).
+    fn fail_call(&self, index: usize) {
+        let Some(p) = self.procs.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        let tcb = cap::<sel4::cap_type::Tcb>(p.tcb);
+        let Ok(mut regs) = tcb.tcb_read_all_registers(false) else {
+            return;
+        };
+        // While blocked in a system call, `pc` is the `svc` instruction (seL4 restarts it).
+        *regs.pc_mut() += 4;
+        // seL4_MessageInfo: label << 12 | length.
+        *regs.gpr_mut(1) = (Status::Closed as u64) << 12 | 1;
+        *regs.gpr_mut(2) = 0;
+        if tcb.tcb_write_all_registers(true, &mut regs).is_err() {
+            log::warn!("pid {}: cannot end its call to a dead server", p.pid);
+        }
+    }
+
+    /// Tells `fs` that process `index` ended, so it closes that client's handles.
+    fn client_ended(&self, index: usize) {
+        let Some(signal) = self.fs_signal else {
+            return;
+        };
+        // SAFETY: mapped in start_fs; init and fs only touch it atomically.
+        let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
+        page.ended[index / 64].fetch_or(1 << (index % 64), Ordering::Release);
+        cap::<sel4::cap_type::Notification>(signal).signal();
     }
 
     /// Starts program `name` with `args` (after the name), connected to the console, `devices`,
@@ -361,35 +572,33 @@ impl Processes {
             Some(pid) => Some(self.find(pid).ok_or(SpawnError::NoSuchProgram)?),
             None => None,
         };
-        let servers = [self.ui, self.devices, connect]
+        let servers = [self.ui, self.devices, self.fs, connect]
             .map(|i| i.and_then(|i| self.procs[i].as_ref().map(|p| (i, p.ep, p.vspace))));
+        let mut fs_frames = Vec::new();
         let index = self.create(Kind::Program, name, args, priority, parent, |r, p| {
             let owner = owner_of(p.index);
             let me = p.index as u64;
             if let Some((ui, ep, vspace)) = servers[0] {
-                for (slot, h) in [
-                    (abi::CAP_STDIN, 0),
-                    (abi::CAP_STDOUT, 1),
-                    (abi::CAP_STDERR, 2),
-                ] {
-                    p.mint(slot, ep, ipc::badge(me, h))?;
-                }
-                let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
-                share(
-                    r,
-                    owner,
-                    p.vspace,
-                    abi::SHM_UI,
-                    owner_of(ui),
-                    cap(vspace),
-                    at,
-                    abi::SHM_UI_SIZE,
-                )?;
+                console(r, p, ui, ep, vspace)?;
             }
             if let Some((_, ep, _)) = servers[1] {
                 p.mint(abi::CAP_DEVICES, ep, ipc::badge(me, 0))?;
             }
-            if let Some((server, ep, vspace)) = servers[2] {
+            if let Some((fs, ep, vspace)) = servers[2] {
+                p.mint(abi::CAP_FS, ep, ipc::badge(me, 0))?;
+                let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
+                fs_frames = share(
+                    r,
+                    owner,
+                    p.vspace,
+                    abi::SHM_FS,
+                    owner_of(fs),
+                    cap(vspace),
+                    at,
+                    abi::SHM_FS_SIZE,
+                )?;
+            }
+            if let Some((server, ep, vspace)) = servers[3] {
                 p.mint(abi::CAP_CONNECT, ep, ipc::badge(me, 0))?;
                 let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
                 let size = abi::SHM_CONNECT_SIZE;
@@ -406,6 +615,7 @@ impl Processes {
             }
             Ok(())
         })?;
+        self.procs[index].as_mut().unwrap().fs_frames = fs_frames;
         if priority == Priority::Focus as u8 {
             self.set_foreground(Some(index));
         }
@@ -438,11 +648,12 @@ impl Processes {
             Kind::Program => DEMO,
             Kind::Ui => UI,
             Kind::Devices => DEVICES,
+            Kind::Fs => FS,
         };
-        let limit = if kind == Kind::Program {
-            PROCESS_LIMIT
-        } else {
-            SERVER_LIMIT
+        let limit = match kind {
+            Kind::Program => PROCESS_LIMIT,
+            Kind::Fs => FS_LIMIT,
+            _ => SERVER_LIMIT,
         };
         res::with(|r| r.set_limit(owner, limit));
         let init_ep = self.ep;
@@ -489,6 +700,10 @@ impl Processes {
             tcb: b.tcb,
             vspace: b.vspace_slot,
             ep: b.ep,
+            cnode: b.cnode,
+            ntfn: b.ntfn,
+            mmio_next: abi::MMIO,
+            fs_frames: Vec::new(),
             brk: abi::HEAP_BASE,
             priority,
             parent,
@@ -542,6 +757,26 @@ impl Processes {
         if self.foreground == Some(index) {
             let back = p.parent.filter(|&i| self.procs[i].is_some());
             self.set_foreground(back);
+        }
+        if p.kind == Kind::Program {
+            self.client_ended(index);
+        }
+        if p.kind == Kind::Fs {
+            self.fs = None;
+            // SAFETY: mapped in start_fs; init and fs only touch it atomically.
+            let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
+            if let Some(client) = page.current.swap(0, Ordering::AcqRel).checked_sub(1) {
+                self.fail_call(client as usize);
+            }
+            self.fs_restarts += 1;
+            if self.fs_restarts > FS_RESTARTS {
+                log::error!("fs ended with {code}; not restarted ({FS_RESTARTS} restarts)");
+            } else {
+                log::warn!("fs (pid {}) ended with {code}; restarting it", p.pid);
+                if let Err(e) = self.start_fs().and_then(|()| self.reconnect_fs()) {
+                    log::error!("cannot restart fs: {e:?}");
+                }
+            }
         }
         if p.leader {
             log::warn!("shell (pid {}) ended with {code}; restarting it", p.pid);
@@ -648,7 +883,26 @@ impl Processes {
     /// `init`'s services. `None`: do not reply now.
     fn control(&mut self, index: usize, req: Request) -> Option<Response> {
         let p = self.procs[index].as_ref()?;
+        let server = p.kind != Kind::Program;
         Some(match req.handle {
+            abi::init::MAP_PCI if server => match self.map_pci(index, req.offset) {
+                Ok(va) => Response::ok(va as u64),
+                Err(e) => Response::err(e.status()),
+            },
+            abi::init::PCI_IRQ if server => match self.pci_irq(index, req.offset) {
+                Ok(()) => Response::ok(0),
+                Err(e) => Response::err(e.status()),
+            },
+            abi::init::DMA_ALLOC if server => match self.dma_alloc(index, req.offset) {
+                Ok(pa) => Response::ok(pa),
+                Err(e) => Response::err(e.status()),
+            },
+            abi::init::POWER_BUTTON if Some(index) == self.devices => {
+                match self.spawn_child("poweroff", &[], None, Priority::Background as u8, None) {
+                    Ok(_) => Response::ok(0),
+                    Err(e) => Response::err(e.status()),
+                }
+            }
             abi::init::GETPID => Response::ok(p.pid),
             abi::init::PS => Response::ok(self.ps(index)),
             abi::init::MEMINFO => {
@@ -749,6 +1003,119 @@ impl Processes {
     }
 
     /// The process table as `ProcInfo` records in `index`'s session page; returns their number.
+    /// `MAP_PCI`: reads the BAR from the function's configuration page (through a short-lived
+    /// copy of the ECAM page `devices` holds), then maps its registers into the caller.
+    fn map_pci(&mut self, index: usize, arg: u64) -> Result<usize, SpawnError> {
+        let (bdf, bar) = ((arg & 0xff) as usize, (arg >> 8) as usize);
+        let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
+        if bar >= 6 {
+            return Err(SpawnError::NoSuchProgram);
+        }
+        let (paddr, len) = res::with(|r| -> Result<(u64, u64), SpawnError> {
+            let copy = r.alloc_copy(ROOT)?;
+            abs(copy)
+                .copy(&abs(page), CapRights::all())
+                .map_err(kernel)?;
+            vspace::map(r, ROOT, VSPACE.cap(), copy, SCRATCH, Rights::Device)?;
+            let reg = (SCRATCH + 0x10 + bar * 4) as *mut u32;
+            // SAFETY: SCRATCH maps the configuration page; BARs are 32-bit registers. The size
+            // probe (all ones, read the mask, restore) is the PCI way and leaves the BAR as it was.
+            let (lo, mask_lo, hi, mask_hi) = unsafe {
+                let lo = reg.read_volatile();
+                reg.write_volatile(0xffff_ffff);
+                let mask_lo = reg.read_volatile() & !0xf;
+                reg.write_volatile(lo);
+                let (mut hi, mut mask_hi) = (0, 0);
+                if lo & 0x6 == 0x4 {
+                    hi = reg.add(1).read_volatile();
+                    reg.add(1).write_volatile(0xffff_ffff);
+                    mask_hi = reg.add(1).read_volatile();
+                    reg.add(1).write_volatile(hi);
+                }
+                (lo, mask_lo, hi, mask_hi)
+            };
+            cap::<sel4::cap_type::UnspecifiedPage>(copy)
+                .frame_unmap()
+                .map_err(kernel)?;
+            r.free(copy)?;
+            if lo & 1 != 0 {
+                return Ok((0, 0)); // I/O space
+            }
+            let len = if lo & 0x6 == 0x4 {
+                (!((mask_hi as u64) << 32 | mask_lo as u64)).wrapping_add(1)
+            } else {
+                (!mask_lo).wrapping_add(1) as u64
+            };
+            Ok((((hi as u64) << 32 | lo as u64) & !0xf, len))
+        })?;
+        if paddr == 0 || len == 0 {
+            return Err(SpawnError::NoSuchProgram);
+        }
+        let p = self.procs[index].as_ref().unwrap();
+        let (owner, vspace, va) = (owner_of(index), p.vspace, p.mmio_next);
+        res::with(|r| -> Result<(), SpawnError> {
+            for off in (0..len as usize).step_by(PAGE) {
+                let frame = r.alloc_device(
+                    owner,
+                    FrameObjectType::GRANULE.blueprint(),
+                    paddr + off as u64,
+                )?;
+                vspace::map(r, owner, cap(vspace), frame, va + off, Rights::Device)?;
+            }
+            Ok(())
+        })?;
+        self.procs[index].as_mut().unwrap().mmio_next += (len as usize).next_multiple_of(PAGE);
+        Ok(va)
+    }
+
+    /// `PCI_IRQ`: the handler cap of INTx line `spi` into the caller's `CAP_IRQ`, signalling its
+    /// bound notification with `NOTIFY_IRQ`.
+    fn pci_irq(&mut self, index: usize, spi: u64) -> Result<(), SpawnError> {
+        let line = (spi as usize)
+            .checked_sub(self.pci_irq_base)
+            .filter(|&i| i < 4)
+            .ok_or(SpawnError::NoSuchProgram)?;
+        let p = self.procs[index].as_ref().unwrap();
+        let ntfn = p.ntfn.ok_or(SpawnError::NoSuchProgram)?;
+        let (owner, cnode) = (owner_of(index), p.cnode);
+        let irq = self.pci_irqs[line].ok_or(SpawnError::NoSuchProgram)?;
+        if self.pci_irq_holder[line].is_some_and(|h| h != index && self.procs[h].is_some()) {
+            return Err(SpawnError::NoSuchProgram); // one driver per line
+        }
+        res::with(|r| -> Result<(), SpawnError> {
+            let irq_ntfn = r.alloc_copy(owner)?;
+            abs(irq_ntfn)
+                .mint(
+                    &abs(ntfn),
+                    CapRights::write_only(),
+                    abi::NOTIFY_BADGE | abi::NOTIFY_IRQ,
+                )
+                .map_err(kernel)?;
+            cap::<sel4::cap_type::IrqHandler>(irq)
+                .irq_handler_set_notification(cap(irq_ntfn))
+                .map_err(kernel)?;
+            slot_in(cnode, abi::CAP_IRQ)
+                .copy(&abs(irq), CapRights::all())
+                .map_err(kernel)
+        })?;
+        self.pci_irq_holder[line] = Some(index);
+        Ok(())
+    }
+
+    /// `DMA_ALLOC`: one 2 MiB page (physically contiguous) mapped at `abi::DMA`; its address.
+    fn dma_alloc(&mut self, index: usize, len: u64) -> Result<u64, SpawnError> {
+        if len == 0 || len > abi::DMA_SIZE as u64 {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let p = self.procs[index].as_ref().unwrap();
+        let (owner, vspace) = (owner_of(index), p.vspace);
+        res::with(|r| {
+            let frame = r.alloc(owner, FrameObjectType::LargePage.blueprint())?;
+            vspace::map(r, owner, cap(vspace), frame, abi::DMA, Rights::RW)?;
+            r.paddr(frame).ok_or(SpawnError::NoSuchProgram)
+        })
+    }
+
     fn ps(&self, index: usize) -> u64 {
         let max = PAGE / core::mem::size_of::<abi::ProcInfo>();
         let mut n = 0;
@@ -824,12 +1191,48 @@ struct Built {
     vspace: sel4::cap::VSpace,
     cnode: Slot,
     ep: Slot,
+    ntfn: Option<Slot>,
+}
+
+/// Slot `slot` of a process's CNode (`cnode` is its slot in init).
+fn slot_in(cnode: Slot, slot: usize) -> sel4::AbsoluteCPtr {
+    cap::<sel4::cap_type::CNode>(cnode)
+        .absolute_cptr_from_bits_with_depth(slot as u64, abi::CNODE_BITS)
+}
+
+/// Gives the process stdin/stdout/stderr handles to `ui` and the console session.
+fn console(
+    r: &mut Allocator<Sel4>,
+    p: &Built,
+    ui: usize,
+    ui_ep: Slot,
+    ui_vspace: Slot,
+) -> Result<(), SpawnError> {
+    let me = p.index as u64;
+    for (slot, h) in [
+        (abi::CAP_STDIN, 0),
+        (abi::CAP_STDOUT, 1),
+        (abi::CAP_STDERR, 2),
+    ] {
+        p.mint(slot, ui_ep, ipc::badge(me, h))?;
+    }
+    let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
+    share(
+        r,
+        owner_of(p.index),
+        p.vspace,
+        abi::SHM_UI,
+        owner_of(ui),
+        cap(ui_vspace),
+        at,
+        abi::SHM_UI_SIZE,
+    )
+    .map(drop)
 }
 
 impl Built {
     fn slot(&self, slot: usize) -> sel4::AbsoluteCPtr {
-        cap::<sel4::cap_type::CNode>(self.cnode)
-            .absolute_cptr_from_bits_with_depth(slot as u64, abi::CNODE_BITS)
+        slot_in(self.cnode, slot)
     }
 
     /// Puts a badged copy of endpoint/notification `src` into the process's CNode at `slot`;
@@ -851,17 +1254,22 @@ impl Built {
 
 /// Creates a notification bound to the process's thread (IRQs and wake-ups arrive while it waits
 /// on its endpoint). Returns the notification's slot in `init`.
-fn bind_notification(r: &mut Allocator<Sel4>, owner: Owner, p: &Built) -> Result<Slot, SpawnError> {
+fn bind_notification(
+    r: &mut Allocator<Sel4>,
+    owner: Owner,
+    p: &mut Built,
+) -> Result<Slot, SpawnError> {
     let ntfn = r.alloc(owner, ObjectBlueprint::Notification)?;
     cap::<sel4::cap_type::Tcb>(p.tcb)
         .tcb_bind_notification(cap(ntfn))
         .map_err(kernel)?;
+    p.ntfn = Some(ntfn);
     Ok(ntfn)
 }
 
 /// A shared region of `size` bytes: fresh frames owned by the client, mapped at `client_at` in the
 /// client and at `server_at` in the server (`init` included). Cap copies for the server side
-/// belong to the client too, so everything goes when the client ends.
+/// belong to the client too, so everything goes when the client ends. Returns the client's frames.
 #[allow(clippy::too_many_arguments)]
 fn share(
     r: &mut Allocator<Sel4>,
@@ -872,16 +1280,18 @@ fn share(
     server_vspace: sel4::cap::VSpace,
     server_at: usize,
     size: usize,
-) -> Result<(), SpawnError> {
+) -> Result<Vec<Slot>, SpawnError> {
+    let mut frames = Vec::new();
     for off in (0..size).step_by(PAGE) {
         let frame = map_new(r, client, client_vspace, client_at + off, Rights::RW)?;
+        frames.push(frame);
         let copy = r.alloc_copy(client)?;
         abs(copy)
             .copy(&abs(frame), CapRights::all())
             .map_err(kernel)?;
         vspace::map(r, server, server_vspace, copy, server_at + off, Rights::RW)?;
     }
-    Ok(())
+    Ok(frames)
 }
 
 /// Allocates a frame for a process and maps it, refusing to eat into the system reserve.
@@ -1025,6 +1435,7 @@ fn build(
             vspace,
             cnode,
             ep,
+            ntfn: None,
         };
         built.copy(abi::CAP_SERVE, ep)?;
         let thread = cap::<sel4::cap_type::Tcb>(tcb);

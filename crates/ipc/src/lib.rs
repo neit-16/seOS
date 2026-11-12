@@ -85,6 +85,12 @@ pub enum Status {
     Closed = 6,
     TooLarge = 7,
     NoMemory = 8,
+    // File system.
+    Exists = 9,
+    NotDir = 10,
+    IsDir = 11,
+    NotEmpty = 12,
+    NoSpace = 13,
 }
 
 impl Status {
@@ -98,6 +104,11 @@ impl Status {
             6 => Status::Closed,
             7 => Status::TooLarge,
             8 => Status::NoMemory,
+            9 => Status::Exists,
+            10 => Status::NotDir,
+            11 => Status::IsDir,
+            12 => Status::NotEmpty,
+            13 => Status::NoSpace,
             _ => Status::BadRequest,
         }
     }
@@ -194,6 +205,15 @@ mod tests {
         assert_eq!(Response::decode(l, w), Response::ok(42));
         // An unknown status label decodes as BadRequest, never panics.
         assert_eq!(Response::decode(123, [0]).status, Status::BadRequest);
+        for s in [
+            Status::Exists,
+            Status::NotDir,
+            Status::IsDir,
+            Status::NotEmpty,
+            Status::NoSpace,
+        ] {
+            assert_eq!(Status::from_label(s as u64), s);
+        }
     }
 
     #[test]

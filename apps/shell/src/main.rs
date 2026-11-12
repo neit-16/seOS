@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+mod files;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -24,6 +26,21 @@ const BUILTINS: &[(&str, &str)] = &[
     ("uptime", "time since boot"),
     ("date", "current date and time (UTC)"),
     ("free", "memory: total, used, free"),
+    ("lspci", "list PCI devices"),
+    ("ls", "list a directory: ls [-l] [path]"),
+    ("cd", "change directory: cd [path]"),
+    ("pwd", "print the current directory"),
+    ("cat", "print files: cat <file>..."),
+    ("touch", "create empty files: touch <file>..."),
+    ("mkdir", "create directories: mkdir <dir>..."),
+    (
+        "rm",
+        "remove files, or directories with -r: rm [-r] <path>...",
+    ),
+    ("mv", "move or rename: mv <from> <to>"),
+    ("cp", "copy a file: cp <from> <to>"),
+    ("df", "disk size and free space"),
+    ("sync", "write cached file data to the disk"),
     ("shutdown", "power the machine off"),
     ("reboot", "restart the machine"),
     ("exit", "leave the shell (it starts again)"),
@@ -37,6 +54,8 @@ struct Shell {
     programs: Vec<String>,
     /// Exit code of the last command (`$?`).
     status: i64,
+    /// The current directory (absolute).
+    cwd: String,
 }
 
 fn flush(out: &mut Vec<u8>) {
@@ -59,6 +78,7 @@ fn main(args: libos::Args) -> i64 {
         editor: Editor::new("> ", 1024, 100),
         programs,
         status: 0,
+        cwd: String::from("/"),
     };
     println!("Welcome to seOS. Type 'help' for the list of commands.");
     if metrics {
@@ -66,7 +86,7 @@ fn main(args: libos::Args) -> i64 {
         println!("METRIC prompt_us={}", libos::now().as_micros());
     }
     let (mut decoder, mut out) = (Decoder::default(), Vec::new());
-    shell.editor.prompt(&mut out);
+    shell.prompt(&mut out);
     flush(&mut out);
     let mut buf = [0u8; 256];
     loop {
@@ -81,9 +101,9 @@ fn main(args: libos::Args) -> i64 {
                 Action::Submit(line) => {
                     flush(&mut out);
                     shell.run(&line);
-                    shell.editor.prompt(&mut out);
+                    shell.prompt(&mut out);
                 }
-                Action::Interrupt => shell.editor.prompt(&mut out),
+                Action::Interrupt => shell.prompt(&mut out),
                 Action::Complete => shell.complete(&mut out),
                 Action::Clear => {
                     out.extend_from_slice(b"\x1b[2J\x1b[H");
@@ -97,6 +117,12 @@ fn main(args: libos::Args) -> i64 {
 }
 
 impl Shell {
+    /// The prompt shows the current directory: `/docs> `.
+    fn prompt(&mut self, out: &mut Vec<u8>) {
+        self.editor.set_prompt(&alloc::format!("{}> ", self.cwd));
+        self.editor.prompt(out);
+    }
+
     fn commands(&self) -> impl Iterator<Item = &str> {
         BUILTINS
             .iter()
@@ -141,7 +167,12 @@ impl Shell {
             return;
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.status = match self.builtin(cmd, &args) {
+        let code = match cmd.as_str() {
+            "echo" => files::echo_redirect(&self.cwd, &args),
+            _ => None,
+        }
+        .or_else(|| files::run(&mut self.cwd, cmd, &args));
+        self.status = match code.or_else(|| self.builtin(cmd, &args)) {
             Some(code) => code,
             None if self.programs.iter().any(|p| p == cmd) => self.program(cmd, &args),
             None => {
@@ -239,6 +270,7 @@ impl Shell {
                     1
                 }
             },
+            "lspci" => lspci(),
             "shutdown" => {
                 println!("Powering off.");
                 eprintln!("shutdown failed: {:?}", libos::shutdown());
@@ -275,8 +307,48 @@ fn ps() -> i64 {
     0
 }
 
+fn lspci() -> i64 {
+    let mut list = [abi::PciInfo::default(); 32];
+    let n = match libos::pci_devices(&mut list) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("lspci: {e:?}");
+            return 1;
+        }
+    };
+    for d in &list[..n] {
+        let kind = match d.class >> 8 {
+            0x0108 => "NVMe",
+            0x0200 => "Ethernet",
+            0x0300 => "display",
+            0x0600 => "host bridge",
+            0x0604 => "PCI bridge",
+            0x0c03 => "USB",
+            _ => "",
+        };
+        print!(
+            "00:{:02x}.{}  {:04x}:{:04x}  class {:06x}  {kind:<12}",
+            d.bdf >> 3,
+            d.bdf & 7,
+            d.vendor,
+            d.device,
+            d.class
+        );
+        if d.irq != 0 {
+            print!("  irq {}", d.irq);
+        }
+        for (k, (&addr, &len)) in d.bar.iter().zip(&d.bar_len).enumerate() {
+            if len != 0 {
+                print!("  bar{k} {addr:#x}+{}K", len / 1024);
+            }
+        }
+        println!();
+    }
+    0
+}
+
 /// Seconds since 1970 to (year, month, day, hour, minute, second), proleptic Gregorian (UTC).
-fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+pub fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
     // Howard Hinnant's days-to-civil algorithm.
     let z = days + 719_468;

@@ -1,5 +1,6 @@
 //! Device addresses and IRQs from the DTB the bootloader passed to seL4.
 
+use alloc::vec::Vec;
 use fdt::Fdt;
 use sel4::BootInfoExtraId;
 
@@ -49,6 +50,54 @@ pub fn device(dtb: &Fdt, compat: &str) -> Option<Device> {
 pub fn has_property(dtb: &Fdt, compat: &str, prop: &str) -> bool {
     dtb.find_compatible(&[compat])
         .is_some_and(|n| n.property(prop).is_some())
+}
+
+pub struct Pcie {
+    pub ecam: u64,
+    /// The 32-bit MMIO window for device BARs.
+    pub mmio: u64,
+    pub mmio_len: u64,
+    /// GIC interrupt ID of INTA on device 0; `devices` applies the standard swizzle.
+    pub irq: usize,
+}
+
+/// The PCIe host bridge (`pci-host-ecam-generic`), if the DTB has one.
+pub fn pcie(dtb: &Fdt) -> Option<Pcie> {
+    let node = dtb.find_compatible(&["pci-host-ecam-generic"])?;
+    let ecam = node.reg()?.next()?.starting_address as u64;
+    let cells = |name: &str| -> Option<Vec<u32>> {
+        let v = node.property(name)?.value;
+        Some(
+            v.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_be_bytes(*c))
+                .collect(),
+        )
+    };
+    // ranges: <flags addr_hi addr_lo  parent_hi parent_lo  size_hi size_lo>; flags 0x02000000
+    // is 32-bit memory.
+    let ranges = cells("ranges")?;
+    let r = ranges
+        .as_chunks::<7>()
+        .0
+        .iter()
+        .find(|r| r[0] & 0x0300_0000 == 0x0200_0000)?;
+    let (mmio, mmio_len) = (
+        (r[3] as u64) << 32 | r[4] as u64,
+        (r[5] as u64) << 32 | r[6] as u64,
+    );
+    // interrupt-map: <child(3) pin phandle  gic-addr(2) type number flags>, 10 cells an entry;
+    // entry 0 is device 0, INTA. shortcut: assumes the GIC has 2 address cells (true on both
+    // targets); read #address-cells of the GIC if another DTB differs.
+    let map = cells("interrupt-map")?;
+    let irq = 32 + *map.get(8)? as usize;
+    Some(Pcie {
+        ecam,
+        mmio,
+        mmio_len,
+        irq,
+    })
 }
 
 /// The GPIO pin of the power button (`gpio-keys`/`poweroff`, `gpios = <&pl061 pin flags>`).

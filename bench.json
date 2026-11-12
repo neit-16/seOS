@@ -1,11 +1,15 @@
 {
-  "boot_to_init_us": 6454,
-  "init_ready_us": 106030,
-  "spawn_exit_us": 197,
-  "focus_latency_us": 263,
-  "read_0_ns": 242,
-  "read_64k_ns": 2866,
-  "selftest_us": 3523790,
-  "prompt_us": 3532503,
-  "boot_to_prompt_us": 8796
+  "boot_to_init_us": 7000,
+  "init_ready_us": 100886,
+  "nvme_read_mbps": 1278,
+  "spawn_exit_us": 234,
+  "focus_latency_us": 308,
+  "read_0_ns": 247,
+  "read_64k_ns": 2938,
+  "selftest_us": 3566663,
+  "prompt_us": 3576242,
+  "fs_ls_1000_us": 178,
+  "fs_open_read_ns": 5975,
+  "fs_read_mbps": 650,
+  "boot_to_prompt_us": 9422
 }

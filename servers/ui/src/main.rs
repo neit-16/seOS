@@ -142,7 +142,7 @@ impl Handler for Ui {
         let (offset, len) = (req.offset as usize, req.len as usize);
         if offset
             .checked_add(len)
-            .is_none_or(|end| end > abi::SESSION_STRIDE)
+            .is_none_or(|end| end > abi::SHM_UI_SIZE)
         {
             return Reply::Now(Response::err(Status::TooLarge));
         }

@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod console;
 mod dtb;
 mod heap;
@@ -31,7 +33,10 @@ fn counter_hz() -> u64 {
     hz
 }
 
-#[root_task]
+// The root task's stack has no guard page: an overflow silently overwrites `init`'s statics
+// (earlier lost its console that way). 128 KiB leaves room for the deepest path, a SPAWN
+// from a program during the self-tests.
+#[root_task(stack_size = 128 << 10)]
 #[cfg_attr(feature = "panic-test", allow(unreachable_code, unused_variables))]
 fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     #[cfg(feature = "selftest")]

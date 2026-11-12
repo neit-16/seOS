@@ -1,0 +1,245 @@
+//! Files and directories: handles to `fs` (docs/ipc/fs.md). Paths are absolute;
+//! programs that keep a current directory resolve relative paths first (the shell does, with
+//! `cmdline::absolute`). Data goes through the session region shared with `fs`, 64 KiB per call.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::{Error, Handle, Result};
+use abi::fs as api;
+
+fn server() -> Handle {
+    Handle::from_slot(abi::CAP_FS)
+}
+
+fn shm() -> &'static mut [u8] {
+    // SAFETY: init maps SHM_FS_SIZE bytes there for every program; programs are single-threaded.
+    unsafe { core::slice::from_raw_parts_mut(abi::SHM_FS as *mut u8, abi::SHM_FS_SIZE) }
+}
+
+/// Puts `text` at the start of the session region; its length.
+fn put(text: &str) -> Result<u64> {
+    let shm = shm();
+    if text.len() > shm.len() {
+        return Err(Error::TooLarge);
+    }
+    shm[..text.len()].copy_from_slice(text.as_bytes());
+    Ok(text.len() as u64)
+}
+
+fn path_op(code: u64, path: &str) -> Result<()> {
+    let len = put(path)?;
+    server().call(ipc::Op::Control, code, 0, len).map(drop)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Other,
+}
+
+fn kind(code: u8) -> Kind {
+    match code {
+        api::KIND_FILE => Kind::File,
+        api::KIND_DIR => Kind::Dir,
+        _ => Kind::Other,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Metadata {
+    pub size: u64,
+    /// Seconds since the Unix epoch.
+    pub mtime: u64,
+    pub kind: Kind,
+}
+
+impl Metadata {
+    pub fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+}
+
+fn read_stat() -> Metadata {
+    // SAFETY: fs wrote a FileStat at the start of the region; plain data, read unaligned.
+    let st = unsafe { (abi::SHM_FS as *const abi::FileStat).read_unaligned() };
+    Metadata {
+        size: st.size,
+        mtime: st.mtime,
+        kind: kind(st.kind),
+    }
+}
+
+/// An open file or directory; closed when dropped.
+pub struct File {
+    handle: u64,
+}
+
+impl File {
+    fn open_with(path: &str, flags: u64) -> Result<File> {
+        let len = put(path)?;
+        let handle = server().call(ipc::Op::Open, flags, 0, len)?;
+        Ok(File { handle })
+    }
+
+    /// Opens for reading (a directory too: `read_dir` uses this).
+    pub fn open(path: &str) -> Result<File> {
+        File::open_with(path, 0)
+    }
+
+    /// Opens for writing; created if missing, emptied if it exists.
+    pub fn create(path: &str) -> Result<File> {
+        File::open_with(
+            path,
+            api::open::WRITE | api::open::CREATE | api::open::TRUNCATE,
+        )
+    }
+
+    /// Opens for writing at the end; created if missing.
+    pub fn append(path: &str) -> Result<File> {
+        File::open_with(
+            path,
+            api::open::WRITE | api::open::CREATE | api::open::APPEND,
+        )
+    }
+
+    /// Reads up to `buf.len()` bytes from the current position; 0 at the end.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let len = buf.len().min(abi::SHM_FS_SIZE);
+        let n = server().call(ipc::Op::Read, self.handle, 0, len as u64)? as usize;
+        buf[..n].copy_from_slice(&shm()[..n]);
+        Ok(n)
+    }
+
+    pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize> {
+        let start = out.len();
+        loop {
+            let n = server().call(ipc::Op::Read, self.handle, 0, abi::SHM_FS_SIZE as u64)? as usize;
+            if n == 0 {
+                return Ok(out.len() - start);
+            }
+            out.try_reserve(n).map_err(|_| Error::NoMemory)?;
+            out.extend_from_slice(&shm()[..n]);
+        }
+    }
+
+    pub fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let len = data.len().min(abi::SHM_FS_SIZE);
+            shm()[..len].copy_from_slice(&data[..len]);
+            let n = server().call(ipc::Op::Write, self.handle, 0, len as u64)? as usize;
+            if n == 0 {
+                return Err(Error::NoSpace);
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    pub fn seek(&mut self, pos: u64) -> Result<()> {
+        server()
+            .call(ipc::Op::Control, api::SEEK, pos, self.handle)
+            .map(drop)
+    }
+
+    pub fn metadata(&self) -> Result<Metadata> {
+        server().call(ipc::Op::Stat, self.handle, 0, 0)?;
+        Ok(read_stat())
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = server().call(ipc::Op::Close, self.handle, 0, 0);
+    }
+}
+
+pub fn read(path: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    File::open(path)?.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+pub fn read_to_string(path: &str) -> Result<String> {
+    String::from_utf8(read(path)?).map_err(|_| Error::BadRequest)
+}
+
+/// Replaces the file's contents with `data` (creating it).
+pub fn write(path: &str, data: &[u8]) -> Result<()> {
+    File::create(path)?.write_all(data)
+}
+
+pub fn metadata(path: &str) -> Result<Metadata> {
+    path_op(api::STAT_PATH, path)?;
+    Ok(read_stat())
+}
+
+/// One directory entry.
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// The entries of a directory, `.` and `..` included, in on-disk order.
+pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
+    let dir = File::open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(Error::NotDir);
+    }
+    let mut out = Vec::new();
+    loop {
+        let n = server().call(ipc::Op::Read, dir.handle, 0, abi::SHM_FS_SIZE as u64)? as usize;
+        if n == 0 {
+            return Ok(out);
+        }
+        let shm = shm();
+        let mut at = 0;
+        while at + api::DIRENT_HEADER <= n {
+            let r = &shm[at..n];
+            let name_len = r[13] as usize;
+            let name = String::from_utf8_lossy(&r[16..16 + name_len]).into_owned();
+            out.push(DirEntry {
+                size: u64::from_le_bytes(r[0..8].try_into().unwrap()),
+                mtime: u32::from_le_bytes(r[8..12].try_into().unwrap()) as u64,
+                kind: kind(r[12]),
+                name,
+            });
+            at += (api::DIRENT_HEADER + name_len + 7) & !7;
+        }
+    }
+}
+
+pub fn create_dir(path: &str) -> Result<()> {
+    path_op(api::MKDIR, path)
+}
+
+pub fn remove_dir(path: &str) -> Result<()> {
+    path_op(api::RMDIR, path)
+}
+
+pub fn remove_file(path: &str) -> Result<()> {
+    path_op(api::UNLINK, path)
+}
+
+pub fn rename(from: &str, to: &str) -> Result<()> {
+    let len = put(&alloc::format!("{from}\0{to}"))?;
+    server()
+        .call(ipc::Op::Control, api::RENAME, 0, len)
+        .map(drop)
+}
+
+/// Writes everything `fs` has cached back to the disk.
+pub fn sync() -> Result<()> {
+    server().control(api::SYNC, 0).map(drop)
+}
+
+/// Size and free space of the disk's file system, in bytes.
+pub fn statfs() -> Result<abi::FsStat> {
+    server().control(api::STATFS, 0)?;
+    // SAFETY: fs wrote an FsStat at the start of the region.
+    Ok(unsafe { (abi::SHM_FS as *const abi::FsStat).read_unaligned() })
+}

@@ -257,9 +257,17 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     for _ in 0..3 {
         write(IMSC, enable ^ 1);
         write(ICR, 1);
-        write(MR, read(DR).wrapping_add(1));
-        while read(RIS) == 0 {
-            core::hint::spin_loop();
+        // The match is missed if the second ticks between reading DR and writing MR: then arm
+        // again (this hung the test now and then, on both targets).
+        loop {
+            let target = read(DR).wrapping_add(1);
+            write(MR, target);
+            while read(RIS) == 0 && (read(DR).wrapping_sub(target) as i32) <= 0 {
+                core::hint::spin_loop();
+            }
+            if read(RIS) != 0 {
+                break;
+            }
         }
         write(IMSC, enable);
         if read(MIS) == 0 {

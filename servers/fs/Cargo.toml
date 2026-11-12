@@ -1,0 +1,13 @@
+[package]
+name = "fs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+abi.workspace = true
+ipc.workspace = true
+libos.workspace = true
+nvme.workspace = true
+server.workspace = true
+ext2.workspace = true
+cmdline.workspace = true

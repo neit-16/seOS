@@ -198,6 +198,10 @@ impl Editor {
         self.history.iter().map(String::as_str)
     }
 
+    pub fn set_prompt(&mut self, prompt: &str) {
+        self.prompt = prompt.into();
+    }
+
     /// Starts a fresh line: prints the prompt.
     pub fn prompt(&mut self, out: &mut Vec<u8>) {
         self.line.clear();
@@ -360,6 +364,31 @@ pub fn complete<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Co
     }
 }
 
+/// `path` taken relative to `cwd` (absolute), with `.`, `..` and repeated `/` resolved: always
+/// an absolute path; `..` at the root stays at the root.
+pub fn absolute(cwd: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let start = if path.starts_with('/') { "" } else { cwd };
+    for part in start.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = String::new();
+    for p in &parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -475,6 +504,17 @@ mod tests {
         let long = alloc::vec![b'a'; 10_240];
         let _ = type_into(&mut ed, &long);
         assert_eq!(ed.line().len(), 1024);
+    }
+
+    #[test]
+    fn absolute_paths() {
+        assert_eq!(absolute("/", "docs"), "/docs");
+        assert_eq!(absolute("/docs", "note.txt"), "/docs/note.txt");
+        assert_eq!(absolute("/docs", ".."), "/");
+        assert_eq!(absolute("/docs", "../../.."), "/");
+        assert_eq!(absolute("/a/b", "./c//d/../e"), "/a/b/c/e");
+        assert_eq!(absolute("/a", "/tmp/x/"), "/tmp/x");
+        assert_eq!(absolute("/", ""), "/");
     }
 
     #[test]

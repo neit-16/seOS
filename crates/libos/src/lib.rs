@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod fs;
 mod heap;
 
 use core::fmt::{self, Write};
@@ -30,6 +31,11 @@ pub enum Error {
     Closed,
     TooLarge,
     NoMemory,
+    Exists,
+    NotDir,
+    IsDir,
+    NotEmpty,
+    NoSpace,
 }
 
 impl From<ipc::Status> for Error {
@@ -43,6 +49,11 @@ impl From<ipc::Status> for Error {
             Closed => Error::Closed,
             TooLarge => Error::TooLarge,
             NoMemory => Error::NoMemory,
+            Exists => Error::Exists,
+            NotDir => Error::NotDir,
+            IsDir => Error::IsDir,
+            NotEmpty => Error::NotEmpty,
+            NoSpace => Error::NoSpace,
             Ok | BadRequest => Error::BadRequest,
         }
     }
@@ -241,8 +252,53 @@ pub fn programs() -> Result<impl Iterator<Item = &'static str>> {
         .filter_map(|n| core::str::from_utf8(n).ok()))
 }
 
-/// Powers the machine off. Returns only if that failed.
+/// The PCI functions on bus 0, as `devices` found them.
+pub fn pci_devices(out: &mut [abi::PciInfo]) -> Result<usize> {
+    let n = devices().control(abi::devices::PCI_COUNT, 0)? as usize;
+    for (i, info) in out.iter_mut().take(n).enumerate() {
+        let get =
+            |f: u64| devices().control(abi::devices::PCI_INFO, i as u64 * abi::pci::FIELDS + f);
+        let id = get(abi::pci::FIELD_ID)?;
+        *info = abi::PciInfo {
+            bdf: id as u16,
+            vendor: (id >> 16) as u16,
+            device: (id >> 32) as u16,
+            irq: (id >> 48) as u16,
+            class: get(abi::pci::FIELD_CLASS)? as u32,
+            ..abi::PciInfo::default()
+        };
+        for k in 0..6 {
+            info.bar[k] = get(abi::pci::FIELD_BAR + k as u64)?;
+            info.bar_len[k] = get(abi::pci::FIELD_BAR_LEN + k as u64)?;
+        }
+    }
+    Ok(n.min(out.len()))
+}
+
+/// Servers only: maps BAR `bar` of PCI function `bdf` (bus 0) into this process and
+/// returns the address of its registers.
+pub fn map_pci(bdf: u16, bar: u8) -> Result<usize> {
+    init()
+        .control(abi::init::MAP_PCI, bdf as u64 | (bar as u64) << 8)
+        .map(|v| v as usize)
+}
+
+/// Servers only: takes the IRQ handler of GIC interrupt `spi` (a PCIe INTx line) into
+/// `CAP_IRQ`; it signals this process's notification with `NOTIFY_IRQ`.
+pub fn pci_irq(spi: u16) -> Result<()> {
+    init().control(abi::init::PCI_IRQ, spi as u64).map(drop)
+}
+
+/// Servers only: `len` bytes of physically contiguous RAM, mapped at `abi::DMA`; returns the
+/// physical address.
+pub fn dma_alloc(len: usize) -> Result<u64> {
+    init().control(abi::init::DMA_ALLOC, len as u64)
+}
+
+/// Powers the machine off, after writing cached file data to the disk. Returns only if that
+/// failed.
 pub fn shutdown() -> Error {
+    let _ = fs::sync();
     devices()
         .control(abi::devices::SHUTDOWN, 0)
         .err()
@@ -251,6 +307,7 @@ pub fn shutdown() -> Error {
 
 /// Resets the machine. Returns only if that failed.
 pub fn reboot() -> Error {
+    let _ = fs::sync();
     devices()
         .control(abi::devices::REBOOT, 0)
         .err()

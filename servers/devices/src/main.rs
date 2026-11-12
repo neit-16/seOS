@@ -6,6 +6,8 @@
 #![no_std]
 #![no_main]
 
+mod pci;
+
 use abi::{NOTIFY_IRQ, NOTIFY_TIMER};
 use libos::sys::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
@@ -17,10 +19,13 @@ const SLEEPERS: usize = abi::CAP_REPLY_COUNT;
 struct Devices {
     /// The power button's GPIO pin, if the DTB names one.
     power_pin: Option<u32>,
+    /// PCI functions on bus 0, if the DTB has a PCIe host bridge.
+    pci: Option<pci::Pci>,
     hz: u64,
     boot_ticks: u64,
     boot_wall: u64,
-    sleepers: [Option<(u64, Token)>; SLEEPERS],
+    /// Deadlines: a caller waiting in `SLEEP` (`Some`), or an `ALARM` for `fs` (`None`).
+    sleepers: [Option<(u64, Option<Token>)>; SLEEPERS],
 }
 
 fn ipc() -> &'static mut seL4_IPCBuffer {
@@ -103,9 +108,18 @@ impl Handler for Devices {
                 else {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 };
-                self.sleepers[free] = Some((ticks() + delta, token));
+                self.sleepers[free] = Some((ticks() + delta, Some(token)));
                 self.rearm();
                 Reply::Later
+            }
+            (Op::Control, abi::devices::ALARM) => {
+                let delta = (req.offset as u128 * self.hz as u128 / 1_000_000) as u64;
+                let Some(free) = self.sleepers.iter().position(Option::is_none) else {
+                    return Reply::Now(Response::err(Status::WouldBlock));
+                };
+                self.sleepers[free] = Some((ticks() + delta.max(1), None));
+                self.rearm();
+                Reply::Now(Response::ok(0))
             }
             (Op::Control, abi::devices::SHUTDOWN) => {
                 psci(PSCI_SYSTEM_OFF);
@@ -114,6 +128,15 @@ impl Handler for Devices {
             (Op::Control, abi::devices::REBOOT) => {
                 psci(PSCI_SYSTEM_RESET);
                 Reply::Now(Response::err(Status::NotPermitted))
+            }
+            (Op::Control, abi::devices::PCI_COUNT) => Reply::Now(Response::ok(
+                self.pci.as_ref().map_or(0, |p| p.count as u64),
+            )),
+            (Op::Control, abi::devices::PCI_INFO) => {
+                match self.pci.as_ref().and_then(|p| p.field(req.offset)) {
+                    Some(v) => Reply::Now(Response::ok(v)),
+                    None => Reply::Now(Response::err(Status::NotFound)),
+                }
             }
             (Op::Control, abi::devices::WALL_CLOCK) => {
                 let since = (ticks() - self.boot_ticks) / self.hz;
@@ -131,8 +154,12 @@ impl Handler for Devices {
             gpio_write(GPIO_IC, gpio_read(GPIO_MIS));
             ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
             if pressed {
-                // Nothing to flush yet (no file system): power off at once.
-                psci(PSCI_SYSTEM_OFF);
+                // init starts `poweroff`, which writes the disk cache back and powers off; if
+                // that cannot be done, power off at once.
+                let init = libos::Handle::from_slot(abi::CAP_INIT);
+                if init.control(abi::init::POWER_BUTTON, 0).is_err() {
+                    psci(PSCI_SYSTEM_OFF);
+                }
             }
         }
         if bits & NOTIFY_TIMER == 0 {
@@ -143,7 +170,10 @@ impl Handler for Devices {
             if let Some((deadline, token)) = *s
                 && deadline <= now
             {
-                ctx.respond(token, Response::ok(0));
+                match token {
+                    Some(token) => ctx.respond(token, Response::ok(0)),
+                    None => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
+                }
                 *s = None;
             }
         }
@@ -160,6 +190,17 @@ fn main(args: libos::Args) -> i64 {
     if let Some(pin) = power_pin {
         watch_power_button(pin);
     }
+    // init passes "pci-mmio=<base>:<len>" and "pci-irq=<spi>" when the DTB has a PCIe bridge.
+    let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let pci = args
+        .iter()
+        .find_map(|a| a.strip_prefix("pci-mmio=")?.split_once(':'))
+        .and_then(|(base, len)| Some((hex(base)?, hex(len)?)))
+        .zip(
+            args.iter()
+                .find_map(|a| a.strip_prefix("pci-irq=")?.parse().ok()),
+        )
+        .map(|((base, len), irq)| pci::scan(base, len, irq));
     let hz: u64;
     // SAFETY: CNTFRQ_EL0 is readable from EL0 whenever the counter is.
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
@@ -167,6 +208,7 @@ fn main(args: libos::Args) -> i64 {
     let wall = unsafe { core::ptr::read_volatile(abi::RTC as *const u32) } as u64;
     let mut devices = Devices {
         power_pin,
+        pci,
         hz,
         boot_ticks: ticks(),
         boot_wall: wall,

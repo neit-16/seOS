@@ -22,7 +22,7 @@ A request is the IPC label plus three words, so it always fits the four fast mes
 | 5 | `close` | 0 | 0 | 0 | — |
 | 6 | `open` | resource selector | offset | length | the new handle |
 
-A reply is a status in the label plus one value. Status codes: `0 Ok`, `1 BadRequest`, `2 BadHandle`, `3 NotPermitted`, `4 NotFound`, `5 WouldBlock`, `6 Closed`, `7 TooLarge`, `8 NoMemory`. An unknown label or out-of-range offset gets an error reply; servers never panic on input.
+A reply is a status in the label plus one value. Status codes: `0 Ok`, `1 BadRequest`, `2 BadHandle`, `3 NotPermitted`, `4 NotFound`, `5 WouldBlock`, `6 Closed`, `7 TooLarge`, `8 NoMemory`, and for files `9 Exists`, `10 NotDir`, `11 IsDir`, `12 NotEmpty`, `13 NoSpace`. An unknown label or out-of-range offset gets an error reply; servers never panic on input.
 
 A request may be answered later (a console read waits for a line, `sleep` for time): the server saves the caller's reply cap and the caller simply stays blocked in `seL4_Call`.
 
@@ -34,7 +34,8 @@ Each server documents only its `open` and its `control` sub-codes. The server lo
 |---|---|---|
 | `init` | process services (`CAP_INIT`) | `control`: `SPAWN` (arguments in the session page), `WAIT` (deferred until the process ends), `KILL`, `EXIT`, `GROW` (heap), `GETPID`, `PS`, `MEMINFO`, `PROGRAMS`, `INTERRUPT` |
 | `ui` | stdin (`CAP_STDIN`), stdout, stderr | `write` on stdout/stderr: printed at once (lines never mix); `read` on stdin: one line, only for the foreground program; `control` `RAW` on stdin: every byte as typed, no echo (the shell) |
-| `devices` | time and power (`CAP_DEVICES`) | `control`: `SLEEP` (microseconds, deferred), `WALL_CLOCK` (seconds since the epoch), `SHUTDOWN`, `REBOOT` |
+| `devices` | time, power, PCI (`CAP_DEVICES`) | `control`: `SLEEP` (microseconds, deferred), `WALL_CLOCK` (seconds since the epoch), `SHUTDOWN`, `REBOOT`, `PCI_COUNT`, `PCI_INFO` (bus 0), `ALARM` (signals `fs`) |
+| `fs` | files (`CAP_FS`) | `open` (path in the session region) returns a handle number in the client's table; `read`, `write`, `stat`, `close` on it; `control`: `SEEK`, `TRUNCATE`, `SYNC`, `MKDIR`, `RMDIR`, `UNLINK`, `RENAME`, `STATFS`, `STAT_PATH`. Details: `docs/ipc/fs.md` |
 
 Sub-code values are in `crates/abi`. The page layout and cap slots are in `docs/architecture/process-layout.md`.
 

@@ -4,6 +4,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, mpsc};
+
+static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
+
+fn disk_sectors() -> u64 {
+    DISK_SIZE_MIB.get().copied().unwrap_or(DISK_MIB) << 11
+}
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -56,8 +62,10 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const VM: &str = "seOS";
 /// The VM's UART 1 is a TCP server on this host port: xtask reads output and sends input.
 const VBOX_SERIAL_PORT: &str = "6001";
-const DISK_SECTORS: u64 = 64 << 11; // 64 MiB
+/// Default disk size (`--disk-mib` changes it): a 64 MiB EFI partition, the rest ext2.
+const DISK_MIB: u64 = 160;
 const ESP_FIRST: u64 = 2048; // 1 MiB aligned
+const ESP_SECTORS: u64 = 64 << 11;
 
 /// Speed budgets from the project plan, checked by `bench` when timings are valid.
 const SPEED_BUDGETS: &[(&str, u64)] = &[
@@ -66,6 +74,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("spawn_exit_us", 5_000),
     // VM start to the shell's prompt, self-tests excluded.
     ("boot_to_prompt_us", 1_000_000),
+    // it: `ls -l` of 1,000 files, open + read 4 KB cached, uncached sequential read.
+    ("fs_ls_1000_us", 100_000),
+    ("fs_open_read_ns", 50_000),
 ];
 
 /// MVP budgets from the project plan.
@@ -110,6 +121,14 @@ enum Step<'a> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
+    if let Some(mib) = args
+        .iter()
+        .skip_while(|a| *a != "--disk-mib")
+        .nth(1)
+        .and_then(|m| m.parse().ok())
+    {
+        let _ = DISK_SIZE_MIB.set(mib);
+    }
     let release = flag("--release");
     let platform = match args.iter().skip_while(|a| *a != "--platform").nth(1) {
         Some(p) if p == "vbox" => Ok(Platform::Vbox),
@@ -128,11 +147,12 @@ fn main() {
             flag("--save"),
         ),
         Some("image") => image(release, false).map(|disk| println!("{}", disk.display())),
+        Some("disk") => disk_image(&qemu_disk(), None).map(|()| println!("{}", qemu_disk().display())),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => vbox_test(),
         Some("setup") => setup(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
-        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release]".into()),
+        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release] [--disk-mib N]".into()),
     });
     if let Err(e) = result {
         eprintln!("xtask: {e}");
@@ -179,8 +199,18 @@ fn log_dir() -> &'static Path {
     })
 }
 
+/// A host tool; e2fsprogs is keg-only on Homebrew, so its sbin directory is looked in first.
+fn tool(name: &str) -> Command {
+    let keg = Path::new("/opt/homebrew/opt/e2fsprogs/sbin").join(name);
+    Command::new(if keg.exists() {
+        keg
+    } else {
+        PathBuf::from(name)
+    })
+}
+
 fn has_tool(name: &str) -> bool {
-    Command::new(name)
+    tool(name)
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -267,6 +297,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("python3", "brew install python"),
     ("dtc", "brew install dtc"),
     ("mformat", "brew install mtools"),
+    ("mke2fs", "brew install e2fsprogs"),
     ("qemu-system-aarch64", "brew install qemu"),
 ];
 
@@ -360,6 +391,7 @@ fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Resul
         root.join("kernel/config.cmake"),
         root.join("kernel/CMakeLists.txt"),
         root.join("kernel/vbox-arm.dts"),
+        qemu_dtb(),
     ];
     inputs.extend(
         fs::read_dir(root.join("kernel/patches"))
@@ -431,6 +463,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
         .env("SHELL_ELF", app_elf("shell"))
+        .env("FS_ELF", app_elf("fs"))
         .args([
             subcommand,
             "-Zunstable-options",
@@ -451,7 +484,9 @@ fn cargo_app(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
         .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
-        .args(["-p", "demo", "-p", "ui", "-p", "devices", "-p", "shell"])
+        .args([
+            "-p", "demo", "-p", "ui", "-p", "devices", "-p", "shell", "-p", "fs",
+        ])
         .args([
             "--release",
             "-Zbuild-std=core,alloc,compiler_builtins",
@@ -512,6 +547,13 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
         .and_then(|elf| fs::write(&rootserver, elf))
         .map_err(|e| format!("{}: {e}", init.display()))?;
     let mut defs = vec![format!("-DROOTSERVER={}", rootserver.display())];
+    if platform == Platform::Qemu {
+        if !qemu_disk().exists() {
+            disk_image(&qemu_disk(), None)?;
+        }
+        dump_qemu_dtb()?;
+        defs.push(format!("-DQEMU_DTB={}", qemu_dtb().display()));
+    }
     if platform == Platform::Vbox {
         defs.push(format!(
             "-DKernelCustomDTS={}",
@@ -537,21 +579,55 @@ fn accel() -> Option<&'static str> {
     }
 }
 
-fn qemu(loader: &Path) -> Command {
+/// The disk QEMU attaches as an NVMe drive. `run` keeps it between boots (made when missing);
+/// `test`, `budget` and `bench` start from a fresh one; `cargo xtask disk` makes a fresh one.
+fn qemu_disk() -> PathBuf {
+    root().join("target/qemu/disk.img")
+}
+
+/// The machine QEMU emulates, with `machine` added to the `-machine` options. The same
+/// arguments dump the device tree the kernel is built with (ADR-16): the PCIe layout depends on
+/// the accelerator (Hypervisor.framework guests get the low ECAM at 0x3f000000, TCG the high one).
+fn qemu_machine(machine: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
-    cmd.args([
-        "-machine",
-        "virt,gic-version=3",
-        "-m",
-        &format!("{QEMU_MEM_MIB}M"),
-    ])
-    .args(["-nographic", "-serial", "mon:stdio", "-kernel"])
-    .arg(loader);
+    cmd.args(["-machine", &format!("virt,gic-version=3{machine}")])
+        .args(["-m", &format!("{QEMU_MEM_MIB}M"), "-nographic"])
+        .arg("-drive")
+        .arg(format!(
+            "file={},if=none,id=d0,format=raw",
+            qemu_disk().display()
+        ))
+        .args(["-device", "nvme,drive=d0,serial=os0"]);
     match accel() {
         Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
         None => cmd.args(["-cpu", "cortex-a72"]),
     };
     cmd
+}
+
+fn qemu(loader: &Path) -> Command {
+    let mut cmd = qemu_machine("");
+    cmd.args(["-serial", "mon:stdio", "-kernel"]).arg(loader);
+    cmd
+}
+
+fn qemu_dtb() -> PathBuf {
+    root().join("target/qemu/qemu.dtb")
+}
+
+/// Dumps the device tree of the machine `qemu()` runs; rewritten only when it changed, since a
+/// new file makes the kernel reconfigure and rebuild.
+fn dump_qemu_dtb() -> Result {
+    let dtb = qemu_dtb();
+    let fresh = dtb.with_extension("dtb.new");
+    let _ = fs::create_dir_all(dtb.parent().unwrap());
+    sh(qemu_machine(&format!(",dumpdtb={}", fresh.display())).stdout(Stdio::null()))?;
+    let new = fs::read(&fresh).map_err(|e| format!("{}: {e}", fresh.display()))?;
+    if fs::read(&dtb).ok().as_ref() != Some(&new) {
+        fs::write(&dtb, new).map_err(|e| e.to_string())?;
+    }
+    let _ = fs::remove_file(fresh);
+    Ok(())
 }
 
 /// Boots the image on QEMU, runs `steps` against the serial console and returns everything
@@ -692,6 +768,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
     vec![
         Step::Expect("Hello from Rust root task"),
         Step::Expect("RESOURCE SELFTEST: PASS"),
+        Step::Expect("NVME SELFTEST: PASS"),
         Step::Expect("PROCESS TESTS: PASS"),
         Step::Expect("INIT READY"),
         Step::Expect("METRIC prompt_us="),
@@ -730,6 +807,10 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect(" UTC"),
         Step::Send("xyz\r"),
         Step::Expect("command not found: xyz"),
+        // PCIe bus 0 enumerated by devices; both VMs have an NVMe disk.
+        Step::Send("lspci\r"),
+        Step::Expect("NVMe"),
+        Step::Expect("> "),
         // Garbage must not hurt the shell: unknown escapes, control bytes, an open quote.
         Step::Send("\x1b[99~\x1b[Z\x1bOQ\x02\x07\x7f\x7f\"unclosed\r"),
         Step::Expect("unterminated quote"),
@@ -760,6 +841,40 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Send("parent\r"),
         Step::Expect("parent: child"),
         Step::Expect("> "),
+        // files on the disk (ext2) and in /tmp (RAM); the prompt shows the directory.
+        Step::Send("mkdir docs\r"),
+        Step::Send("cd docs\r"),
+        Step::Expect("/docs> "),
+        Step::Send("echo \"xin chao\" > note.txt\r"),
+        Step::Send("ls -l\r"),
+        Step::Expect("note.txt"),
+        Step::Send("cat note.txt\r"),
+        Step::Expect("xin chao"),
+        Step::Send("cp note.txt copy.txt\r"),
+        Step::Send("mv copy.txt renamed.txt\r"),
+        Step::Send("touch empty\r"),
+        Step::Send("ls\r"),
+        Step::Expect("renamed.txt"),
+        Step::Send("rm renamed.txt empty\r"),
+        Step::Send("cd ..\r"),
+        Step::Expect("/> "),
+        Step::Send("echo temp >> /tmp/t.txt\r"),
+        Step::Send("cat /tmp/t.txt\r"),
+        Step::Expect("temp"),
+        Step::Send("rm docs\r"),
+        Step::Expect("rm: docs: is a directory"),
+        Step::Send("cat /nosuch\r"),
+        Step::Expect("cat: /nosuch: no such file or directory"),
+        Step::Send("df\r"),
+        Step::Expect("MOUNTED ON"),
+        // A crash of fs: init starts it again and reconnects the shell.
+        Step::Send("sync\r"),
+        Step::Send("fscrash\r"),
+        Step::Expect("restarting it"),
+        Step::Expect("fs: / is ext2"),
+        Step::Send("cat /docs/note.txt\r"),
+        Step::Expect("xin chao"),
+        Step::Expect("> "),
         // init starts the shell again when it ends.
         Step::Send("exit\r"),
         Step::Expect("Type 'help'"),
@@ -770,6 +885,11 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect("Hello from Rust root task"),
         Step::Expect("INIT READY"),
         Step::Expect("> "),
+        // The file survived the restart; /tmp did not.
+        Step::Send("cat /docs/note.txt\r"),
+        Step::Expect("xin chao"),
+        Step::Send("cat /tmp/t.txt\r"),
+        Step::Expect("no such file or directory"),
         Step::Send("shutdown\r"),
         Step::Expect("Powering off."),
         Step::Off,
@@ -801,6 +921,7 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 
 fn test(verbose: bool) -> Result {
     let loader = build(Platform::Qemu, false, true)?;
+    disk_image(&qemu_disk(), None)?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
     let out = boot("demo", &loader, &demo_steps(&typed, &junk))?;
@@ -808,6 +929,12 @@ fn test(verbose: bool) -> Result {
         print!("{out}");
     }
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
+    // The file written in the demo is on the disk, and the host's fsck finds no error.
+    let note = host_check(&qemu_disk(), "/docs/note.txt")?;
+    if note != "xin chao\n" {
+        return Err(format!("/docs/note.txt on the disk holds {note:?}"));
+    }
+    println!("disk check on the host: PASS (e2fsck clean, /docs/note.txt read back)");
 
     // QEMU's monitor shares the console (`mon:stdio`): Ctrl+A c switches to it.
     let press = || Ok(());
@@ -847,6 +974,7 @@ fn check() -> Result {
 
 fn budget(save: bool) -> Result {
     let loader = build(Platform::Qemu, true, true)?;
+    disk_image(&qemu_disk(), None)?;
     let out = boot("budget", &loader, &[Step::Expect("INIT READY")])?;
     let metrics = metrics(&out);
     let metric = |name: &str| {
@@ -1029,10 +1157,16 @@ fn bench(runs: usize, save: bool) -> Result {
     let loader = build(Platform::Qemu, true, true)?;
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
+        disk_image(&qemu_disk(), None)?;
         let out = boot(
             &format!("bench-{i:02}"),
             &loader,
-            &[Step::Expect("METRIC prompt_us="), Step::Expect("\n")],
+            &[
+                Step::Expect("METRIC prompt_us="),
+                Step::Expect("> "),
+                Step::Send("fsbench\r"),
+                Step::Expect("fsbench: done"),
+            ],
         )?;
         let mut m = metrics(&out);
         let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
@@ -1041,7 +1175,7 @@ fn bench(runs: usize, save: bool) -> Result {
         }
         for (k, v) in m
             .into_iter()
-            .filter(|(k, _)| k.ends_with("_us") || k.ends_with("_ns"))
+            .filter(|(k, _)| k.ends_with("_us") || k.ends_with("_ns") || k.ends_with("_mbps"))
         {
             match samples.iter_mut().find(|(n, _)| *n == k) {
                 Some((_, vs)) => vs.push(v),
@@ -1098,14 +1232,20 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// A zeroed disk of `sectors` 512-byte sectors with a GPT holding one EFI system partition
 /// over sectors `first..=last` (protective MBR, primary and backup tables).
-fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
+fn gpt(sectors: u64, parts: &[(u64, u64)]) -> Vec<u8> {
     // GUIDs in GPT byte order (first three fields little-endian). Fixed, so builds are reproducible.
     const ESP_TYPE: [u8; 16] = [
         0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
         0x3b,
     ];
+    // "Linux file system data": `fs` mounts the first such partition at `/`.
+    const LINUX_TYPE: [u8; 16] = [
+        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
+        0xe4,
+    ];
     const DISK_ID: [u8; 16] = *b"sel4-os-disk-id!";
-    const PART_ID: [u8; 16] = *b"sel4-os-esp-id!!";
+    const PART_IDS: [[u8; 16]; 2] = [*b"sel4-os-esp-id!!", *b"seos-system-id!!"];
+    const NAMES: [&str; 2] = ["EFI", "seOS"];
     let mut disk = vec![0u8; (sectors * 512) as usize];
 
     let mbr = &mut disk[446..512];
@@ -1115,12 +1255,15 @@ fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
     mbr[64..66].copy_from_slice(&[0x55, 0xaa]);
 
     let mut entries = vec![0u8; 128 * 128];
-    entries[0..16].copy_from_slice(&ESP_TYPE);
-    entries[16..32].copy_from_slice(&PART_ID);
-    entries[32..40].copy_from_slice(&first.to_le_bytes());
-    entries[40..48].copy_from_slice(&last.to_le_bytes());
-    for (i, c) in "EFI".encode_utf16().enumerate() {
-        entries[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+    for (k, &(first, last)) in parts.iter().enumerate().take(2) {
+        let e = &mut entries[k * 128..(k + 1) * 128];
+        e[0..16].copy_from_slice(if k == 0 { &ESP_TYPE } else { &LINUX_TYPE });
+        e[16..32].copy_from_slice(&PART_IDS[k]);
+        e[32..40].copy_from_slice(&first.to_le_bytes());
+        e[40..48].copy_from_slice(&last.to_le_bytes());
+        for (i, c) in NAMES[k].encode_utf16().enumerate() {
+            e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
     }
     let entries_crc = crc32(&entries);
 
@@ -1153,11 +1296,121 @@ fn gpt(sectors: u64, first: u64, last: u64) -> Vec<u8> {
     disk
 }
 
-/// VirtualBox boot disk: GPT with an EFI system partition holding \EFI\BOOT\BOOTAA64.EFI.
-fn image(release: bool, selftest: bool) -> Result<PathBuf> {
-    if !has_tool("mformat") {
-        return Err("mtools is required (brew install mtools)".into());
+/// The system partition (ext2): sectors `first..=last` of the disk.
+fn system_partition() -> (u64, u64) {
+    (ESP_FIRST + ESP_SECTORS, disk_sectors() - 34)
+}
+
+/// A disk image (ADR-21): GPT with an EFI system partition (FAT32, holding
+/// \EFI\BOOT\BOOTAA64.EFI when `efi` is given) and the system partition (ext2 made by mke2fs
+/// from a small tree: /etc/fs, /home, /tmp).
+fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
+    for (t, hint) in [
+        ("mformat", "brew install mtools"),
+        ("mke2fs", "brew install e2fsprogs"),
+    ] {
+        if !has_tool(t) {
+            return Err(format!("{t} is required ({hint})"));
+        }
     }
+    let sectors = disk_sectors();
+    let (sys_first, sys_last) = system_partition();
+    if sys_last <= sys_first + 2048 {
+        return Err(format!("--disk-mib {} is too small", sectors >> 11));
+    }
+    let esp_last = sys_first - 1;
+    let dir = path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // The system partition: mke2fs into its own file, then copied into place.
+    let tree = dir.join("rootfs");
+    let _ = fs::remove_dir_all(&tree);
+    for d in ["etc", "home", "tmp"] {
+        fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
+    }
+    fs::write(
+        tree.join("etc/fs"),
+        "# Block cache size of fs, in KiB (at most 2024).\ncache_kib=2048\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let part = dir.join("system.img");
+    let _ = fs::remove_file(&part);
+    let kib = (sys_last + 1 - sys_first) / 2; // 512-byte sectors
+    sh(tool("mke2fs")
+        .args([
+            "-q",
+            "-t",
+            "ext2",
+            "-b",
+            "4096",
+            "-O",
+            "^dir_index",
+            "-L",
+            "seOS",
+            "-F",
+            "-d",
+        ])
+        .arg(&tree)
+        .arg(&part)
+        .arg(format!("{kib}k")))?;
+    let mut disk = gpt(sectors, &[(ESP_FIRST, esp_last), (sys_first, sys_last)]);
+    let system = fs::read(&part).map_err(|e| e.to_string())?;
+    let at = (sys_first * 512) as usize;
+    disk[at..at + system.len()].copy_from_slice(&system);
+    fs::write(path, disk).map_err(|e| e.to_string())?;
+    let esp = format!("{}@@{}", path.display(), ESP_FIRST * 512);
+    let mtools = |t: &str, args: &[&str]| sh(Command::new(t).arg("-i").arg(&esp).args(args));
+    let size = (esp_last - ESP_FIRST + 1).to_string();
+    let hidden = ESP_FIRST.to_string();
+    mtools(
+        "mformat",
+        &[
+            "-F", "-v", "SEL4", "-T", &size, "-H", &hidden, "-h", "1", "-s", "63", "::",
+        ],
+    )?;
+    if let Some(efi) = efi {
+        mtools("mmd", &["::/EFI", "::/EFI/BOOT"])?;
+        mtools(
+            "mcopy",
+            &[&efi.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
+        )?;
+    }
+    Ok(())
+}
+
+/// Checks the system partition of a raw disk image with the host's e2fsprogs: `e2fsck` finds no
+/// error, and `debugfs` reads `path` from it. Returns that file's contents.
+fn host_check(disk: &Path, path: &str) -> Result<String> {
+    let (first, last) = system_partition();
+    let raw = fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
+    let part = disk.with_extension("check.img");
+    fs::write(
+        &part,
+        &raw[(first * 512) as usize..((last + 1) * 512) as usize],
+    )
+    .map_err(|e| e.to_string())?;
+    let fsck = tool("e2fsck")
+        .arg("-fn")
+        .arg(&part)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !fsck.status.success() {
+        return Err(format!(
+            "e2fsck found errors on {}:\n{}",
+            disk.display(),
+            String::from_utf8_lossy(&fsck.stdout)
+        ));
+    }
+    let cat = tool("debugfs")
+        .args(["-R", &format!("cat {path}")])
+        .arg(&part)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&part);
+    Ok(String::from_utf8_lossy(&cat.stdout).into_owned())
+}
+
+/// VirtualBox boot disk: the disk image with the EFI loader built for VirtualBox's DTS.
+fn image(release: bool, selftest: bool) -> Result<PathBuf> {
     let loader = build(Platform::Vbox, release, selftest)?;
     let dir = root().join("target/vbox");
     let efi = dir.join("BOOTAA64.EFI");
@@ -1166,23 +1419,7 @@ fn image(release: bool, selftest: bool) -> Result<PathBuf> {
         .arg(&loader)
         .arg(&efi))?;
     let disk = dir.join("disk.img");
-    let last = DISK_SECTORS - 34;
-    fs::write(&disk, gpt(DISK_SECTORS, ESP_FIRST, last)).map_err(|e| e.to_string())?;
-    let part = format!("{}@@{}", disk.display(), ESP_FIRST * 512);
-    let mtools = |tool: &str, args: &[&str]| sh(Command::new(tool).arg("-i").arg(&part).args(args));
-    let size = (last - ESP_FIRST + 1).to_string();
-    let hidden = ESP_FIRST.to_string();
-    mtools(
-        "mformat",
-        &[
-            "-F", "-v", "SEL4", "-T", &size, "-H", &hidden, "-h", "1", "-s", "63", "::",
-        ],
-    )?;
-    mtools("mmd", &["::/EFI", "::/EFI/BOOT"])?;
-    mtools(
-        "mcopy",
-        &[&efi.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
-    )?;
+    disk_image(&disk, Some(&efi))?;
     Ok(disk)
 }
 
@@ -1322,6 +1559,25 @@ fn vbox_test() -> Result {
         println!("{k}={v}");
     }
     println!("vbox test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
+    // The VM's disk, converted back to raw, holds the demo's file and passes the host's fsck.
+    let raw = root().join("target/vbox/disk-after.img");
+    let _ = fs::remove_file(&raw);
+    let vdi = root().join("target/vbox/disk.vdi");
+    vbox(&[
+        "clonemedium",
+        "disk",
+        &vdi.display().to_string(),
+        &raw.display().to_string(),
+        "--format",
+        "RAW",
+    ])?;
+    let note = host_check(&raw, "/docs/note.txt");
+    vbox_quiet(&["closemedium", "disk", &raw.display().to_string()]);
+    let note = note?;
+    if note != "xin chao\n" {
+        return Err(format!("/docs/note.txt on the VM's disk holds {note:?}"));
+    }
+    println!("disk check on the host: PASS (e2fsck clean, /docs/note.txt read back)");
     let press = || vbox(&["controlvm", VM, "acpipowerbutton"]);
     vbox_session("vbox-power-button", false, &power_button_steps(&press))?;
     println!("power button test: PASS");
@@ -1400,7 +1656,7 @@ mod tests {
     #[test]
     fn gpt_headers_are_consistent() {
         let sectors = 4096;
-        let disk = gpt(sectors, 2048, sectors - 34);
+        let disk = gpt(sectors, &[(2048, 3000), (3001, sectors - 34)]);
         assert_eq!(&disk[510..512], &[0x55, 0xaa]);
         for (lba, table) in [(1, 2), (sectors - 1, sectors - 33)] {
             let at = (lba * 512) as usize;
@@ -1418,6 +1674,10 @@ mod tests {
             assert_eq!(
                 u64::from_le_bytes(entries[32..40].try_into().unwrap()),
                 2048
+            );
+            assert_eq!(
+                u64::from_le_bytes(entries[128 + 32..128 + 40].try_into().unwrap()),
+                3001
             );
         }
     }

@@ -23,10 +23,13 @@ pub const ARGS: usize = 0x7f_0012_0000;
 pub const SHM_INIT: usize = 0x20_0000_0000;
 pub const SHM_INIT_SIZE: usize = PAGE;
 pub const SHM_UI: usize = 0x20_0001_0000;
-pub const SHM_UI_SIZE: usize = 64 << 10;
+pub const SHM_UI_SIZE: usize = 16 << 10;
 /// Session with the server given to `spawn(.., connect)`.
 pub const SHM_CONNECT: usize = 0x20_0002_0000;
 pub const SHM_CONNECT_SIZE: usize = 64 << 10;
+/// Session with `fs` (file data).
+pub const SHM_FS: usize = 0x20_0003_0000;
+pub const SHM_FS_SIZE: usize = 64 << 10;
 /// Server side: the session region of client `i` (its process index, from the badge) is at
 /// `SESSIONS + i * SESSION_STRIDE`.
 pub const SESSIONS: usize = 0x30_0000_0000;
@@ -47,6 +50,8 @@ pub const CAP_DEVICES: usize = 6;
 pub const CAP_SERVE: usize = 7;
 /// Handle to the server given to `spawn(.., connect)`.
 pub const CAP_CONNECT: usize = 8;
+/// Handle to `fs` (files).
+pub const CAP_FS: usize = 9;
 /// Server extras: the IRQ handler, `IRQControl` (for `devices`' timer), and a send cap to the
 /// process's bound notification (for registering wake-ups).
 pub const CAP_IRQ: usize = 16;
@@ -56,6 +61,8 @@ pub const CAP_NOTIFICATION: usize = 18;
 pub const CAP_CNODE: usize = 19;
 /// `devices` only: seL4's SMC cap, for PSCI power off and reset.
 pub const CAP_SMC: usize = 20;
+/// `devices` only: a send cap to `fs`'s notification (`NOTIFY_TIMER`), for `devices::ALARM`.
+pub const CAP_ALARM: usize = 21;
 /// Slots for deferred replies (`seL4_CNode_SaveCaller`).
 pub const CAP_REPLY_FIRST: usize = 32;
 pub const CAP_REPLY_COUNT: usize = 32;
@@ -67,6 +74,8 @@ pub const NOTIFY_BADGE: u64 = 1 << 63;
 pub const NOTIFY_IRQ: u64 = 1;
 pub const NOTIFY_LOG: u64 = 2;
 pub const NOTIFY_TIMER: u64 = 4;
+/// `fs` only: some clients ended (bits in `FsPage::ended`); their handles are closed.
+pub const NOTIFY_CLIENTS: u64 = 8;
 
 /// `control` codes of `init` (the `handle` word of the request).
 pub mod init {
@@ -88,6 +97,18 @@ pub mod init {
     pub const MEMINFO: u64 = 8;
     /// The program names, NUL-separated, into the session page. Reply: their total length.
     pub const PROGRAMS: u64 = 9;
+    /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
+    /// caller at the next free place of its `MMIO` window. Reply: the address.
+    pub const MAP_PCI: u64 = 11;
+    /// Servers only: the IRQ handler for GIC interrupt `offset` (a PCIe INTx line) into
+    /// `CAP_IRQ`, signalling the caller's notification with `NOTIFY_IRQ`. One holder per line.
+    pub const PCI_IRQ: u64 = 12;
+    /// Servers only: `offset` bytes (at most `DMA_SIZE`) of physically contiguous RAM mapped at
+    /// `DMA`. Reply: the physical address.
+    pub const DMA_ALLOC: u64 = 13;
+    /// From `devices` when the power button is pressed: `init` starts `poweroff`, which flushes
+    /// the disk and powers off.
+    pub const POWER_BUTTON: u64 = 14;
     /// From `ui` only: Ctrl+C was typed; ends the foreground program (never the shell).
     pub const INTERRUPT: u64 = 10;
     /// Exit code reported for a process killed after a fault.
@@ -104,6 +125,109 @@ pub mod devices {
     pub const SHUTDOWN: u64 = 3;
     /// Resets the machine (PSCI SYSTEM_RESET). No reply.
     pub const REBOOT: u64 = 4;
+    /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`).
+    /// Replies at once; `fs` uses it to write cached data back within a second.
+    pub const ALARM: u64 = 7;
+    /// Reply: number of PCI functions found on bus 0.
+    pub const PCI_COUNT: u64 = 5;
+    /// `offset` = index * `pci::FIELDS` + field. Reply: that field of PCI function `index`.
+    pub const PCI_INFO: u64 = 6;
+}
+
+/// `fs` (docs/ipc/fs.md). Paths are absolute, UTF-8, in the session region at
+/// (`offset`, `len`) of the request.
+pub mod fs {
+    /// Flags of `open` (request word 1).
+    pub mod open {
+        pub const WRITE: u64 = 1;
+        pub const CREATE: u64 = 2;
+        pub const TRUNCATE: u64 = 4;
+        pub const APPEND: u64 = 8;
+        /// With `CREATE`: fail with `Exists` if the file exists.
+        pub const EXCLUSIVE: u64 = 16;
+    }
+    /// `control` codes (request word 1).
+    /// `offset` = new position, `len` = handle.
+    pub const SEEK: u64 = 1;
+    /// `len` = handle: the file becomes empty.
+    pub const TRUNCATE: u64 = 2;
+    /// Writes everything cached back to the disk.
+    pub const SYNC: u64 = 3;
+    /// Path at (`offset`, `len`).
+    pub const MKDIR: u64 = 4;
+    pub const RMDIR: u64 = 5;
+    pub const UNLINK: u64 = 6;
+    /// "old\0new" at (`offset`, `len`).
+    pub const RENAME: u64 = 7;
+    /// An `FsStat` at session offset 0.
+    pub const STATFS: u64 = 8;
+    /// Path at (`offset`, `len`); a `FileStat` at session offset 0.
+    pub const STAT_PATH: u64 = 9;
+    /// Test builds only (`fs --selftest`): `fs` panics, to test its restart.
+    pub const CRASH: u64 = 99;
+
+    pub const KIND_FILE: u8 = 1;
+    pub const KIND_DIR: u8 = 2;
+    /// Directory records `read` returns: size u64, mtime u32, kind u8, name length u8, 2 bytes
+    /// of padding, then the name; each record padded to 8 bytes.
+    pub const DIRENT_HEADER: usize = 16;
+}
+
+/// `stat`/`STAT_PATH`'s answer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileStat {
+    pub size: u64,
+    /// Seconds since the Unix epoch.
+    pub mtime: u64,
+    pub kind: u8,
+}
+
+/// `STATFS`'s answer, in bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsStat {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// Page shared by `init` and `fs`: `init` sets bit `i` when process `i` ends and signals
+/// `NOTIFY_CLIENTS`; `fs` closes that client's handles before a new process can reuse index `i`.
+/// `fs` keeps in `current` the client whose request it is handling (index + 1, 0 = none): if
+/// `fs` dies, `init` makes that client's call return `Closed` instead of waiting forever.
+#[repr(C)]
+pub struct FsPage {
+    pub ended: [core::sync::atomic::AtomicU64; 4],
+    pub current: core::sync::atomic::AtomicU64,
+}
+
+/// Where `fs` maps its `FsPage`.
+pub const FS_PAGE: usize = 0x40_0003_0000;
+
+/// Fields of `devices::PCI_INFO`.
+pub mod pci {
+    /// bdf | vendor << 16 | device << 32 | GIC SPI of INTx << 48 (0 = no interrupt pin).
+    pub const FIELD_ID: u64 = 0;
+    /// class << 16 | subclass << 8 | programming interface.
+    pub const FIELD_CLASS: u64 = 1;
+    /// + k: bus address of memory BAR k (0 = none).
+    pub const FIELD_BAR: u64 = 2;
+    /// + k: size of BAR k in bytes.
+    pub const FIELD_BAR_LEN: u64 = 8;
+    pub const FIELDS: u64 = 16;
+}
+
+/// One PCI function, as `libos::pci_devices` assembles it from `PCI_INFO`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PciInfo {
+    /// device << 3 | function (bus 0).
+    pub bdf: u16,
+    pub vendor: u16,
+    pub device: u16,
+    pub irq: u16,
+    pub class: u32,
+    pub bar: [u64; 6],
+    pub bar_len: [u64; 6],
 }
 
 /// `control` codes of `ui` (on the stdin handle).
@@ -160,3 +284,11 @@ pub const UART: usize = 0x40_0001_0000;
 pub const RTC: usize = 0x40_0001_0000;
 /// Where `devices` maps the PL061 GPIO (power button).
 pub const GPIO: usize = 0x40_0002_0000;
+/// Servers only: the region `init::DMA_ALLOC` maps (one 2 MiB page: physically contiguous).
+pub const DMA: usize = 0x50_0000_0000;
+pub const DMA_SIZE: usize = 2 << 20;
+/// Servers only: device registers mapped by `init::MAP_PCI`, one BAR after another.
+pub const MMIO: usize = 0x51_0000_0000;
+/// Where `devices` maps bus 0 of the PCIe configuration space (ECAM, 1 MiB).
+pub const ECAM: usize = 0x40_0010_0000;
+pub const ECAM_SIZE: usize = 1 << 20;
