@@ -1,6 +1,7 @@
 //! ARM PL011 UART, for `ui`: interrupt-driven input, output through the TX FIFO.
 #![no_std]
 
+use core::cell::Cell;
 use core::ptr::{read_volatile, write_volatile};
 
 const DR: usize = 0x000;
@@ -12,6 +13,7 @@ const ICR: usize = 0x044;
 
 const FR_RXFE: u32 = 1 << 4;
 const FR_TXFF: u32 = 1 << 5;
+const FR_TXFE: u32 = 1 << 7;
 const LCR_FEN: u32 = 1 << 4;
 const LCR_WLEN8: u32 = 3 << 5;
 const CR_UARTEN: u32 = 1 << 0;
@@ -19,9 +21,13 @@ const CR_TXE: u32 = 1 << 8;
 const CR_RXE: u32 = 1 << 9;
 /// Receive (FIFO level) and receive timeout interrupts: together they report every byte.
 const RX_IRQS: u32 = (1 << 4) | (1 << 6);
+/// Bytes written since the TX FIFO was last seen empty, at most: the smallest PL011 FIFO.
+const TX_BURST: u32 = 16;
 
 pub struct Pl011 {
     base: usize,
+    /// Bytes written since the TX FIFO was last seen empty.
+    queued: Cell<u32>,
 }
 
 impl Pl011 {
@@ -29,7 +35,10 @@ impl Pl011 {
     /// `base` must map the UART's registers (device memory) for as long as the value lives,
     /// and nothing else may drive the UART meanwhile.
     pub unsafe fn new(base: usize) -> Pl011 {
-        Pl011 { base }
+        Pl011 {
+            base,
+            queued: Cell::new(0),
+        }
     }
 
     fn read(&self, reg: usize) -> u32 {
@@ -61,11 +70,22 @@ impl Pl011 {
 
     // shortcut: waits on a full TX FIFO instead of a TX interrupt + ring buffer; virtual UARTs
     // drain instantly. Switch to TXIM if a real slow UART appears.
+    // VirtualBox's PL011 never sets TXFF with FIFOs on and overwrites the oldest byte when the
+    // FIFO is full (DevPL011.cpp), which lost output while the host was busy. So no more than
+    // `TX_BURST` bytes go in before the FIFO is seen empty again.
     pub fn put(&self, b: u8) {
-        while self.read(FR) & FR_TXFF != 0 {
+        loop {
+            let fr = self.read(FR);
+            if fr & FR_TXFE != 0 {
+                self.queued.set(0);
+            }
+            if fr & FR_TXFF == 0 && self.queued.get() < TX_BURST {
+                break;
+            }
             core::hint::spin_loop();
         }
         self.write(DR, b as u32);
+        self.queued.set(self.queued.get() + 1);
     }
 
     /// The next received byte, if any.

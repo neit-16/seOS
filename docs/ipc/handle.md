@@ -6,7 +6,7 @@ earlier, ADR-9. Code: `crates/ipc` (encoding, host-tested and fuzzed), `crates/s
 
 - A **handle** is an open resource: a console stream now, later a file, pipe, socket or window.
 - On the client side a handle is an **endpoint cap with its own badge** (ADR-6). The server learns the client and the handle from the badge, which the kernel sets; it never trusts identity written in the message.
-- Badge layout: `client << 16 | handle`. `client` is the client's process index, which also selects its session region.
+- Badge layout: `uid << 32 | client << 16 | handle` (16 bits each; bit 62 marks faults, bit 63 notifications). `client` is the client's process index, which also selects its session region; `uid` is the caller's user id, set by `init` (ADR-23).
 - Every client has, per server, **one fixed shared memory region** (its session). `read`/`write` name an offset and a length in that region; data never travels in the IPC buffer.
 
 ## Requests

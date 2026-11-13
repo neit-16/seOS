@@ -56,6 +56,18 @@ pub struct Stat {
     pub kind: Kind,
     pub mtime: u32,
     pub links: u16,
+    pub uid: u32,
+    pub gid: u32,
+    /// Permission bits: rwx for owner, group and other, plus setuid, setgid, sticky (0o7777).
+    pub perm: u16,
+}
+
+/// The owner and permissions of a new file or directory.
+#[derive(Debug, Clone, Copy)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    pub perm: u16,
 }
 
 /// One directory entry, as `readdir` returns it.
@@ -80,6 +92,8 @@ struct Group {
 #[derive(Clone, Copy)]
 struct Inode {
     mode: u16,
+    uid: u16,
+    gid: u16,
     size: u64,
     mtime: u32,
     links: u16,
@@ -227,6 +241,8 @@ impl<B: Blocks> Ext2<B> {
         let d = &b[at..at + 128];
         let mut inode = Inode {
             mode: u16_at(d, 0),
+            uid: u16_at(d, 2),
+            gid: u16_at(d, 24),
             size: u32_at(d, 4) as u64,
             mtime: u32_at(d, 16),
             links: u16_at(d, 26),
@@ -247,6 +263,8 @@ impl<B: Blocks> Ext2<B> {
         let b = self.blocks.get(block)?;
         let d = &mut b[at..at + 128];
         put16(d, 0, inode.mode);
+        put16(d, 2, inode.uid);
+        put16(d, 24, inode.gid);
         put32(d, 4, inode.size as u32);
         put32(d, 16, inode.mtime);
         put16(d, 26, inode.links);
@@ -267,13 +285,15 @@ impl<B: Blocks> Ext2<B> {
         Ok(())
     }
 
-    /// A fresh inode, all other fields zero, in the group of `near`'s inode.
-    fn new_inode(&mut self, ino: u32, mode: u16, now: u32) -> Result<(), Error> {
+    /// A fresh inode of `kind` (`0x8000` file, `0x4000` directory), all other fields zero.
+    fn new_inode(&mut self, ino: u32, kind: u16, owner: Owner, now: u32) -> Result<(), Error> {
         let (block, at) = self.inode_at(ino)?;
         let size = self.inode_size;
         let b = self.blocks.get(block)?;
         b[at..at + size].fill(0);
-        put16(b, at, mode);
+        put16(b, at, kind | (owner.perm & 0o7777));
+        put16(b, at + 2, owner.uid as u16);
+        put16(b, at + 24, owner.gid as u16);
         put32(b, at + 8, now); // atime
         put32(b, at + 12, now); // ctime
         put32(b, at + 16, now); // mtime
@@ -289,7 +309,27 @@ impl<B: Blocks> Ext2<B> {
             kind: inode.kind(),
             mtime: inode.mtime,
             links: inode.links,
+            uid: inode.uid as u32,
+            gid: inode.gid as u32,
+            perm: inode.mode & 0o7777,
         })
+    }
+
+    /// Changes the permission bits and/or the owner (`chmod`, `chown`).
+    pub fn set_attr(
+        &mut self,
+        ino: u32,
+        perm: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        let mut inode = self.read_inode(ino)?;
+        if let Some(p) = perm {
+            inode.mode = (inode.mode & 0xf000) | (p & 0o7777);
+        }
+        if let Some((uid, gid)) = owner {
+            (inode.uid, inode.gid) = (uid as u16, gid as u16);
+        }
+        self.write_inode(ino, &inode)
     }
 
     // ---- allocation ----
@@ -740,13 +780,13 @@ impl<B: Blocks> Ext2<B> {
     }
 
     /// Creates an empty regular file `name` in `dir`; returns its inode.
-    pub fn create(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
+    pub fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
         self.check_dir(dir)?;
         if self.lookup(dir, name).is_ok() {
             return Err(Error::Exists);
         }
         let ino = self.alloc_inode(dir, false)?;
-        self.new_inode(ino, 0x81a4, now)?; // regular, rw-r--r--
+        self.new_inode(ino, 0x8000, owner, now)?;
         let mut inode = self.read_inode(ino)?;
         inode.links = 1;
         self.write_inode(ino, &inode)?;
@@ -754,13 +794,13 @@ impl<B: Blocks> Ext2<B> {
         Ok(ino)
     }
 
-    pub fn mkdir(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
+    pub fn mkdir(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
         self.check_dir(dir)?;
         if self.lookup(dir, name).is_ok() {
             return Err(Error::Exists);
         }
         let ino = self.alloc_inode(dir, true)?;
-        self.new_inode(ino, 0x41ed, now)?; // directory, rwxr-xr-x
+        self.new_inode(ino, 0x4000, owner, now)?;
         let mut inode = self.read_inode(ino)?;
         inode.links = 2;
         self.write_inode(ino, &inode)?;

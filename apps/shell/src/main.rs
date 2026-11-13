@@ -30,7 +30,8 @@ const BUILTINS: &[(&str, &str)] = &[
         "time",
         "run a command and print how long it took: time <command>",
     ),
-    ("exit", "leave the shell (it starts again)"),
+    ("exit", "leave the shell: back to the login screen"),
+    ("logout", "the same as exit"),
 ];
 
 /// `$?` after a program ended by Ctrl+C or a fault, as in other shells.
@@ -406,7 +407,9 @@ impl Shell {
                 print!("\x1b[2J\x1b[H");
                 0
             }
-            "exit" => libos::exit(args.first().and_then(|c| c.parse().ok()).unwrap_or(0)),
+            "exit" | "logout" => {
+                libos::exit(args.first().and_then(|c| c.parse().ok()).unwrap_or(0))
+            }
             _ => 127,
         }
     }
@@ -419,6 +422,7 @@ fn message(e: Error) -> &'static str {
         Error::IsDir => "is a directory",
         Error::NoSpace => "disk full",
         Error::NotExecutable => "not a valid program",
+        Error::NotPermitted => "permission denied",
         _ => "failed",
     }
 }
@@ -437,6 +441,10 @@ fn not_found(name: &str, e: Error) -> i64 {
         }
         Error::NotExecutable => {
             eprintln!("{name}: not a valid program");
+            126
+        }
+        Error::NotPermitted => {
+            eprintln!("{name}: permission denied");
             126
         }
         e => {

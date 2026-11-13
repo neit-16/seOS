@@ -6,7 +6,9 @@
 
 #![no_std]
 
+use core::sync::atomic::Ordering;
 pub use ipc::{Op, Request, Response, Status};
+
 use libos::abi;
 use libos::sys::{seL4_IPCBuffer, seL4_MessageInfo, seL4_Word};
 
@@ -23,6 +25,12 @@ pub enum Reply {
 /// Deferred replies: a slot per waiting caller (`CAP_REPLY_*`).
 pub struct Ctx {
     used: u32,
+    /// The client index waiting in each reply slot.
+    clients: [u64; abi::CAP_REPLY_COUNT],
+    /// The client whose request is being handled.
+    client: u64,
+    /// Where `init` reads who this server owes a reply, should it die.
+    waiting: Option<&'static abi::Waiting>,
 }
 
 const _: () = assert!(abi::CAP_REPLY_COUNT <= 32);
@@ -40,6 +48,10 @@ impl Ctx {
         let err = ipc_buffer().seL4_CNode_SaveCaller(cnode, slot, abi::CNODE_BITS as u8);
         (err == 0).then(|| {
             self.used |= 1 << i;
+            self.clients[i] = self.client;
+            if let Some(w) = self.waiting {
+                w.set(self.client, true);
+            }
             Token(i)
         })
     }
@@ -57,6 +69,15 @@ impl Ctx {
             None,
         );
         self.used &= !(1 << t.0);
+        if let Some(w) = self.waiting {
+            let client = self.clients[t.0];
+            // Another slot may hold a second call of the same client.
+            if !(0..abi::CAP_REPLY_COUNT)
+                .any(|i| self.used & (1 << i) != 0 && self.clients[i] == client)
+            {
+                w.set(client, false);
+            }
+        }
     }
 }
 
@@ -85,8 +106,19 @@ fn ipc_buffer() -> &'static mut seL4_IPCBuffer {
 
 /// Runs the server forever.
 pub fn run(handler: &mut impl Handler) -> ! {
+    run_owing(handler, None)
+}
+
+/// Runs the server forever, publishing in `waiting` the caller being handled and the callers
+/// owed a deferred reply: if the server dies, `init` ends those calls with `Closed`.
+pub fn run_owing(handler: &mut impl Handler, waiting: Option<&'static abi::Waiting>) -> ! {
     let ep = abi::CAP_SERVE as seL4_Word;
-    let mut ctx = Ctx { used: 0 };
+    let mut ctx = Ctx {
+        used: 0,
+        clients: [0; abi::CAP_REPLY_COUNT],
+        client: 0,
+        waiting,
+    };
     let ipc = ipc_buffer();
     let (mut info, mut badge) = ipc.seL4_Recv(ep, ());
     loop {
@@ -95,13 +127,22 @@ pub fn run(handler: &mut impl Handler) -> ! {
             None
         } else {
             let words = [ipc.msg[0], ipc.msg[1], ipc.msg[2]];
-            match Request::decode(info.get_label(), words) {
+            ctx.client = ipc::badge_client(badge);
+            let current = waiting.map(|w| &w.current);
+            if let Some(c) = current {
+                c.store(ctx.client + 1, Ordering::Release);
+            }
+            let reply = match Request::decode(info.get_label(), words) {
                 None => Some(Response::err(Status::BadRequest)),
                 Some(req) => match handler.request(&mut ctx, badge, req) {
                     Reply::Now(r) => Some(r),
                     Reply::Later => None,
                 },
+            };
+            if let Some(c) = current {
+                c.store(0, Ordering::Release);
             }
+            reply
         };
         (info, badge) = match reply {
             Some(r) => {

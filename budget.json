@@ -1,11 +1,11 @@
 {
-  "init_bytes": 317984,
-  "image_bytes": 594544,
-  "ram_used_bytes": 6858464,
-  "init_ram_bytes": 1667072,
-  "shell_bytes": 95008,
-  "core_bytes": 91672,
-  "bin_bytes": 276008,
-  "rust_loc": 10692,
-  "deps": 6
+  "init_bytes": 377568,
+  "image_bytes": 645744,
+  "ram_used_bytes": 7157504,
+  "init_ram_bytes": 1724416,
+  "shell_bytes": 95192,
+  "core_bytes": 102136,
+  "bin_bytes": 375189,
+  "rust_loc": 13049,
+  "deps": 9
 }

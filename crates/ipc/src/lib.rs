@@ -155,17 +155,28 @@ impl Response {
 }
 
 /// A session badge (ADR-6): the server looks this up, never trusting client-supplied identity.
-/// High bits name the client (PID), low bits the per-client handle table is the server's own.
-/// Here we only split the two fields the kernel can badge.
+/// Bits 0-15: the handle; 16-31: the client (its process index); 32-47: the client's user id,
+/// set by `init` when it starts the client. Bits 62 and 63 are `init`'s fault and
+/// notification marks.
 pub const BADGE_CLIENT_SHIFT: u64 = 16;
 pub const BADGE_HANDLE_MASK: u64 = (1 << BADGE_CLIENT_SHIFT) - 1;
+pub const BADGE_UID_SHIFT: u64 = 32;
 
 pub const fn badge(client: u64, handle: u64) -> u64 {
     (client << BADGE_CLIENT_SHIFT) | (handle & BADGE_HANDLE_MASK)
 }
 
+/// A badge that also carries the client's user id.
+pub const fn badge_with_uid(client: u64, handle: u64, uid: u64) -> u64 {
+    badge(client, handle) | (uid & 0xffff) << BADGE_UID_SHIFT
+}
+
 pub const fn badge_client(badge: u64) -> u64 {
-    badge >> BADGE_CLIENT_SHIFT
+    (badge >> BADGE_CLIENT_SHIFT) & 0xffff
+}
+
+pub const fn badge_uid(badge: u64) -> u64 {
+    (badge >> BADGE_UID_SHIFT) & 0xffff
 }
 
 pub const fn badge_handle(badge: u64) -> u64 {
@@ -217,6 +228,16 @@ mod tests {
     }
 
     #[test]
+    fn badge_carries_uid() {
+        let b = badge_with_uid(7, 3, 1000);
+        assert_eq!(
+            (badge_client(b), badge_handle(b), badge_uid(b)),
+            (7, 3, 1000)
+        );
+        assert_eq!(badge_uid(badge(7, 3)), 0);
+    }
+
+    #[test]
     fn badge_splits() {
         let b = badge(1005, 3);
         assert_eq!(badge_client(b), 1005);
@@ -241,8 +262,11 @@ mod tests {
                 assert_eq!(r.encode(), (label, words));
             }
             let _ = Response::decode(next(), [next()]).result();
-            let b = next();
-            assert_eq!(badge(badge_client(b), badge_handle(b)), b);
+            let b = next() & 0xffff_ffff_ffff; // client, handle, uid
+            assert_eq!(
+                badge_with_uid(badge_client(b), badge_handle(b), badge_uid(b)),
+                b
+            );
         }
     }
 

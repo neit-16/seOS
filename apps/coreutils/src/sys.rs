@@ -87,6 +87,7 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             1
         }
         "lspci" => lspci(),
+        "svc" => svc(args),
         _ => 127,
     }
 }
@@ -109,6 +110,62 @@ fn ps() -> i64 {
         println!("{:>6}  {state:<8} {:>5} KiB  {name}", p.pid, p.ram / 1024);
     }
     0
+}
+
+/// `svc list`, `svc restart <name>`.
+fn svc(args: &[&str]) -> i64 {
+    let mut list = [abi::ServiceInfo::default(); 8];
+    let n = match libos::services(&mut list) {
+        Ok(n) => n,
+        Err(e) => return fail("svc", "services", e),
+    };
+    fn name(s: &abi::ServiceInfo) -> &str {
+        let len = s.name.iter().position(|&b| b == 0).unwrap_or(16);
+        core::str::from_utf8(&s.name[..len]).unwrap_or("?")
+    }
+    match args {
+        ["list"] | [] => {
+            println!(
+                "{:<10} {:<10} {:>6} {:>8} {:>10}",
+                "SERVICE", "STATE", "PID", "RESTARTS", "MEMORY"
+            );
+            for s in &list[..n] {
+                let state = match s.state {
+                    0 => "running",
+                    1 => "restarting",
+                    2 => "stopped",
+                    _ => "-",
+                };
+                println!(
+                    "{:<10} {state:<10} {:>6} {:>8} {:>6} KiB",
+                    name(s),
+                    s.pid,
+                    s.restarts,
+                    s.memory_kib
+                );
+            }
+            0
+        }
+        ["restart", which] => match list[..n].iter().position(|s| name(s) == *which) {
+            // Restarting fs drops its cache: write it back first.
+            Some(i) => match libos::fs::sync().and_then(|()| libos::restart_service(i)) {
+                Ok(()) => {
+                    println!("{which} restarted");
+                    0
+                }
+                Err(libos::Error::NotPermitted) => {
+                    eprintln!("svc: permission denied (root only)");
+                    1
+                }
+                Err(e) => fail("svc", which, e),
+            },
+            None => {
+                eprintln!("svc: no such service: {which}");
+                1
+            }
+        },
+        _ => usage("svc list | svc restart <name>"),
+    }
 }
 
 fn lspci() -> i64 {

@@ -28,6 +28,7 @@ fn main(args: libos::Args) -> i64 {
             println!("fscrash: {:?}", fs.control(abi::fs::CRASH, 0));
             0
         }
+        "sectest" => sectest(args.get(1)),
         name => {
             eprintln!("bench: unknown program {name}");
             127
@@ -229,5 +230,112 @@ fn pipebench() -> i64 {
             eprintln!("pipebench: {e:?}");
             1
         }
+    }
+}
+
+/// Security tests, run by an ordinary user (`bob` in the demo): every
+/// attempt below must be refused, or the process killed by `init`.
+fn sectest(mode: Option<&str>) -> i64 {
+    use libos::{Command, Error, Handle, fs};
+    // Child modes: touch memory this process has no mapping for; init must kill it.
+    match mode {
+        Some("uart") => {
+            // SAFETY: none; this is where ui maps the PL011, not mapped here.
+            return unsafe { core::ptr::read_volatile(abi::UART as *const u32) } as i64;
+        }
+        Some("nvme") => {
+            // SAFETY: none; this is where fs maps the NVMe registers, not mapped here.
+            return unsafe { core::ptr::read_volatile(abi::MMIO as *const u32) } as i64;
+        }
+        _ => {}
+    }
+    let mut failed = 0;
+    let mut check = |what: &str, ok: bool| {
+        println!(
+            "sectest: {what}: {}",
+            if ok { "refused" } else { "ALLOWED" }
+        );
+        if !ok {
+            failed += 1;
+        }
+    };
+    let me = libos::ids();
+    check(
+        "act as root (this test must run as an ordinary user)",
+        me.uid != 0,
+    );
+    check(
+        "power the machine off",
+        libos::shutdown() == Error::NotPermitted,
+    );
+    check(
+        "restart a system service",
+        libos::restart_service(2) == Err(Error::NotPermitted),
+    );
+    let denied = |r: libos::Result<()>| r == Err(Error::NotPermitted);
+    check(
+        "read another user's private file",
+        denied(fs::read("/home/alice/secret.txt").map(drop)),
+    );
+    check("read /etc/users", denied(fs::read("/etc/users").map(drop)));
+    check(
+        "write a system program",
+        denied(fs::File::create("/bin/core").map(drop)),
+    );
+    check(
+        "chmod another user's file",
+        denied(fs::chmod("/home/alice/secret.txt", 0o666)),
+    );
+    check("chown a file", denied(fs::chown("/home/bob", 0, 0)));
+    // Forged requests: handle numbers of other clients' files. The badge says who we are, so
+    // fs only looks in our own table.
+    let fsh = Handle::from_slot(abi::CAP_FS);
+    let forged = (1..=256u64).all(|h| fsh.call(ipc::Op::Read, h, 0, 16) == Err(Error::BadHandle));
+    check("use other clients' handle numbers", forged);
+    let guessed =
+        (1..64u64).all(|t| fsh.control(abi::fs::REDEEM, t * 0x9e37_79b9) == Err(Error::NotFound));
+    check("redeem guessed handle tokens", guessed);
+    // Process control: another user's processes and root's identity.
+    let mut procs = [abi::ProcInfo::default(); 64];
+    let n = libos::ps(&mut procs).unwrap_or(0);
+    let root_programs: alloc::vec::Vec<u64> = procs[..n]
+        .iter()
+        .filter(|p| p.uid == 0 && p.state != abi::state::SERVER)
+        .map(|p| p.pid)
+        .collect();
+    check(
+        "kill a root program (login)",
+        !root_programs.is_empty() && root_programs.iter().all(|&pid| libos::kill(pid).is_err()),
+    );
+    check("kill a system server", libos::kill(1).is_err());
+    check(
+        "start a program as root",
+        Command::new("whoami").user(0, 0).spawn() == Err(Error::NotPermitted),
+    );
+    // Memory: device registers and data pages (W^X).
+    for (what, args) in [
+        ("read the UART's registers", &["uart"][..]),
+        ("read the disk's registers", &["nvme"][..]),
+    ] {
+        let killed = Command::new("sectest")
+            .args(args)
+            .focus(false)
+            .spawn()
+            .and_then(libos::wait)
+            == Ok(abi::init::KILLED);
+        check(what, killed);
+    }
+    let killed = Command::new("wx")
+        .focus(false)
+        .spawn()
+        .and_then(libos::wait)
+        == Ok(abi::init::KILLED);
+    check("execute a data page", killed);
+    if failed == 0 {
+        println!("SECURITY TESTS: PASS");
+        0
+    } else {
+        println!("SECURITY TESTS: FAIL ({failed})");
+        1
     }
 }

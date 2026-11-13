@@ -1,6 +1,6 @@
 # Process layout and the init contract
 
-earlier, extended (sessions, servers), earlier (`fs`, driver services) and earlier (programs from the disk, environment, standard streams). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
+earlier, extended (sessions, servers), earlier (`fs`, driver services), earlier (programs from the disk, environment, standard streams) and earlier (users, service manager, system log). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
 
 ## Address space
 
@@ -12,7 +12,7 @@ earlier, extended (sessions, servers), earlier (`fs`, driver services) and earli
 | `0x20_0002_0000` (`SHM_CONNECT`) | Session with the server given to `spawn(.., connect)`: 64 KiB | `RW` |
 | `0x20_0003_0000` (`SHM_FS`) | Session with `fs`: 64 KiB (paths, file data, directory records) | `RW` |
 | `0x30_0000_0000` (`SESSIONS`) | Servers only: client `i`'s session region at `SESSIONS + i * 64 KiB` | `RW` |
-| `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`, `GPIO`), `devices`' view of PCIe bus 0 (`ECAM`, 1 MiB), `fs`'s page shared with `init` (`FS_PAGE`) | `RW` / device |
+| `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`, `GPIO`), `devices`' view of PCIe bus 0 (`ECAM`, 1 MiB), `fs`'s page shared with `init` (`FS_PAGE`), `devices`' page shared with `init` (`DEV_PAGE`: `init`'s wake-up time, owed replies), the system log ring (`LOG`, 64 KiB, `fs`) | `RW` / device |
 | `0x50_0000_0000` (`DMA`) | Servers only: 2 MiB of physically contiguous RAM from `DMA_ALLOC` (`fs`: NVMe queues and the block cache) | `RW` |
 | `0x51_0000_0000` (`MMIO`) | Servers only: PCI device registers from `MAP_PCI`, one BAR after another | device |
 | `0x10_0000_0000` (`HEAP_BASE`) upward | Heap, grown by `GROW` requests, at most 1 GiB | `RW` |
@@ -33,22 +33,28 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | 1 `CAP_INIT` | Handle to `init` (process services), badge = process index |
 | 2 `CAP_FAULT` | `init`'s endpoint with `FAULT_BADGE` set: the thread's fault endpoint, so `init` tells faults from requests |
 | 3, 4, 5 | stdin, stdout, stderr: handles to `ui` (handles 0, 1, 2) |
-| 6 `CAP_DEVICES` | Handle to `devices` (time) |
+| 6 `CAP_DEVICES` | Handle to `devices` (time, randomness) |
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
 | 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
 | 9 `CAP_FS` | Handle to `fs` (files, docs/ipc/fs.md) |
-| 16-21 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), `IRQControl` (`devices`), send cap to the bound notification (`devices` for timer wake-ups; `fs` waits on it for disk completions), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`) |
+| 16-22 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), `IRQControl` (`devices`), send cap to the bound notification (`devices` for timer wake-ups; `fs` waits on it for disk completions), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer) |
 | 32-63 | Servers only: saved reply caps of deferred requests |
 
 Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.
 
+## Identity
+
+Every process has a user id, a group id and a real user id, kept by `init` and inherited by its children. `init` puts the uid in bits 32-47 of the badge of every server handle it mints (`ipc::badge_with_uid`), so `fs` and `devices` read the caller's identity from the badge and never from the message (ADR-6). Only a process with uid 0 may give a child another identity (`SpawnHeader::uid`, `gid`). The only way to become root is `/bin/login` (also `sudo`, `passwd`, `useradd`, `userdel`): `init` starts an image whose SHA-256 matches the `login` built with this system as uid 0, with the caller's uid as real uid (ADR-23).
+
 ## Requests to init
 
-Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXEC_BUFFER` (fresh memory at `EXEC` for a program's image), `SPAWN` (from that image; a `SpawnHeader` and the new `ARGS` strings in the session page; `focus` gives it the console), `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the shell). For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; one holder per line), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (`init` signals `fs`, which syncs the disk and powers off); from `fs`: `SHELL_IMAGE` (the image in its `EXEC` buffer is `/bin/shell`; `init` keeps a copy). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
+Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXEC_BUFFER` (fresh memory at `EXEC` for a program's image), `SPAWN` (from that image; a `SpawnHeader` and the new `ARGS` strings in the session page; `focus` gives it the console), `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the leader), `GETUID` (`abi::ids`: uid, gid, real uid), `SVC_LIST` (`abi::ServiceInfo` records), `SVC_RESTART` (root only). `KILL` works on the caller's own processes, or any for root. For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; one holder per line), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (`init` signals `fs`, which syncs the disk and powers off); from `fs`: `LEADER_IMAGE` (the image in its `EXEC` buffer is `/bin/login`, checked against its built-in digest; `init` keeps a copy) and `SERVICES` (the text of `/etc/services`). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
 
-## Server crashes
+## Server crashes (service manager)
 
-`init` starts `fs` again when it ends (at most 5 times), gives every running program a handle to the new `fs` and shares their existing session frames with it. Requests queued on the dead endpoint are re-sent by the kernel to the new one. The request `fs` was handling when it died would wait forever (without MCS the reply cap dies with the server): `fs` keeps that client in `FsPage::current`, and `init` rewrites the client's registers so the call returns `Closed`. When a program ends, `init` sets its bit in `FsPage::ended` and signals `fs`, which closes that client's handles before another process can reuse the index.
+`init`'s service manager (`servers/init/src/services.rs`, the built-in `services.conf`) starts `ui`, `devices`, `fs` and `login` again when they end: at once for the first crash, then after 100, 400, 1600 ms; the 5th crash within a minute stops the service and logs it. A logout is not a crash: `login` starts again at once. The backoff timer is `devices`: `init` writes the deadline in `DevPage::init_deadline` and signals it; `devices` signals `init`'s own notification (bound to `init`'s thread, so the wake-up arrives on its endpoint). IRQ handler caps are created once, owned by `init`, and bound to each new instance; IRQControl and the SMC cap move back from `devices` before it is freed, and the kernel's shared timer is cancelled.
+
+A new instance gets the old one's place: every running program gets a handle to the new server, and its existing session frames are shared with it (`ui`: console sessions; `devices`: handles only; `fs`: file sessions). Requests queued on the dead endpoint are re-sent by the kernel to the new one. Calls the server was handling or had deferred would wait forever (without MCS the reply caps die with the server): every server publishes them (`abi::Waiting` in `UiPage`, `DevPage`, `FsPage`, maintained by `crates/server`), and `init` rewrites those clients' registers so their calls return `Closed`. When a program ends, `init` sets its bit in `FsPage::ended` and signals `fs`, which closes that client's handles before another process can reuse the index.
 
 `init`'s own stack is 128 KiB with no guard page; the process table lives on its heap (an overflow silently overwrote `init`'s console state).
 
@@ -66,6 +72,6 @@ Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXE
 
 ## Programs
 
-Programs are files in `/bin` (ADR-22): `core` (coreutils and `edit`), `demo`, `bench`, the shell, and `#!` stubs (ADR-11). The caller's `libos` reads the image into its `EXEC` buffer and `init` builds the process from it. `init` embeds only `ui`, `devices` and `fs`, plus, in test builds, `apps/demo` for the self-tests that run before the disk is mounted. `fs` hands `init` the shell's image after mounting; `init` starts the shell and starts it again whenever it ends. Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.
+Programs are files in `/bin` (ADR-22): `core` (coreutils and `edit`), `demo`, `bench`, the shell, and `#!` stubs (ADR-11). The caller's `libos` reads the image into its `EXEC` buffer and `init` builds the process from it. `init` embeds only `ui`, `devices` and `fs`, plus, in test builds, `apps/demo` for the self-tests that run before the disk is mounted. `fs` hands `init` the image of `/bin/login` after mounting; `init` starts it (the console's leader) and starts it again whenever it ends. `login` starts the user's shell. Each process gets its own copy of the image pages; sharing read-only pages between processes is possible later if RAM requires it.
 
 `init` tells `ui` and `fs` when a process ends (bits in `UiPage::ended` and `FsPage::ended`): `ui` drops its raw mode and pending read, `fs` closes its handles and the tokens it shared, so a process reusing the index starts clean.

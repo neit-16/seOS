@@ -63,6 +63,24 @@ pub fn vars() -> impl Iterator<Item = (&'static str, &'static str)> {
     strings(ENV.get()).filter_map(|kv| kv.split_once('='))
 }
 
+/// Who this program runs as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ids {
+    pub uid: u32,
+    pub gid: u32,
+    /// The user who started it: differs from `uid` in a privileged program (`sudo`).
+    pub real_uid: u32,
+}
+
+pub fn ids() -> Ids {
+    let v = init().control(abi::init::GETUID, 0).unwrap_or(u64::MAX);
+    Ids {
+        uid: (v & 0xffff) as u32,
+        gid: (v >> 16 & 0xffff) as u32,
+        real_uid: (v >> 32 & 0xffff) as u32,
+    }
+}
+
 /// The value of environment variable `name`.
 pub fn var(name: &str) -> Option<&'static str> {
     vars().find(|&(k, _)| k == name).map(|(_, v)| v)
@@ -129,6 +147,7 @@ pub struct Command {
     cwd: Option<String>,
     stdio: [Stdio; 3],
     focus: bool,
+    ids: (u32, u32),
 }
 
 impl Command {
@@ -140,7 +159,15 @@ impl Command {
             cwd: None,
             stdio: [Stdio::Inherit; 3],
             focus: true,
+            ids: (u32::MAX, u32::MAX),
         }
+    }
+
+    /// Runs the program as user `uid` with primary group `gid` (only a root process may: `login`,
+    /// `sudo`). Default: this program's.
+    pub fn user(&mut self, uid: u32, gid: u32) -> &mut Command {
+        self.ids = (uid, gid);
+        self
     }
 
     pub fn arg(&mut self, a: &str) -> &mut Command {
@@ -238,6 +265,8 @@ impl Command {
             let header = abi::SpawnHeader {
                 strings: text.len() as u32,
                 focus: self.focus as u32,
+                uid: self.ids.0,
+                gid: self.ids.1,
             };
             // SAFETY: plain repr(C) data into the session page, unaligned write.
             unsafe { (shm.as_mut_ptr() as *mut abi::SpawnHeader).write_unaligned(header) };
@@ -285,7 +314,13 @@ fn which_in(program: &str, path: &str) -> Result<String> {
 /// result must be an ELF file. Returns its length.
 fn load(path: &str) -> Result<usize> {
     let mut head = [0u8; 128];
-    let n = fs::File::open(path)?.read(&mut head)?;
+    let mut f = fs::File::open(path)?;
+    // shortcut: any execute bit will do (as for root on other systems), checked here in the
+    // caller: whoever can read a program can run its code anyway; fs enforces the read right.
+    if f.metadata()?.perm & 0o111 == 0 {
+        return Err(Error::NotPermitted);
+    }
+    let n = f.read(&mut head)?;
     let mut file = String::from(path);
     if head[..n].starts_with(b"#!") {
         let line = head[2..n].split(|&b| b == b'\n').next().unwrap_or(&[]);

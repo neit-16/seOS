@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "xtask"]
 
@@ -11,6 +11,10 @@ sel4-sys = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
 dlmalloc = { version = "0.2.14", default-features = false }
 log = { version = "0.4.35", default-features = false }
 fdt = "0.1.5"
+# password hashing (login), image check (init), entropy mixing and CSPRNG (devices).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11.1", default-features = false }
+rand_chacha = { version = "0.10.0", default-features = false }
 # Our own crates (not counted as dependencies).
 resource = { path = "crates/resource" }
 abi = { path = "crates/abi" }

@@ -11,6 +11,7 @@ mod edit;
 mod files;
 mod sys;
 mod text;
+mod users;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,10 +57,11 @@ fn main(args: libos::Args) -> i64 {
         return 0;
     }
     match name {
-        "cat" | "cp" | "df" | "ls" | "mkdir" | "mv" | "rm" | "touch" | "find" => {
+        "cat" | "logs" | "cp" | "df" | "ls" | "mkdir" | "mv" | "rm" | "touch" | "find" => {
             files::run(name, rest)
         }
         "grep" | "head" | "tail" | "wc" | "sort" | "uniq" => text::run(name, rest),
+        "chmod" | "chown" | "id" | "whoami" => users::run(name, rest),
         "edit" => edit::run(rest),
         _ => sys::run(name, rest),
     }
@@ -74,7 +76,7 @@ fn message(e: Error) -> &'static str {
         Error::NotEmpty => "directory not empty",
         Error::NoSpace => "disk full",
         Error::TooLarge => "too large",
-        Error::NotPermitted => "not permitted",
+        Error::NotPermitted => "permission denied",
         Error::NotExecutable => "not a valid program",
         Error::NoMemory => "out of memory",
         _ => "failed",

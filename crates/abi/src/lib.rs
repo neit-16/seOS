@@ -85,6 +85,44 @@ pub const NOTIFY_TIMER: u64 = 4;
 pub const NOTIFY_CLIENTS: u64 = 8;
 /// `fs` only: the power button was pressed: sync, then `devices::SHUTDOWN`.
 pub const NOTIFY_POWER: u64 = 16;
+/// `devices` only: `init` set a new `DevPage::init_deadline`.
+pub const NOTIFY_INIT_TIMER: u64 = 32;
+/// A send cap to `init`'s own notification (`devices` only), signalled at `init_deadline`.
+pub const CAP_INIT_ALARM: usize = 22;
+
+/// Clients a server owes a reply, so that `init` can end those calls with `Closed` if the
+/// server dies (without MCS the reply caps die with it): bit `i` for process `i`.
+#[repr(C)]
+pub struct Waiting {
+    pub current: core::sync::atomic::AtomicU64,
+    pub deferred: [core::sync::atomic::AtomicU64; 4],
+}
+
+impl Waiting {
+    /// Marks (or clears) client `i` as owed a deferred reply.
+    pub fn set(&self, client: u64, owed: bool) {
+        let (word, bit) = (
+            &self.deferred[(client / 64) as usize % 4],
+            1 << (client % 64),
+        );
+        if owed {
+            word.fetch_or(bit, core::sync::atomic::Ordering::Release);
+        } else {
+            word.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Page shared by `init` and `devices`: `init`'s wake-up time (the service
+/// manager's restart backoff; ticks of `CNTVCT`, `u64::MAX` = none) and who `devices` owes.
+#[repr(C)]
+pub struct DevPage {
+    pub init_deadline: core::sync::atomic::AtomicU64,
+    pub waiting: Waiting,
+}
+
+/// Where `devices` maps its `DevPage`.
+pub const DEV_PAGE: usize = 0x40_0004_0000;
 
 /// The start of the session page of `init::SPAWN`.
 #[repr(C)]
@@ -94,6 +132,16 @@ pub struct SpawnHeader {
     pub strings: u32,
     /// 1: the new process gets the console's input (it becomes the foreground).
     pub focus: u32,
+    /// The new process's user and group ids; `u32::MAX`: the caller's. Only a root process
+    /// may give another (`login`, `sudo`).
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// `init::GETUID`'s reply: uid | gid << 16 | real uid << 32 (the real uid differs from the uid
+/// in a privileged program started by another user, such as `sudo`).
+pub const fn ids(uid: u32, gid: u32, real_uid: u32) -> u64 {
+    (uid as u64 & 0xffff) | (gid as u64 & 0xffff) << 16 | (real_uid as u64 & 0xffff) << 32
 }
 
 /// `control` codes of `init` (the `handle` word of the request).
@@ -118,9 +166,18 @@ pub mod init {
     /// `offset` = bytes (at most `EXEC_MAX`): fresh memory mapped at `EXEC` in the caller, for
     /// the image of the next `SPAWN`. Replaces a previous buffer.
     pub const EXEC_BUFFER: u64 = 9;
-    /// From `fs` only: the image in its `EXEC` buffer is the shell (`/bin/shell`). `init` keeps a
-    /// copy and starts the shell from it, again whenever the shell ends.
-    pub const SHELL_IMAGE: u64 = 15;
+    /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
+    pub const GETUID: u64 = 16;
+    /// The system services as `ServiceInfo` records in the session page; reply: how many.
+    pub const SVC_LIST: u64 = 17;
+    /// Root only: `offset` = a service's index in `SVC_LIST`: ends it and starts it again.
+    pub const SVC_RESTART: u64 = 18;
+    /// From `fs` only: the text of `/etc/services` (`len` bytes) in its session page.
+    pub const SERVICES: u64 = 19;
+    /// From `fs` only: the image in its `EXEC` buffer is `/bin/login`, the console's leader
+    /// (the shell before). `init` checks it is the login built with this system (its
+    /// SHA-256), keeps a copy and starts it, again whenever it ends.
+    pub const LEADER_IMAGE: u64 = 15;
     /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
     /// caller at the next free place of its `MMIO` window. Reply: the address.
     pub const MAP_PCI: u64 = 11;
@@ -152,6 +209,10 @@ pub mod devices {
     /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`).
     /// Replies at once; `fs` uses it to write cached data back within a second.
     pub const ALARM: u64 = 7;
+    /// Reply: 8 random bytes (salts, tokens).
+    pub const RANDOM: u64 = 8;
+    /// `offset` = 8 bytes of entropy to mix in (`fs` sends the seed it keeps on the disk).
+    pub const ADD_ENTROPY: u64 = 9;
     /// Reply: number of PCI functions found on bus 0.
     pub const PCI_COUNT: u64 = 5;
     /// `offset` = index * `pci::FIELDS` + field. Reply: that field of PCI function `index`.
@@ -204,9 +265,14 @@ pub mod fs {
 
     pub const KIND_FILE: u8 = 1;
     pub const KIND_DIR: u8 = 2;
-    /// Directory records `read` returns: size u64, mtime u32, kind u8, name length u8, 2 bytes
-    /// of padding, then the name; each record padded to 8 bytes.
-    pub const DIRENT_HEADER: usize = 16;
+    /// Directory records `read` returns: size u64, mtime u32, kind u8, name length u8,
+    /// permission bits u16, uid u16, gid u16, 4 bytes of padding, then the name; each record
+    /// padded to 8 bytes.
+    pub const DIRENT_HEADER: usize = 24;
+    /// `offset` = permission bits; path at session offset 0, `len` bytes. Owner or root only.
+    pub const CHMOD: u64 = 14;
+    /// `offset` = uid | gid << 32; path at session offset 0, `len` bytes. Root only.
+    pub const CHOWN: u64 = 15;
 }
 
 /// `stat`/`STAT_PATH`'s answer.
@@ -217,6 +283,10 @@ pub struct FileStat {
     /// Seconds since the Unix epoch.
     pub mtime: u64,
     pub kind: u8,
+    /// Permission bits (0o7777).
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// `STATFS`'s answer, in bytes.
@@ -234,8 +304,24 @@ pub struct FsStat {
 #[repr(C)]
 pub struct FsPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
-    pub current: core::sync::atomic::AtomicU64,
+    /// Who `fs` owes a reply: the request in progress, clients waiting on a pipe.
+    pub waiting: Waiting,
 }
+
+/// `init`'s system log: a fixed 64 KiB ring that `init` appends its log records to
+/// and `fs` drains, a batch at a time, into `/var/log/system.log` (signalled with `NOTIFY_LOG`).
+/// The counters only grow; a byte's place is `counter % LOG_RING`.
+#[repr(C)]
+pub struct LogRing {
+    pub head: core::sync::atomic::AtomicU64,
+    pub tail: core::sync::atomic::AtomicU64,
+    pub data: [u8; LOG_RING],
+}
+
+pub const LOG_PAGES: usize = 16;
+pub const LOG_RING: usize = LOG_PAGES * PAGE - 16;
+/// Where `fs` maps the `LogRing`.
+pub const LOG: usize = 0x40_0005_0000;
 
 /// Where `fs` maps its `FsPage`.
 pub const FS_PAGE: usize = 0x40_0003_0000;
@@ -284,6 +370,7 @@ pub struct ProcInfo {
     pub ram: u64,
     pub state: u8,
     pub name: [u8; 16],
+    pub uid: u32,
 }
 
 pub mod state {
@@ -292,6 +379,19 @@ pub mod state {
     pub const WAITING: u8 = 1;
     /// A system server.
     pub const SERVER: u8 = 2;
+}
+
+/// One system service in `init::SVC_LIST`'s answer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServiceInfo {
+    pub name: [u8; 16],
+    /// 0 running, 1 waiting to restart, 2 stopped (too many crashes), 3 not started.
+    pub state: u8,
+    pub restarts: u32,
+    pub pid: u64,
+    /// Its memory budget, in KiB.
+    pub memory_kib: u32,
 }
 
 /// `init::MEMINFO`'s answer, in bytes.
@@ -313,10 +413,14 @@ pub struct UiPage {
     pub tail: core::sync::atomic::AtomicU32,
     pub _pad: u32,
     pub ended: [core::sync::atomic::AtomicU64; 4],
+    /// Clients `ui` owes a reply: the one being served and the waiting reader.
+    pub waiting: Waiting,
+    /// Clients in raw mode (bit `i`: process `i`); here, so it survives a restart of `ui`.
+    pub raw: [core::sync::atomic::AtomicU64; 4],
     pub ring: [u8; UI_RING],
 }
 
-pub const UI_RING: usize = PAGE - 48;
+pub const UI_RING: usize = PAGE - 48 - 40 - 32;
 /// Where the `UiPage` is mapped in `ui`.
 pub const UI_PAGE: usize = 0x40_0000_0000;
 /// Where `ui` maps the PL011's registers.

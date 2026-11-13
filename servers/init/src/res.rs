@@ -3,7 +3,6 @@
 use core::cell::RefCell;
 
 use resource::{Allocator, Error, Meta, Owner, Slot};
-#[cfg(feature = "selftest")]
 use sel4::init_thread::slot::IRQ_CONTROL;
 
 use crate::kernel::{Sel4, abs, err};
@@ -82,7 +81,6 @@ pub fn irq(irq: usize, edge: bool) -> Result<Slot, Error> {
 
 /// Registers `ntfn` to be signalled when `CNTVCT` reaches `deadline` (patch 5, ADR-17);
 /// `u64::MAX` cancels. One shared deadline for the whole system: `devices` owns it.
-#[cfg(feature = "selftest")]
 pub fn set_timeout(deadline: u64, ntfn: Slot) -> Result<(), Error> {
     let irq_control = IRQ_CONTROL.cptr().bits();
     let ntfn = crate::kernel::cptr(ntfn).bits();

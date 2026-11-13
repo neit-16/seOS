@@ -1,0 +1,46 @@
+# System services and the system log
+
+seOS runs four system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files) and `login` (the login screen). `init` starts them in that order and starts them again when they end.
+
+## If a service crashes
+
+It starts again at once. If it crashes again, the next start waits 100 ms, then 400 ms, then 1.6 s. The 5th crash within one minute stops it for good (until the next boot), and the log says so. Programs that were waiting for the service get an error (`Closed`) instead of hanging; their open files and console keep working with the new instance. Leaving a session (`exit`) is not a crash: the login screen comes back at once.
+
+## `svc`
+
+| Command | Does |
+|---|---|
+| `svc list` | Each service: state (`running`, `restarting`, `stopped`), process id, how many times it was restarted, memory budget |
+| `svc restart <name>` | Root only: stop the service and start it again. For `fs`, cached data is written to the disk first |
+
+```
+/root> svc list
+SERVICE    STATE         PID RESTARTS     MEMORY
+ui         running         1        0   2048 KiB
+devices    running         2        0   2048 KiB
+fs         running        12        0   6144 KiB
+login      running        40        0  16384 KiB
+```
+
+## `/etc/services`
+
+The services and their settings are built into the system (they start before there is a file system). A file `/etc/services` can change two settings per service, read when the disk is mounted:
+
+```
+[fs]
+restart = always     # always | never
+memory = 8192        # budget in KiB, 512 to 65536
+```
+
+Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory change applies when the service next starts.
+
+## The system log
+
+`logs` prints `/var/log/system.log` (and the previous file, `system.log.1`, before it). Root and members of the `admin` group can read it. It holds `init`'s messages (service starts and crashes, programs killed after a fault), logins, failed logins and `sudo` use, each line starting with the time since boot:
+
+```
+[     8.913] INFO init::process: svc: restarting fs (asked by pid 1125)
+[     9.402] NOTICE login: failed for "nobody"
+```
+
+Records wait in a 64 KiB memory buffer and are written to the file in batches. At 1 MB the file is renamed `system.log.1` (the older one is dropped), so the log never takes more than about 2 MB.

@@ -1,0 +1,44 @@
+# Capability model
+
+Who holds which capability, and why. Slot numbers are in `crates/abi`; how `init` builds each process is in `docs/architecture/process-layout.md`.
+
+## Principles
+
+- A program gets **endpoints to the servers it may use** and nothing else: no device frames, no IRQ handlers, no untyped memory, no IRQControl. It asks `init` for memory (`GROW`) and processes (`SPAWN`).
+- **Identity is in the badge** the kernel delivers with each call (ADR-6): client index and uid (ADR-23). Servers never trust identity written in a message.
+- **Every object is charged to its process's owner** in `init`'s allocator; ending the process frees everything it had (`docs/architecture/resource.md`).
+- **W^X**: no page is both writable and executable; pages without execute right are mapped `ExecuteNever`.
+
+## Who holds what
+
+| Holder | Capabilities | Why |
+|---|---|---|
+| `init` (root task) | All untyped memory, IRQControl (while `devices` is not running), the SMC cap (idem), every IRQ handler (created once at boot), its own notification, the pages it shares with `ui`, `devices`, `fs`, the log ring | It builds and frees every process (ADR-2, ADR-3) and restarts the services, so it must keep what a new instance needs |
+| Program (any user) | `CAP_INIT` (badge: its index), `CAP_FAULT`, stdin/stdout/stderr to `ui`, `CAP_DEVICES`, `CAP_FS` (badges: index + uid), its own endpoint `CAP_SERVE`, `CAP_CONNECT` if started with a connection | Process services, console, time and randomness, files |
+| `ui` | The PL011's frame, the UART IRQ handler, its notification, the `UiPage` (log ring, foreground, owed calls), each client's console session | Console driver |
+| `devices` | RTC and GPIO frames, the GPIO IRQ handler, PCIe bus 0 configuration space (`ECAM`), **IRQControl** and the **SMC cap** (moved, not copied: they cannot be copied), send caps to `fs`'s and `init`'s notifications, the `DevPage` | Time, the shared kernel timer (patch 5), power off/reset (PSCI, patch 6), the power button, PCI discovery, the service manager's timer |
+| `fs` | `CAP_DEVICES`, the NVMe controller's BAR frames (`MAP_PCI`), its INTx IRQ handler (`PCI_IRQ`), 2 MiB of DMA memory (`DMA_ALLOC`), the `FsPage`, the log ring | Disk driver, file system, pipes, system log |
+| `login` (privileged image) | The same caps as any program; runs as uid 0 | The only way to change identity (ADR-23) |
+
+`devices` gives IRQControl and the SMC cap back to `init` before it is freed, so a new `devices` can get them.
+
+## What a program cannot do
+
+`sectest` (in `/bin/bench`, run by `bob` in the demo) checks each of these; each must be refused.
+
+| Attempt | What stops it |
+|---|---|
+| Act as root, start a program as root | uid comes from `init`; only uid 0 may choose another (`SPAWN`) |
+| Read another user's private file, `/etc/users`; write `/bin`; `chmod`/`chown` someone else's file | `fs` checks permissions with the uid from the badge |
+| Use other clients' handle numbers, guess handle tokens | Handles are per client (badge); tokens are random 64-bit values from `devices` |
+| Kill `login` or a system server | `KILL` only for the caller's own processes (or root) |
+| Power off, restart a service | `devices` and `init` refuse callers whose uid is not 0 |
+| Read the UART's or the disk's registers | No mapping: the access faults and `init` kills the program |
+| Execute a data page | `ExecuteNever`: instruction fetch fault, killed |
+
+## Trusted parts
+
+- The seL4 kernel, with the six patches listed in ADR-17 and ADR-20.
+- `init` (all memory, all processes).
+- **Drivers that use DMA (`fs` with NVMe; later `net`, `ui`'s USB).** Without an IOMMU (VirtualBox ARM offers none) a device can read and write any physical memory, so the driver that programs it can too. Capability isolation does not cover device DMA. See `known-limits.md`.
+- `fs` for file permissions, `login` for passwords.

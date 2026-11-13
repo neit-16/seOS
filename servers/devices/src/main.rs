@@ -7,6 +7,9 @@
 #![no_main]
 
 mod pci;
+mod random;
+
+use core::sync::atomic::Ordering;
 
 use abi::{NOTIFY_IRQ, NOTIFY_TIMER};
 use libos::sys::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
@@ -21,11 +24,27 @@ struct Devices {
     power_pin: Option<u32>,
     /// PCI functions on bus 0, if the DTB has a PCIe host bridge.
     pci: Option<pci::Pci>,
+    random: random::Random,
     hz: u64,
     boot_ticks: u64,
     boot_wall: u64,
-    /// Deadlines: a caller waiting in `SLEEP` (`Some`), or an `ALARM` for `fs` (`None`).
-    sleepers: [Option<(u64, Option<Token>)>; SLEEPERS],
+    /// Deadlines and who to wake.
+    sleepers: [Option<(u64, Wake)>; SLEEPERS],
+}
+
+#[derive(Clone, Copy)]
+enum Wake {
+    /// A caller waiting in `SLEEP`.
+    Caller(Token),
+    /// `fs` (`ALARM`).
+    Fs,
+    /// `init`'s restart timer (`DevPage::init_deadline`).
+    Init,
+}
+
+fn dev_page() -> &'static abi::DevPage {
+    // SAFETY: init maps the DevPage at DEV_PAGE before starting devices; its fields are atomics.
+    unsafe { &*(abi::DEV_PAGE as *const abi::DevPage) }
 }
 
 fn ipc() -> &'static mut seL4_IPCBuffer {
@@ -96,7 +115,18 @@ impl Devices {
 }
 
 impl Handler for Devices {
-    fn request(&mut self, ctx: &mut Ctx, _badge: u64, req: Request) -> Reply {
+    fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        // Power, fs's alarm and entropy input: system processes and root only.
+        let privileged = matches!(
+            req.handle,
+            abi::devices::SHUTDOWN
+                | abi::devices::REBOOT
+                | abi::devices::ALARM
+                | abi::devices::ADD_ENTROPY
+        );
+        if req.op == Op::Control && privileged && ipc::badge_uid(badge) != 0 {
+            return Reply::Now(Response::err(Status::NotPermitted));
+        }
         match (req.op, req.handle) {
             (Op::Control, abi::devices::SLEEP) => {
                 let delta = (req.offset as u128 * self.hz as u128 / 1_000_000) as u64;
@@ -108,7 +138,7 @@ impl Handler for Devices {
                 else {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 };
-                self.sleepers[free] = Some((ticks() + delta, Some(token)));
+                self.sleepers[free] = Some((ticks() + delta, Wake::Caller(token)));
                 self.rearm();
                 Reply::Later
             }
@@ -117,7 +147,7 @@ impl Handler for Devices {
                 let Some(free) = self.sleepers.iter().position(Option::is_none) else {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 };
-                self.sleepers[free] = Some((ticks() + delta.max(1), None));
+                self.sleepers[free] = Some((ticks() + delta.max(1), Wake::Fs));
                 self.rearm();
                 Reply::Now(Response::ok(0))
             }
@@ -128,6 +158,11 @@ impl Handler for Devices {
             (Op::Control, abi::devices::REBOOT) => {
                 psci(PSCI_SYSTEM_RESET);
                 Reply::Now(Response::err(Status::NotPermitted))
+            }
+            (Op::Control, abi::devices::RANDOM) => Reply::Now(Response::ok(self.random.next())),
+            (Op::Control, abi::devices::ADD_ENTROPY) => {
+                self.random.add(req.offset);
+                Reply::Now(Response::ok(0))
             }
             (Op::Control, abi::devices::PCI_COUNT) => Reply::Now(Response::ok(
                 self.pci.as_ref().map_or(0, |p| p.count as u64),
@@ -162,6 +197,20 @@ impl Handler for Devices {
                 }
             }
         }
+        if bits & abi::NOTIFY_INIT_TIMER != 0 {
+            // init's restart timer: one entry, replaced by the latest deadline.
+            let deadline = dev_page().init_deadline.load(Ordering::Acquire);
+            self.sleepers
+                .iter_mut()
+                .filter(|s| matches!(s, Some((_, Wake::Init))))
+                .for_each(|s| *s = None);
+            if deadline != u64::MAX
+                && let Some(free) = self.sleepers.iter().position(Option::is_none)
+            {
+                self.sleepers[free] = Some((deadline, Wake::Init));
+            }
+            self.rearm();
+        }
         if bits & NOTIFY_TIMER == 0 {
             return;
         }
@@ -171,8 +220,9 @@ impl Handler for Devices {
                 && deadline <= now
             {
                 match token {
-                    Some(token) => ctx.respond(token, Response::ok(0)),
-                    None => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
+                    Wake::Caller(token) => ctx.respond(token, Response::ok(0)),
+                    Wake::Fs => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
+                    Wake::Init => ipc().seL4_Signal(abi::CAP_INIT_ALARM as seL4_Word),
                 }
                 *s = None;
             }
@@ -209,10 +259,11 @@ fn main(args: libos::Args) -> i64 {
     let mut devices = Devices {
         power_pin,
         pci,
+        random: random::Random::new(wall),
         hz,
         boot_ticks: ticks(),
         boot_wall: wall,
         sleepers: [None; SLEEPERS],
     };
-    server::run(&mut devices)
+    server::run_owing(&mut devices, Some(&dev_page().waiting))
 }

@@ -471,6 +471,8 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
         .env("FS_ELF", app_elf("fs"))
+        .env("LOGIN_SHA256", login_digest().0)
+        .env("LOGIN_LEN", login_digest().1.to_string())
         .args([
             subcommand,
             "-Zunstable-options",
@@ -484,6 +486,22 @@ fn cargo_sel4(subcommand: &str) -> Command {
             "-Zbuild-std-features=compiler-builtins-mem",
         ]);
     cmd
+}
+
+/// SHA-256 (hex) and length of the `login` binary: `init` runs exactly that image as root
+/// (ADR-23). Zeros when it is not built yet (`check` before `build`).
+fn login_digest() -> (String, usize) {
+    use sha2::{Digest, Sha256};
+    match fs::read(app_elf("login")) {
+        Ok(elf) => {
+            let hash: String = Sha256::digest(&elf)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            (hash, elf.len())
+        }
+        Err(_) => ("0".repeat(64), 0),
+    }
 }
 
 /// `cargo <subcommand>` for the programs `init` starts (always release: they are embedded).
@@ -508,6 +526,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "sample",
             "-p",
             "bench",
+            "-p",
+            "login",
         ])
         .args([
             "--release",
@@ -806,7 +826,20 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect("PROCESS TESTS: PASS"),
         Step::Expect("INIT READY"),
         Step::Expect("METRIC prompt_us="),
-        Step::Expect("> "),
+        // the first login of root must choose a new password.
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root\r"),
+        Step::Expect("You must choose a new password."),
+        Step::Expect("New password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("Password changed."),
+        Step::Expect("/root> "),
+        Step::Send("cd /\r"),
+        Step::Expect("/> "),
         // built-ins, programs, Ctrl+C, completion, history, `$?`.
         Step::Send("help\r"),
         Step::Expect("Programs in /bin"),
@@ -820,6 +853,8 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect("> "),
         Step::Send("echo status $?\r"),
         Step::Expect("status 130"),
+        // Keys typed before the shell's prompt would land in the ending program's line mode.
+        Step::Expect("> "),
         Step::Send("cou\t"),
         Step::Expect("counter"),
         Step::Send(" 1\r"),
@@ -904,7 +939,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         // A crash of fs: init starts it again and reconnects the shell.
         Step::Send("sync\r"),
         Step::Send("fscrash\r"),
-        Step::Expect("restarting it"),
+        Step::Expect("fs started again"),
         Step::Expect("fs: / is ext2"),
         Step::Send("cat /docs/note.txt\r"),
         Step::Expect("xin chao"),
@@ -940,20 +975,100 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Send("cd /home; ./sample; cd /\r"),
         Step::Expect("Hello from ./sample"),
         Step::Send("echo text > /home/notprog; /home/notprog\r"),
+        Step::Expect("/home/notprog: permission denied"),
+        Step::Send("chmod 755 /home/notprog; /home/notprog\r"),
         Step::Expect("/home/notprog: not a valid program"),
         Step::Send("pipebench\r"),
         Step::Expect("pipebench: done"),
-        // init starts the shell again when it ends.
+        // accounts and permissions. `exit` ends the session: back to the login screen.
         Step::Send("exit\r"),
-        Step::Expect("Type 'help'"),
+        Step::Expect("login: "),
+        Step::Send("nobody\r"),
+        Step::Expect("Password: "),
+        Step::Send("x\r"),
+        Step::Expect("Login incorrect"),
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("alice\r"),
+        Step::Expect("New password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("/home/alice> "),
+        Step::Send("id; echo top secret > secret.txt; chmod 600 secret.txt; ls -l\r"),
+        Step::Expect("uid=1000(alice) gid=100(users)"),
+        Step::Expect("-rw------- alice    users"),
+        Step::Send("cat /etc/users\r"),
+        Step::Expect("cat: /etc/users: permission denied"),
+        Step::Send("sudo whoami\r"),
+        Step::Expect("[sudo] password for alice: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("root"),
+        Step::Expect("> "),
+        Step::Send("exit\r"),
+        Step::Expect("login: "),
+        Step::Send("bob\r"),
+        Step::Expect("Password: "),
+        Step::Send("bob\r"),
+        Step::Expect("New password: "),
+        Step::Send("bob-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("bob-pw\r"),
+        Step::Expect("/home/bob> "),
+        Step::Send("cat /home/alice/secret.txt\r"),
+        Step::Expect("cat: /home/alice/secret.txt: permission denied"),
+        Step::Send("rm /home/alice/secret.txt; touch /bin/evil\r"),
+        Step::Expect("rm: /home/alice/secret.txt: permission denied"),
+        Step::Expect("touch: /bin/evil: permission denied"),
+        Step::Send("sudo ls\r"),
+        Step::Expect("sudo: bob is not allowed to run commands as root"),
+        Step::Send("sectest\r"),
+        Step::Expect("SECURITY TESTS: PASS"),
+        Step::Send("svc restart fs; logs\r"),
+        Step::Expect("svc: permission denied (root only)"),
+        Step::Expect("/var/log/system.log: permission denied"),
+        Step::Send("exit\r"),
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+        Step::Send("cat /home/alice/secret.txt\r"),
+        Step::Expect("top secret"),
+        // restart the file system service; files stay readable. Its log says so.
+        Step::Send("svc list\r"),
+        Step::Expect("fs         running"),
+        Step::Send("svc restart fs\r"),
+        Step::Expect("fs restarted"),
+        Step::Send("cat /home/alice/secret.txt\r"),
+        Step::Expect("top secret"),
+        // The other services start again too: time and the console keep working.
+        Step::Send("svc restart devices; sleep 1; echo slept\r"),
+        Step::Expect("devices restarted"),
+        Step::Expect("slept"),
+        Step::Send("svc restart ui\r"),
+        Step::Expect("ui restarted"),
+        Step::Send("echo console back\r"),
+        Step::Expect("console back"),
+        Step::Send("logs | grep svc:\r"),
+        Step::Expect("svc: restarting fs (asked by pid"),
+        Step::Send("logs | grep nobody; logs | grep sudo:\r"),
+        Step::Expect("login: failed for \"nobody\""),
+        Step::Expect("sudo: alice runs whoami"),
+        Step::Expect("sudo: bob refused (not in admin): ls"),
         Step::Expect("> "),
         // The machine restarts and boots to the shell again.
         Step::Send("reboot\r"),
         Step::Expect("Restarting."),
         Step::Expect("Hello from Rust root task"),
         Step::Expect("INIT READY"),
-        Step::Expect("> "),
-        // The file survived the restart; /tmp did not.
+        // The new password survived the restart, as did the file; /tmp did not.
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
         Step::Send("cat /docs/note.txt\r"),
         Step::Expect("xin chao"),
         Step::Send("cat /tmp/t.txt\r"),
@@ -968,7 +1083,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
 fn power_button_steps(press: &dyn Fn() -> Result) -> Vec<Step<'_>> {
     vec![
         Step::Expect("INIT READY"),
-        Step::Expect("> "),
+        Step::Expect("login: "),
         Step::Do(press),
         Step::Off,
     ]
@@ -1248,7 +1363,15 @@ fn bench(runs: usize, save: bool) -> Result {
             &loader,
             &[
                 Step::Expect("METRIC prompt_us="),
-                Step::Expect("> "),
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root\r"),
+                Step::Expect("New password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("Retype new password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
                 Step::Send("fsbench\r"),
                 Step::Expect("fsbench: done"),
                 Step::Send("pipebench\r"),
@@ -1423,6 +1546,7 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         b"# Run by the shell when it starts, one command per line.\nexport EDITOR=edit\n",
     )?;
     install_programs(&tree)?;
+    install_accounts(&tree)?;
     let part = dir.join("system.img");
     let _ = fs::remove_file(&part);
     let kib = (sys_last + 1 - sys_first) / 2; // 512-byte sectors
@@ -1443,6 +1567,7 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         .arg(&tree)
         .arg(&part)
         .arg(format!("{kib}k")))?;
+    set_owners(&tree, &part)?;
     let mut disk = gpt(sectors, &[(ESP_FIRST, esp_last), (sys_first, sys_last)]);
     let system = fs::read(&part).map_err(|e| e.to_string())?;
     let at = (sys_first * 512) as usize;
@@ -1470,10 +1595,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
 
 /// Demo commands installed as `#!/bin/demo` stubs (the others are self-test programs).
 const DEMO_COMMANDS: &[&str] = &[
-    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent",
+    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent", "wx",
 ];
 /// Measurement commands installed as `#!/bin/bench` stubs.
-const BENCH_COMMANDS: &[&str] = &["fsbench", "fscrash", "mkbig", "pipebench"];
+const BENCH_COMMANDS: &[&str] = &["fsbench", "fscrash", "mkbig", "pipebench", "sectest"];
 
 /// `/bin`: `core` and a `#!/bin/core` stub per command of apps/coreutils/commands.txt,
 /// the shell, `demo` with its stubs; `/home/sample`, a program to install by copying it.
@@ -1488,6 +1613,7 @@ fn install_programs(tree: &Path) -> Result {
     copy("demo", "bin/demo")?;
     copy("bench", "bin/bench")?;
     copy("sample", "home/sample")?;
+    copy("login", "bin/login")?;
     let commands = fs::read_to_string(root().join("apps/coreutils/commands.txt"))
         .map_err(|e| e.to_string())?;
     let core = commands
@@ -1499,10 +1625,105 @@ fn install_programs(tree: &Path) -> Result {
     let others = DEMO_COMMANDS
         .iter()
         .map(|&n| (n, "demo"))
-        .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")));
+        .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")))
+        .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")));
     for (name, target) in core.chain(others) {
         fs::write(tree.join("bin").join(name), format!("#!/bin/{target}\n"))
             .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The demo accounts (passwords in docs/user-guide/accounts.md, to be changed at the
+/// first login): name, uid, gid, home, password.
+const ACCOUNTS: &[(&str, u32, u32, &str, &str)] = &[
+    ("root", 0, 0, "/root", "root"),
+    ("alice", 1000, 100, "/home/alice", "alice"),
+    ("bob", 1001, 100, "/home/bob", "bob"),
+];
+
+/// `/etc/users` (Argon2id hashes with random salts, the cost `login` uses), `/etc/names`,
+/// `/etc/groups` (`admin` may use sudo) and the home directories.
+fn install_accounts(tree: &Path) -> Result {
+    let mut users = String::from("# name:uid:gid:home:argon2id$m=KiB,t=passes$salt$hash:flags\n");
+    let mut names = String::from("# name:uid:gid:home (readable by everyone; see /etc/users)\n");
+    let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let mut urandom = fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    for &(name, uid, gid, home, password) in ACCOUNTS {
+        let mut salt = [0u8; 16];
+        urandom.read_exact(&mut salt).map_err(|e| e.to_string())?;
+        let params = argon2::Params::new(8192, 3, 1, Some(32)).map_err(|e| e.to_string())?;
+        let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut out = [0u8; 32];
+        a.hash_password_into(password.as_bytes(), &salt, &mut out)
+            .map_err(|e| e.to_string())?;
+        users.push_str(&format!(
+            "{name}:{uid}:{gid}:{home}:argon2id$m=8192,t=3${}${}:change\n",
+            hex(&salt),
+            hex(&out)
+        ));
+        names.push_str(&format!("{name}:{uid}:{gid}:{home}\n"));
+        fs::create_dir_all(tree.join(home.trim_start_matches('/'))).map_err(|e| e.to_string())?;
+    }
+    let write = |p: &str, data: &str| fs::write(tree.join(p), data).map_err(|e| e.to_string());
+    write("etc/users", &users)?;
+    write("etc/names", &names)?;
+    write(
+        "etc/groups",
+        "# name:gid:members\nroot:0:\nadmin:10:alice\nusers:100:alice,bob\n",
+    )?;
+    for d in ["var/log", "var/lib"] {
+        fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
+    }
+    // The first boot's seed (devices mixes it with its own entropy; fs replaces it every boot).
+    let mut seed = [0u8; 32];
+    urandom.read_exact(&mut seed).map_err(|e| e.to_string())?;
+    fs::write(tree.join("var/lib/random-seed"), seed).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Owners and permissions in the system partition (`mke2fs -d` copies the host's): everything
+/// root's, `/etc/users` and `/root` private, homes their users', `/tmp` for everyone.
+fn set_owners(tree: &Path, part: &Path) -> Result {
+    let mut script = String::new();
+    let mut stack = vec![tree.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+            let path = e.path();
+            let rel = format!("/{}", path.strip_prefix(tree).unwrap().display());
+            let is_dir = path.is_dir();
+            let mode = match rel.as_str() {
+                "/etc/users" | "/var/lib/random-seed" => 0o100600,
+                "/root" => 0o40700,
+                "/tmp" => 0o41777,
+                _ if is_dir => 0o40755,
+                _ if rel.starts_with("/bin/") || rel == "/home/sample" => 0o100755,
+                _ => 0o100644,
+            };
+            let (uid, gid) = ACCOUNTS
+                .iter()
+                .find(|a| rel == a.3 || rel.starts_with(&format!("{}/", a.3)))
+                .map_or((0, 0), |a| (a.1, a.2));
+            script.push_str(&format!(
+                "sif {rel} uid {uid}\nsif {rel} gid {gid}\nsif {rel} mode 0{mode:o}\n"
+            ));
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    script.push_str("sif / uid 0\nsif / gid 0\nsif / mode 040755\n");
+    let file = part.with_extension("owners");
+    fs::write(&file, script).map_err(|e| e.to_string())?;
+    let out = tool("debugfs")
+        .arg("-w")
+        .arg("-f")
+        .arg(&file)
+        .arg(part)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("debugfs: {}", String::from_utf8_lossy(&out.stderr)));
     }
     Ok(())
 }

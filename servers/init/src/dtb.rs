@@ -52,6 +52,7 @@ pub fn has_property(dtb: &Fdt, compat: &str, prop: &str) -> bool {
         .is_some_and(|n| n.property(prop).is_some())
 }
 
+#[derive(Clone)]
 pub struct Pcie {
     pub ecam: u64,
     /// The 32-bit MMIO window for device BARs.

@@ -12,7 +12,9 @@ mod heap;
 mod process;
 pub mod stdio;
 
-pub use process::{Args, Command, Stdio, absolute, cwd, set_cwd, spawn, var, vars, which};
+pub use process::{
+    Args, Command, Ids, Stdio, absolute, cwd, ids, set_cwd, spawn, var, vars, which,
+};
 pub use stdio::{read_line, read_stdin, set_raw, terminal_size, write_stdout};
 
 use core::time::Duration;
@@ -150,6 +152,24 @@ pub fn ps(out: &mut [abi::ProcInfo]) -> Result<usize> {
     Ok(n.min(out.len()))
 }
 
+/// The system services (`init`'s service manager), into `out`; returns how many were written.
+pub fn services(out: &mut [abi::ServiceInfo]) -> Result<usize> {
+    let n = init().control(abi::init::SVC_LIST, 0)? as usize;
+    let records = init_shm().as_ptr().cast::<abi::ServiceInfo>();
+    for (i, slot) in out.iter_mut().take(n).enumerate() {
+        // SAFETY: init wrote `n` records into the page; read unaligned, they are plain data.
+        *slot = unsafe { records.add(i).read_unaligned() };
+    }
+    Ok(n.min(out.len()))
+}
+
+/// Root only: ends system service `index` (of [`services`]) and starts it again.
+pub fn restart_service(index: usize) -> Result<()> {
+    init()
+        .control(abi::init::SVC_RESTART, index as u64)
+        .map(drop)
+}
+
 /// Total and free RAM.
 pub fn meminfo() -> Result<abi::MemInfo> {
     init().control(abi::init::MEMINFO, 0)?;
@@ -253,6 +273,15 @@ pub fn sleep(d: Duration) -> Result<()> {
     devices()
         .control(abi::devices::SLEEP, d.as_micros() as u64)
         .map(drop)
+}
+
+/// Fills `buf` with random bytes (`devices`' generator: entropy mixed with SHA-256, ChaCha20).
+pub fn random(buf: &mut [u8]) -> Result<()> {
+    for chunk in buf.chunks_mut(8) {
+        let v = devices().control(abi::devices::RANDOM, 0)?.to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+    Ok(())
 }
 
 /// Seconds since the Unix epoch, from the real-time clock.

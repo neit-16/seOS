@@ -57,6 +57,10 @@ pub struct Metadata {
     /// Seconds since the Unix epoch.
     pub mtime: u64,
     pub kind: Kind,
+    /// Permission bits (`0o755`), owner and group.
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl Metadata {
@@ -72,6 +76,9 @@ fn read_stat() -> Metadata {
         size: st.size,
         mtime: st.mtime,
         kind: kind(st.kind),
+        perm: st.perm,
+        uid: st.uid,
+        gid: st.gid,
     }
 }
 
@@ -232,6 +239,9 @@ pub struct DirEntry {
     pub kind: Kind,
     pub size: u64,
     pub mtime: u64,
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// The entries of a directory, `.` and `..` included, in on-disk order.
@@ -251,11 +261,16 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
         while at + api::DIRENT_HEADER <= n {
             let r = &shm[at..n];
             let name_len = r[13] as usize;
-            let name = String::from_utf8_lossy(&r[16..16 + name_len]).into_owned();
+            let h = api::DIRENT_HEADER;
+            let name = String::from_utf8_lossy(&r[h..h + name_len]).into_owned();
+            let u16_at = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]);
             out.push(DirEntry {
                 size: u64::from_le_bytes(r[0..8].try_into().unwrap()),
                 mtime: u32::from_le_bytes(r[8..12].try_into().unwrap()) as u64,
                 kind: kind(r[12]),
+                perm: u16_at(14),
+                uid: u16_at(16) as u32,
+                gid: u16_at(18) as u32,
                 name,
             });
             at += (api::DIRENT_HEADER + name_len + 7) & !7;
@@ -280,6 +295,23 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     let len = put_raw(&alloc::format!("{from}\0{to}"))?;
     server()
         .call(ipc::Op::Control, api::RENAME, 0, len)
+        .map(drop)
+}
+
+/// Changes a file's permission bits (its owner or root only).
+pub fn chmod(path: &str, perm: u16) -> Result<()> {
+    let len = put(path)?;
+    server()
+        .call(ipc::Op::Control, api::CHMOD, perm as u64, len)
+        .map(drop)
+}
+
+/// Gives a file to user `uid` and group `gid` (`u32::MAX` keeps one). Root only.
+pub fn chown(path: &str, uid: u32, gid: u32) -> Result<()> {
+    let len = put(path)?;
+    let ids = uid as u64 | (gid as u64) << 32;
+    server()
+        .call(ipc::Op::Control, api::CHOWN, ids, len)
         .map(drop)
 }
 

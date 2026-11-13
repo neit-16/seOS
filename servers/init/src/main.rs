@@ -13,12 +13,12 @@ mod proctest;
 mod res;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod services;
 mod vspace;
 
 use sel4_root_task::{Never, root_task};
 
 /// The virtual counter (`KernelArmExportVCNTUser`): ticks since the VM started.
-#[cfg(feature = "selftest")]
 fn counter() -> u64 {
     let ticks: u64;
     // SAFETY: reads a counter register; the kernel lets EL0 read it.
@@ -80,13 +80,13 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     #[cfg(feature = "selftest")]
     selftests_with_servers(&mut pm, tests_start);
 
-    // Test builds have the shell report when its first prompt is up (boot time).
-    let shell_args: &[&str] = if cfg!(feature = "selftest") {
+    // Test builds have login report when its first prompt is up (boot time).
+    let leader_args: &[&str] = if cfg!(feature = "selftest") {
         &["--metrics"]
     } else {
         &[]
     };
-    pm.start_shell(shell_args).expect("shell");
+    pm.start_leader(leader_args).expect("login");
     loop {
         pm.handle_next();
     }
@@ -101,6 +101,7 @@ fn selftests_before_servers(bootinfo: &sel4::BootInfoPtr, dtb: &fdt::Fdt, t_star
     let us = |ticks: u64| ticks * 1_000_000 / hz;
     let start = counter();
     selftest::run(dtb);
+    services::check();
     let root = res::with(|r| r.owner(res::ROOT));
     // Boot image (code, data, .bss incl. allocator metadata) + root CNode + what init allocated.
     let image = bootinfo.user_image_frames().len() * 4096;
@@ -127,7 +128,7 @@ fn selftests_with_servers(pm: &mut process::Processes, start: u64) {
     let us = |ticks: u64| ticks * 1_000_000 / counter_hz();
     // fs finishes starting (disk, mount, the shell's image) first, so it does not disturb the
     // measurements below.
-    pm.wait_shell_image();
+    pm.wait_leader_image();
     // RAM after boot (budget 8 MB): measured with ui, devices and fs running.
     let free = res::with(|r| r.ram_free());
     crate::out!("METRIC ram_free_bytes={free}");

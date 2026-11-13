@@ -29,6 +29,14 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             code
         }
         "cat" => cat(args),
+        // The system log: the rotated file first, then the current one.
+        "logs" => {
+            let old = "/var/log/system.log.1";
+            match fs::metadata(old) {
+                Ok(_) => cat(&[old, "/var/log/system.log"]),
+                Err(_) => cat(&["/var/log/system.log"]),
+            }
+        }
         "touch" => each(args, "touch", |p| match fs::metadata(p) {
             Ok(_) => Ok(()),
             Err(Error::NotFound) => fs::File::append(p).map(drop),
@@ -145,18 +153,25 @@ fn remove(path: &str, recursive: bool) -> libos::Result<()> {
 
 fn copy(from: &str, to: &str) -> libos::Result<()> {
     let mut src = fs::File::open(from)?;
-    if src.metadata()?.is_dir() {
+    let meta = src.metadata()?;
+    if meta.is_dir() {
         return Err(Error::IsDir);
     }
+    let new = fs::metadata(to).is_err();
     let mut dst = fs::File::create(to)?;
     let mut buf = alloc::vec![0u8; abi::SHM_FS_SIZE];
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {
-            return Ok(());
+            break;
         }
         dst.write_all(&buf[..n])?;
     }
+    // A new copy keeps the source's permissions (a copied program stays runnable).
+    if new {
+        fs::chmod(to, meta.perm & 0o777)?;
+    }
+    Ok(())
 }
 
 fn ls(path: &str, long: bool) -> i64 {
@@ -168,6 +183,9 @@ fn ls(path: &str, long: bool) -> i64 {
                 kind: m.kind,
                 size: m.size,
                 mtime: m.mtime,
+                perm: m.perm,
+                uid: m.uid,
+                gid: m.gid,
             }]
         }
         Ok(_) => match fs::read_dir(path) {
@@ -177,13 +195,21 @@ fn ls(path: &str, long: bool) -> i64 {
         Err(e) => return fail("ls", path, e),
     };
     let mut out = Out::new();
+    let users = if long {
+        Some(crate::users::Users::load())
+    } else {
+        None
+    };
     for e in entries.iter().filter(|e| e.name != "." && e.name != "..") {
         let slash = if e.kind == Kind::Dir { "/" } else { "" };
-        let line = if long {
+        let line = if let Some(users) = &users {
             let (y, mo, d, h, mi, _) = crate::civil(e.mtime);
             let kind = if e.kind == Kind::Dir { 'd' } else { '-' };
             alloc::format!(
-                "{kind} {:>10}  {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}  {}{slash}",
+                "{kind}{} {:<8} {:<8} {:>9}  {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}  {}{slash}",
+                crate::users::perm_string(e.perm),
+                users.user(e.uid),
+                users.group(e.gid),
                 e.size,
                 e.name
             )

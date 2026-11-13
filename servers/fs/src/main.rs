@@ -23,7 +23,7 @@ use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 
 use cache::{Cache, dma, wait_disk};
-use vfs::{Error, Kind, RamFs, Vfs};
+use vfs::{Error, Kind, Owner, RamFs, Stat, Vfs};
 
 libos::entry!(main);
 
@@ -72,6 +72,101 @@ struct Pipe {
     writer: Option<Waiting>,
 }
 
+/// Who is asking: the user id from the badge (ADR-6), its primary group and
+/// groups from `/etc/names` and `/etc/groups`.
+struct Cred {
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+}
+
+const ROOT: Cred = Cred {
+    uid: 0,
+    gid: 0,
+    groups: Vec::new(),
+};
+/// The `admin` group of the accounts `xtask` installs: it may read the system log.
+const ADMIN_GID: u32 = 10;
+const READ: u16 = 4;
+const WRITE: u16 = 2;
+const SEARCH: u16 = 1;
+
+/// May `c` access `st` for `want` (READ, WRITE, SEARCH, or a sum)? Root may do anything.
+fn allowed(c: &Cred, st: &Stat, want: u16) -> bool {
+    if c.uid == 0 {
+        return true;
+    }
+    let shift = if st.uid == c.uid {
+        6
+    } else if st.gid == c.gid || c.groups.contains(&st.gid) {
+        3
+    } else {
+        0
+    };
+    (st.perm >> shift) & want == want
+}
+
+/// User and group tables, read from `/etc/names` (`name:uid:gid:home`, readable by all) and
+/// `/etc/groups` (`name:gid:member,member`), and read again after a change under `/etc`.
+#[derive(Default)]
+struct Users {
+    names: Vec<(String, u32, u32)>,
+    groups: Vec<(u32, Vec<String>)>,
+    stale: bool,
+}
+
+impl Users {
+    fn parse(names: &str, groups: &str) -> Users {
+        let fields = |l: &str| -> Vec<String> { l.split(':').map(String::from).collect() };
+        let names = names
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(fields)
+            .filter_map(|f| {
+                Some((
+                    f.first()?.clone(),
+                    f.get(1)?.parse().ok()?,
+                    f.get(2)?.parse().ok()?,
+                ))
+            })
+            .collect();
+        let groups = groups
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(fields)
+            .filter_map(|f| {
+                let members = f.get(2).map_or(Vec::new(), |m| {
+                    m.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                });
+                Some((f.get(1)?.parse().ok()?, members))
+            })
+            .collect();
+        Users {
+            names,
+            groups,
+            stale: false,
+        }
+    }
+
+    fn cred(&self, uid: u32) -> Cred {
+        let user = self.names.iter().find(|(_, u, _)| *u == uid);
+        let gid = user.map_or(uid, |(_, _, g)| *g);
+        let groups = match user {
+            Some((name, _, _)) => self
+                .groups
+                .iter()
+                .filter(|(_, m)| m.iter().any(|n| n == name))
+                .map(|(g, _)| *g)
+                .collect(),
+            None => Vec::new(),
+        };
+        Cred { uid, gid, groups }
+    }
+}
+
 /// A handle shared through a token (`SHARE`), waiting to be redeemed by another process.
 struct Shared {
     token: u64,
@@ -85,11 +180,31 @@ struct Fs {
     opens: Vec<Option<Open>>,
     pipes: Vec<Option<Pipe>>,
     shared: Vec<Shared>,
-    next_token: u64,
+    users: Users,
     boot_wall: u64,
     alarm_set: bool,
     /// Started with `--selftest` (test builds): `CRASH` is accepted.
     selftest: bool,
+}
+
+/// A file system error, or the caller lacks permission.
+#[derive(Debug)]
+enum Perm {
+    Fs(Error),
+    Denied,
+}
+
+impl From<Error> for Perm {
+    fn from(e: Error) -> Perm {
+        Perm::Fs(e)
+    }
+}
+
+fn perm_status(e: Perm) -> Status {
+    match e {
+        Perm::Fs(e) => to_status(e),
+        Perm::Denied => Status::NotPermitted,
+    }
 }
 
 fn to_status(e: Error) -> Status {
@@ -159,48 +274,132 @@ impl Fs {
         }
     }
 
-    fn walk(&mut self, m: Mount, parts: &[String]) -> Result<u32, Error> {
+    /// Follows `parts` from the mount's root; `c` must be allowed to search every directory
+    /// on the way (`/tmp` itself is a directory of `/` for that purpose).
+    fn walk(&mut self, c: &Cred, m: Mount, parts: &[String]) -> Result<u32, Perm> {
+        if m == Mount::Tmp {
+            self.check(c, Mount::Disk, 2, SEARCH)?;
+        }
         let fs = self.vfs(m)?;
         let mut ino = fs.root();
         for p in parts {
+            if !allowed(c, &fs.stat(ino)?, SEARCH) {
+                return Err(Perm::Denied);
+            }
             ino = fs.lookup(ino, p)?;
         }
         Ok(ino)
     }
 
-    fn resolve(&mut self, path: &str) -> Result<(Mount, u32), Error> {
+    /// `Ok` if `c` may access inode `ino` for `want`.
+    fn check(&mut self, c: &Cred, m: Mount, ino: u32, want: u16) -> Result<Stat, Perm> {
+        let st = self.vfs(m)?.stat(ino)?;
+        if allowed(c, &st, want) {
+            Ok(st)
+        } else {
+            Err(Perm::Denied)
+        }
+    }
+
+    fn resolve(&mut self, c: &Cred, path: &str) -> Result<(Mount, u32), Perm> {
         let (m, parts) = Self::split(path);
-        Ok((m, self.walk(m, &parts)?))
+        Ok((m, self.walk(c, m, &parts)?))
     }
 
     /// The directory holding the last component of `path`, and that name. A mount's root has
     /// no parent here (`Exists`: it cannot be created, removed or renamed).
-    fn parent(&mut self, path: &str) -> Result<(Mount, u32, String), Error> {
+    fn parent(&mut self, c: &Cred, path: &str) -> Result<(Mount, u32, String), Perm> {
         let (m, mut parts) = Self::split(path);
         let name = parts.pop().ok_or(Error::Exists)?;
         if m == Mount::Disk && parts.is_empty() && name == "tmp" {
-            return Err(Error::Exists);
+            return Err(Error::Exists.into());
         }
-        Ok((m, self.walk(m, &parts)?, name))
+        Ok((m, self.walk(c, m, &parts)?, name))
     }
 
-    fn open(&mut self, client: u64, path: &str, flags: u64) -> Result<u64, Error> {
+    /// The parent of `path` for adding or removing `name`: write and search permission on it,
+    /// and in a sticky directory (`/tmp`) only the owner of the file or directory may remove it.
+    fn parent_for_change(
+        &mut self,
+        c: &Cred,
+        path: &str,
+        removing: bool,
+    ) -> Result<(Mount, u32, String), Perm> {
+        let (m, dir, name) = self.parent(c, path)?;
+        let dst = self.check(c, m, dir, WRITE | SEARCH)?;
+        if removing && dst.perm & 0o1000 != 0 && c.uid != 0 && c.uid != dst.uid {
+            let fs = self.vfs(m)?;
+            let ino = fs.lookup(dir, &name)?;
+            let target = fs.stat(ino)?;
+            if target.uid != c.uid {
+                return Err(Perm::Denied);
+            }
+        }
+        if path.starts_with("/etc/") || path == "/etc" {
+            self.users.stale = true;
+        }
+        Ok((m, dir, name))
+    }
+
+    /// The caller's credentials (user tables read again if `/etc` changed).
+    fn cred(&mut self, badge: u64) -> Cred {
+        if self.users.stale {
+            self.load_users();
+        }
+        self.users.cred(ipc::badge_uid(badge) as u32)
+    }
+
+    fn load_users(&mut self) {
+        let root = Cred {
+            uid: 0,
+            gid: 0,
+            groups: Vec::new(),
+        };
+        let mut read = |p: &str| -> String {
+            let Ok((m, ino)) = self.resolve(&root, p) else {
+                return String::new();
+            };
+            let mut buf = alloc::vec![0u8; 64 << 10];
+            let n = self
+                .vfs(m)
+                .and_then(|v| v.read(ino, 0, &mut buf))
+                .unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        let (names, groups) = (read("/etc/names"), read("/etc/groups"));
+        self.users = Users::parse(&names, &groups);
+    }
+
+    fn open(&mut self, c: &Cred, client: u64, path: &str, flags: u64) -> Result<u64, Perm> {
         let now = self.now();
         let write = flags & api::open::WRITE != 0;
         let create = flags & api::open::CREATE != 0;
-        let (m, ino) = match self.resolve(path) {
-            Ok(_) if create && flags & api::open::EXCLUSIVE != 0 => return Err(Error::Exists),
+        let (m, ino) = match self.resolve(c, path) {
+            Ok(_) if create && flags & api::open::EXCLUSIVE != 0 => {
+                return Err(Error::Exists.into());
+            }
             Ok(found) => found,
-            Err(Error::NotFound) if create => {
-                let (m, dir, name) = self.parent(path)?;
-                (m, self.vfs(m)?.create(dir, &name, now)?)
+            Err(Perm::Fs(Error::NotFound)) if create => {
+                let (m, dir, name) = self.parent_for_change(c, path, false)?;
+                let owner = Owner {
+                    uid: c.uid,
+                    gid: c.gid,
+                    perm: 0o644,
+                };
+                (m, self.vfs(m)?.create(dir, &name, owner, now)?)
             }
             Err(e) => return Err(e),
         };
         let st = self.vfs(m)?.stat(ino)?;
         let dir = st.kind == Kind::Dir;
         if dir && write {
-            return Err(Error::IsDir);
+            return Err(Error::IsDir.into());
+        }
+        if !allowed(c, &st, if write { WRITE } else { READ }) {
+            return Err(Perm::Denied);
+        }
+        if write && (path.starts_with("/etc/") || path == "/etc") {
+            self.users.stale = true;
         }
         if write && flags & api::open::TRUNCATE != 0 && st.size != 0 {
             self.vfs(m)?.truncate(ino, now)?;
@@ -379,8 +578,11 @@ impl Fs {
             r[8..12].copy_from_slice(&st.mtime.to_le_bytes());
             r[12] = kind_code(st.kind);
             r[13] = name.len() as u8;
-            r[14..16].fill(0);
-            r[16..16 + name.len()].copy_from_slice(name);
+            r[14..16].copy_from_slice(&st.perm.to_le_bytes());
+            r[16..18].copy_from_slice(&(st.uid as u16).to_le_bytes());
+            r[18..20].copy_from_slice(&(st.gid as u16).to_le_bytes());
+            r[20..24].fill(0);
+            r[24..24 + name.len()].copy_from_slice(name);
             used += len;
             pos = next;
         }
@@ -393,10 +595,11 @@ impl Fs {
         let (off, len) = (req.offset as usize, req.len as usize);
         let shm = server::shm(badge);
         let now = self.now();
+        let c = self.cred(badge);
         match req.op {
             Op::Open => {
                 let p = path_at(shm, off, len)?;
-                self.open(client, &p, req.handle).map_err(to_status)
+                self.open(&c, client, &p, req.handle).map_err(perm_status)
             }
             Op::Close => {
                 let i = self.handle(client, req.handle)?;
@@ -445,8 +648,7 @@ impl Fs {
                         at,
                         &abi::FileStat {
                             size,
-                            mtime: 0,
-                            kind: 0,
+                            ..Default::default()
                         },
                     );
                     return Ok(0);
@@ -457,13 +659,14 @@ impl Fs {
                 put_stat(shm, at, &st);
                 Ok(0)
             }
-            Op::Control => self.control(ctx, client, req, shm, now),
+            Op::Control => self.control(ctx, &c, client, req, shm, now),
         }
     }
 
     fn control(
         &mut self,
         ctx: &mut Ctx,
+        c: &Cred,
         client: u64,
         req: Request,
         shm: &mut [u8],
@@ -514,6 +717,12 @@ impl Fs {
             }
             api::SHARE => {
                 let i = self.handle(client, req.len)?;
+                // Whoever redeems it gets the handle without a permission check: unguessable,
+                // from devices' generator, and single use.
+                let token = libos::Handle::from_slot(abi::CAP_DEVICES)
+                    .control(abi::devices::RANDOM, 0)
+                    .map_err(|_| Status::WouldBlock)?
+                    | 1;
                 let open = self.opened(i).clone();
                 if let Some(p) = open.pipe
                     && let Some(pipe) = self.pipes[p].as_mut()
@@ -525,9 +734,6 @@ impl Fs {
                         pipe.readers += 1;
                     }
                 }
-                // Not guessable in practice (counter mixed with the clock); single use.
-                self.next_token = self.next_token.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let token = (self.next_token ^ libos::now().as_nanos() as u64) | 1;
                 self.shared.push(Shared {
                     token,
                     issuer: client,
@@ -587,21 +793,56 @@ impl Fs {
             api::CRASH if self.selftest => panic!("crash requested (test build)"),
             api::MKDIR | api::RMDIR | api::UNLINK => {
                 let p = path_at(shm, off, len)?;
-                let (m, dir, name) = self.parent(&p).map_err(to_status)?;
+                let removing = req.handle != api::MKDIR;
+                let (m, dir, name) = self
+                    .parent_for_change(c, &p, removing)
+                    .map_err(perm_status)?;
+                let owner = Owner {
+                    uid: c.uid,
+                    gid: c.gid,
+                    perm: 0o755,
+                };
                 let fs = self.vfs(m).map_err(to_status)?;
                 match req.handle {
-                    api::MKDIR => fs.mkdir(dir, &name, now).map(drop),
+                    api::MKDIR => fs.mkdir(dir, &name, owner, now).map(drop),
                     api::RMDIR => fs.rmdir(dir, &name, now),
                     _ => fs.unlink(dir, &name, now),
                 }
                 .map(|()| 0)
                 .map_err(to_status)
             }
+            api::CHMOD | api::CHOWN => {
+                let p = path_at(shm, 0, len)?;
+                let (m, ino) = self.resolve(c, &p).map_err(perm_status)?;
+                let st = self.vfs(m).and_then(|v| v.stat(ino)).map_err(to_status)?;
+                let (perm, owner) = if req.handle == api::CHMOD {
+                    // The owner of a file, or root, may change its permissions.
+                    if c.uid != 0 && c.uid != st.uid {
+                        return Err(Status::NotPermitted);
+                    }
+                    (Some(req.offset as u16), None)
+                } else {
+                    // Only root gives files away.
+                    if c.uid != 0 {
+                        return Err(Status::NotPermitted);
+                    }
+                    let (uid, gid) = (req.offset as u32, (req.offset >> 32) as u32);
+                    let keep = |v: u32, old: u32| if v == u32::MAX { old } else { v };
+                    (None, Some((keep(uid, st.uid), keep(gid, st.gid))))
+                };
+                if p.starts_with("/etc/") {
+                    self.users.stale = true;
+                }
+                self.vfs(m)
+                    .and_then(|v| v.set_attr(ino, perm, owner))
+                    .map(|()| 0)
+                    .map_err(to_status)
+            }
             api::RENAME => {
                 let both = path_at(shm, off, len)?;
                 let (from, to) = both.split_once('\0').ok_or(Status::BadRequest)?;
-                let (m1, d1, n1) = self.parent(from).map_err(to_status)?;
-                let (m2, d2, n2) = self.parent(to).map_err(to_status)?;
+                let (m1, d1, n1) = self.parent_for_change(c, from, true).map_err(perm_status)?;
+                let (m2, d2, n2) = self.parent_for_change(c, to, false).map_err(perm_status)?;
                 if m1 != m2 {
                     return Err(Status::NotPermitted); // no moves between file systems
                 }
@@ -617,7 +858,7 @@ impl Fs {
             }
             api::STAT_PATH => {
                 let p = path_at(shm, off, len)?;
-                let (m, ino) = self.resolve(&p).map_err(to_status)?;
+                let (m, ino) = self.resolve(c, &p).map_err(perm_status)?;
                 let st = self.vfs(m).and_then(|fs| fs.stat(ino)).map_err(to_status)?;
                 put_stat(shm, 0, &st);
                 Ok(0)
@@ -650,6 +891,9 @@ impl Fs {
         if other & abi::NOTIFY_POWER != 0 {
             self.power_off();
         }
+        if other & abi::NOTIFY_LOG != 0 {
+            self.drain_log();
+        }
         if timer && self.alarm_set {
             if let Err(e) = self.sync() {
                 eprintln!("fs: write back failed: {e:?}");
@@ -657,6 +901,52 @@ impl Fs {
         } else if dirty && !self.alarm_set {
             let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
             self.alarm_set = devices.control(abi::devices::ALARM, 1_000_000).is_ok();
+        }
+    }
+
+    /// `init`'s new log records to the end of `/var/log/system.log`, as one write. At
+    /// 1 MiB the file becomes `system.log.1`, replacing the previous one: two files at most.
+    fn drain_log(&mut self) {
+        const LOG: &str = "/var/log/system.log";
+        const ROTATE_AT: u64 = 1 << 20;
+        let ring = log_ring();
+        let (tail, head) = (
+            ring.tail.load(Ordering::Acquire),
+            ring.head.load(Ordering::Acquire),
+        );
+        if head == tail || self.disk.is_none() {
+            return;
+        }
+        let batch: Vec<u8> = (tail..head)
+            .map(|i| ring.data[i as usize % abi::LOG_RING])
+            .collect();
+        ring.tail.store(head, Ordering::Release);
+        let now = self.now();
+        let owner = Owner {
+            uid: 0,
+            gid: ADMIN_GID,
+            perm: 0o640,
+        };
+        let stored = (|| -> Result<(), Perm> {
+            let (m, dir, name) = self.parent(&ROOT, LOG)?;
+            let v = self.vfs(m)?;
+            let mut ino = v.lookup(dir, &name).ok();
+            if let Some(i) = ino
+                && v.stat(i)?.size + batch.len() as u64 > ROTATE_AT
+            {
+                v.rename(dir, &name, dir, "system.log.1", now)?;
+                ino = None;
+            }
+            let ino = match ino {
+                Some(i) => i,
+                None => v.create(dir, &name, owner, now)?,
+            };
+            let size = v.stat(ino)?.size;
+            v.write(ino, size, &batch, now)?;
+            Ok(())
+        })();
+        if let Err(e) = stored {
+            eprintln!("fs: cannot write the system log: {e:?}");
         }
     }
 
@@ -704,6 +994,12 @@ impl Fs {
     }
 }
 
+fn log_ring() -> &'static abi::LogRing {
+    // SAFETY: init maps the LogRing at LOG before starting fs; head and tail are atomics, and fs
+    // reads only the bytes before `head`.
+    unsafe { &*(abi::LOG as *const abi::LogRing) }
+}
+
 fn page() -> &'static abi::FsPage {
     // SAFETY: init maps the FsPage at FS_PAGE before starting fs; its fields are atomics.
     unsafe { &*(abi::FS_PAGE as *const abi::FsPage) }
@@ -724,14 +1020,15 @@ fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat) {
             size: st.size,
             mtime: st.mtime as u64,
             kind: kind_code(st.kind),
+            perm: st.perm,
+            uid: st.uid,
+            gid: st.gid,
         },
     );
 }
 
 impl Handler for Fs {
     fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
-        let current = &page().current;
-        current.store(ipc::badge_client(badge) + 1, Ordering::Release);
         let client = ipc::badge_client(badge);
         let pipe = match req.op {
             Op::Read | Op::Write => self
@@ -748,7 +1045,6 @@ impl Handler for Fs {
             }),
         };
         self.after(ctx);
-        current.store(0, Ordering::Release);
         reply
     }
 
@@ -759,6 +1055,9 @@ impl Handler for Fs {
         if bits & abi::NOTIFY_POWER != 0 {
             self.power_off();
         }
+        if bits & abi::NOTIFY_LOG != 0 {
+            self.drain_log();
+        }
         if bits & abi::NOTIFY_TIMER != 0
             && let Some(d) = self.disk.as_mut()
         {
@@ -768,12 +1067,57 @@ impl Handler for Fs {
     }
 }
 
-/// Reads `/bin/shell` into an `EXEC` buffer and hands it to `init`, which starts the shell from
-/// it (programs live on the disk, it; `init` never calls `fs`).
+/// Gives `devices` the random seed kept on the disk, then stores a fresh one for the next boot
+/// (`/var/lib/random-seed`, readable by root only).
+fn refresh_seed(fs: &mut Fs) {
+    const SEED: &str = "/var/lib/random-seed";
+    let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
+    let mut seed = [0u8; 32];
+    if let Ok((m, ino)) = fs.resolve(&ROOT, SEED)
+        && let Ok(v) = fs.vfs(m)
+    {
+        let n = v.read(ino, 0, &mut seed).unwrap_or(0);
+        for chunk in seed[..n].chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            let _ = devices.control(abi::devices::ADD_ENTROPY, u64::from_le_bytes(word));
+        }
+    }
+    for chunk in seed.chunks_mut(8) {
+        match devices.control(abi::devices::RANDOM, 0) {
+            Ok(v) => chunk.copy_from_slice(&v.to_le_bytes()),
+            Err(_) => return,
+        }
+    }
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        perm: 0o600,
+    };
+    let now = fs.now();
+    let stored = (|| -> Result<(), Perm> {
+        let ino = match fs.resolve(&ROOT, SEED) {
+            Ok((_, ino)) => ino,
+            Err(_) => {
+                let (m, dir, name) = fs.parent(&ROOT, SEED)?;
+                fs.vfs(m)?.create(dir, &name, owner, now)?
+            }
+        };
+        let v = fs.vfs(Mount::Disk)?;
+        v.write(ino, 0, &seed, now)?;
+        Ok(())
+    })();
+    if let Err(e) = stored {
+        eprintln!("fs: cannot store the random seed: {e:?}");
+    }
+}
+
+/// Reads `/bin/login` into an `EXEC` buffer and hands it to `init`, which starts the login
+/// screen from it (programs live on the disk, it; `init` never calls `fs`).
 fn send_shell(fs: &mut Fs) {
     let result = (|| -> Result<(), String> {
         let (m, ino) = fs
-            .resolve("/bin/shell")
+            .resolve(&ROOT, "/bin/login")
             .map_err(|e| alloc::format!("{e:?}"))?;
         let v = fs.vfs(m).map_err(|e| alloc::format!("{e:?}"))?;
         let size = v.stat(ino).map_err(|e| alloc::format!("{e:?}"))?.size as usize;
@@ -786,12 +1130,32 @@ fn send_shell(fs: &mut Fs) {
         if got != size {
             return Err("short read".into());
         }
-        init.call(Op::Control, abi::init::SHELL_IMAGE, size as u64, 0)
+        init.call(Op::Control, abi::init::LEADER_IMAGE, size as u64, 0)
             .map(drop)
             .map_err(|e| alloc::format!("{e:?}"))
     })();
     if let Err(e) = result {
-        eprintln!("fs: cannot hand /bin/shell to init: {e}");
+        eprintln!("fs: cannot hand /bin/login to init: {e}");
+    }
+}
+
+/// `/etc/services`, if there is one, goes to `init`'s service manager.
+fn send_services(fs: &mut Fs) {
+    let Ok((m, ino)) = fs.resolve(&ROOT, "/etc/services") else {
+        return;
+    };
+    // SAFETY: init maps SHM_INIT_SIZE bytes there for every process; fs is single-threaded.
+    let shm =
+        unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) };
+    let Ok(n) = fs.vfs(m).and_then(|v| v.read(ino, 0, shm)) else {
+        return;
+    };
+    let init = libos::Handle::from_slot(abi::CAP_INIT);
+    if init
+        .call(Op::Control, abi::init::SERVICES, 0, n as u64)
+        .is_err()
+    {
+        eprintln!("fs: init refused /etc/services (see its log)");
     }
 }
 
@@ -944,13 +1308,19 @@ fn main(args: libos::Args) -> i64 {
         opens: (0..MAX_OPEN).map(|_| None).collect(),
         pipes: Vec::new(),
         shared: Vec::new(),
-        next_token: libos::now().as_nanos() as u64,
+        users: Users::default(),
         boot_wall: libos::wall_clock().unwrap_or(0),
         alarm_set: false,
         selftest: args.iter().any(|a| a == "--selftest"),
     };
     // /etc/fs: `cache_kib=<n>` sets the block cache size (at most what the DMA region holds).
-    if let Ok((m, ino)) = fs.resolve("/etc/fs") {
+    fs.load_users();
+    let root = Cred {
+        uid: 0,
+        gid: 0,
+        groups: Vec::new(),
+    };
+    if let Ok((m, ino)) = fs.resolve(&root, "/etc/fs") {
         let mut buf = [0u8; 256];
         let n = fs
             .vfs(m)
@@ -966,6 +1336,9 @@ fn main(args: libos::Args) -> i64 {
             d.blocks_mut().set_slots(kib * 1024 / cache::BLOCK);
         }
     }
+    refresh_seed(&mut fs);
+    fs.drain_log();
+    send_services(&mut fs);
     send_shell(&mut fs);
     if let Some(d) = fs.disk.as_mut() {
         let (total, free) = Vfs::statfs(d);
@@ -976,5 +1349,5 @@ fn main(args: libos::Args) -> i64 {
             free >> 20
         );
     }
-    server::run(&mut fs)
+    server::run_owing(&mut fs, Some(&page().waiting))
 }

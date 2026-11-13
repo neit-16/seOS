@@ -22,6 +22,9 @@ static RING: AtomicU64 = AtomicU64::new(0);
 static SIGNAL: AtomicU64 = AtomicU64::new(0);
 /// Bytes dropped because the ring was full (ui could not keep up).
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// The system log's `LogRing` (0: none yet) and the signal cap to `fs` (0: not running).
+static LOG: AtomicU64 = AtomicU64::new(0);
+static LOG_SIGNAL: AtomicU64 = AtomicU64::new(0);
 
 /// Maps the UART for early output and installs the logger and the panic hook.
 pub fn init(dtb: &fdt::Fdt) {
@@ -50,6 +53,51 @@ pub fn uart_frame() -> Slot {
 pub fn hand_over(page: usize, signal: Slot) {
     RING.store(page as u64, Ordering::Release);
     SIGNAL.store(signal as u64, Ordering::Release);
+}
+
+/// Log records also go to the system log ring at `ring` from now on.
+pub fn set_log(ring: usize) {
+    LOG.store(ring as u64, Ordering::Release);
+}
+
+/// `fs` is signalled through `signal` when records were added; 0 while `fs` is not running.
+pub fn set_log_signal(signal: Slot) {
+    LOG_SIGNAL.store(signal as u64, Ordering::Release);
+}
+
+/// Appends one record to the system log: `[uptime] LEVEL target: message`. A record that does
+/// not fit is dropped whole (`fs` is not draining).
+fn system_log(record: &log::Record) {
+    let ring = LOG.load(Ordering::Acquire) as usize;
+    if ring == 0 {
+        return;
+    }
+    // SAFETY: `set_log` got the address of the LogRing mapped in init.
+    let ring = unsafe { &*(ring as *const abi::LogRing) };
+    let ms = crate::counter() / (crate::counter_hz() / 1000).max(1);
+    let line = alloc::format!(
+        "[{:>6}.{:03}] {} {}: {}\n",
+        ms / 1000,
+        ms % 1000,
+        record.level(),
+        record.target(),
+        record.args()
+    );
+    let head = ring.head.load(Ordering::Relaxed);
+    let tail = ring.tail.load(Ordering::Acquire);
+    if head - tail + line.len() as u64 > abi::LOG_RING as u64 {
+        return;
+    }
+    for (i, &b) in line.as_bytes().iter().enumerate() {
+        // SAFETY: only init writes the ring's free part; fs reads up to `head`.
+        let slot = &ring.data[(head + i as u64) as usize % abi::LOG_RING] as *const u8 as *mut u8;
+        unsafe { slot.write_volatile(b) };
+    }
+    ring.head.store(head + line.len() as u64, Ordering::Release);
+    let signal = LOG_SIGNAL.load(Ordering::Acquire) as Slot;
+    if signal != 0 {
+        crate::kernel::cap::<sel4::cap_type::Notification>(signal).signal();
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -130,6 +178,7 @@ impl log::Log for Logger {
                 record.target(),
                 record.args()
             ));
+            system_log(record);
         }
     }
 

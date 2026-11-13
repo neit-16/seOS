@@ -25,8 +25,6 @@ struct Ui {
     len: usize,
     /// Finished lines in `input` (line mode).
     lines: usize,
-    /// Clients in raw mode (the shell): every byte, no echo, no editing.
-    raw: [bool; 256],
     /// The foreground program's pending read: (badge, token, offset, max length).
     reader: Option<(u64, Token, usize, usize)>,
 }
@@ -53,8 +51,22 @@ impl Ui {
         self.page.tail.store(tail, Ordering::Release);
     }
 
+    /// Raw mode (the shell): every byte, no echo, no editing. Kept in the `UiPage`.
     fn raw(&self, client: u64) -> bool {
-        self.raw.get(client as usize).copied().unwrap_or(false)
+        let word = &self.page.raw[(client / 64) as usize % 4];
+        client < 256 && word.load(Ordering::Relaxed) & (1 << (client % 64)) != 0
+    }
+
+    fn set_raw(&self, client: usize, on: bool) {
+        if client >= 256 {
+            return;
+        }
+        let (word, bit) = (&self.page.raw[client / 64], 1u64 << (client % 64));
+        if on {
+            word.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
     }
 
     fn input(&mut self, b: u8) {
@@ -107,9 +119,7 @@ impl Ui {
             while bits != 0 {
                 let client = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if let Some(r) = self.raw.get_mut(client) {
-                    *r = false;
-                }
+                self.set_raw(client, false);
                 if let Some((badge, token, _, _)) = self.reader
                     && ipc::badge_client(badge) as usize == client
                 {
@@ -192,9 +202,7 @@ impl Handler for Ui {
             }
             Op::Control if stdin && req.handle == abi::ui::RAW => {
                 let client = ipc::badge_client(badge) as usize;
-                if let Some(r) = self.raw.get_mut(client) {
-                    *r = req.offset != 0;
-                }
+                self.set_raw(client, req.offset != 0);
                 // Bytes typed in the other mode are meaningless in this one.
                 (self.len, self.lines) = (0, 0);
                 Reply::Now(Response::ok(0))
@@ -253,9 +261,8 @@ fn main(args: libos::Args) -> i64 {
         input: [0; INPUT],
         len: 0,
         lines: 0,
-        raw: [false; 256],
         reader: None,
     };
     ui.drain_log();
-    server::run(&mut ui)
+    server::run_owing(&mut ui, Some(&page.waiting))
 }

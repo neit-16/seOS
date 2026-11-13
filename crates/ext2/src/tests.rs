@@ -2,6 +2,17 @@
 //! (e2fsprogs; keg-only on Homebrew, so looked up in /opt/homebrew/opt/e2fsprogs/sbin).
 
 use super::*;
+
+const ME: Owner = Owner {
+    uid: 1000,
+    gid: 100,
+    perm: 0o644,
+};
+const DIR: Owner = Owner {
+    uid: 1000,
+    gid: 100,
+    perm: 0o755,
+};
 use std::process::Command;
 
 struct Image(Vec<u8>);
@@ -81,11 +92,11 @@ fn files_dirs_and_fsck() {
     let tmp = tempdir();
     let mut fs = Ext2::mount(Image(fresh_image(&tmp, 32))).unwrap();
     let now = 1_700_000_000;
-    let docs = fs.mkdir(ROOT, "docs", now).unwrap();
-    let note = fs.create(docs, "note.txt", now).unwrap();
+    let docs = fs.mkdir(ROOT, "docs", DIR, now).unwrap();
+    let note = fs.create(docs, "note.txt", ME, now).unwrap();
     assert_eq!(fs.write(note, 0, b"xin chao\n", now).unwrap(), 9);
     // A file past the direct and single-indirect blocks (12 + 1024 blocks = 4 MiB + 48 KiB).
-    let big = fs.create(ROOT, "big.bin", now).unwrap();
+    let big = fs.create(ROOT, "big.bin", ME, now).unwrap();
     let data = pattern(5 << 20, 3);
     for chunk in data.chunks(60_000).enumerate() {
         fs.write(big, chunk.0 as u64 * 60_000, chunk.1, now)
@@ -97,7 +108,8 @@ fn files_dirs_and_fsck() {
     assert_eq!(fs.stat(big).unwrap().size, data.len() as u64);
     // Many entries: directory blocks get appended.
     for i in 0..300 {
-        fs.create(docs, &format!("file-{i:03}.txt"), now).unwrap();
+        fs.create(docs, &format!("file-{i:03}.txt"), ME, now)
+            .unwrap();
     }
     assert_eq!(fs.lookup(docs, "file-299.txt").is_ok(), true);
     for i in (0..300).step_by(2) {
@@ -112,7 +124,7 @@ fn files_dirs_and_fsck() {
     }
     assert_eq!(names.iter().filter(|n| n.starts_with("file-")).count(), 150);
     // Rename across directories, remove, truncate.
-    let old = fs.mkdir(ROOT, "old", now).unwrap();
+    let old = fs.mkdir(ROOT, "old", DIR, now).unwrap();
     fs.rename(docs, "note.txt", old, "moved.txt", now).unwrap();
     assert_eq!(fs.resolve("/old/moved.txt").unwrap(), note);
     fs.rename(ROOT, "old", docs, "inner", now).unwrap();
@@ -132,11 +144,20 @@ fn files_dirs_and_fsck() {
     let (total, free) = fs.statfs();
     assert!(free < total);
     fs.sync().unwrap();
+    // Owners and permissions are stored, and chmod/chown change them.
+    let st = fs.stat(big).unwrap();
+    assert_eq!((st.uid, st.gid, st.perm), (1000, 100, 0o644));
+    fs.set_attr(big, Some(0o600), Some((0, 0))).unwrap();
+    let st = fs.stat(big).unwrap();
+    assert_eq!(
+        (st.uid, st.gid, st.perm, st.kind),
+        (0, 0, 0o600, Kind::File)
+    );
     let image = fs.blocks_mut().0.clone();
     fsck(&tmp, &image);
     assert_eq!(debugfs_cat(&tmp, &image, "/big.bin"), b"small");
     // A note written by us is readable by the host tools, and the reverse.
-    let n2 = fs.create(docs, "hello.txt", now).unwrap();
+    let n2 = fs.create(docs, "hello.txt", ME, now).unwrap();
     fs.write(n2, 0, b"from seOS\n", now).unwrap();
     fs.sync().unwrap();
     let image = fs.blocks_mut().0.clone();

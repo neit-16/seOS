@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use ext2::{Entry, Error, Kind, Stat};
+pub use ext2::{Entry, Error, Kind, Owner, Stat};
 
 use crate::cache::Cache;
 
@@ -18,8 +18,15 @@ pub trait Vfs {
     fn truncate(&mut self, ino: u32, now: u32) -> Result<(), Error>;
     /// The entry at `pos` and the position of the next, `None` at the end.
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error>;
-    fn create(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error>;
-    fn mkdir(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error>;
+    fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error>;
+    fn mkdir(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error>;
+    /// `chmod` (permission bits) and `chown` (owner, group).
+    fn set_attr(
+        &mut self,
+        ino: u32,
+        perm: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), Error>;
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error>;
     fn rmdir(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error>;
     fn rename(
@@ -57,11 +64,19 @@ impl Vfs for ext2::Ext2<Cache> {
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error> {
         ext2::Ext2::readdir(self, ino, pos)
     }
-    fn create(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
-        ext2::Ext2::create(self, dir, name, now)
+    fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
+        ext2::Ext2::create(self, dir, name, owner, now)
     }
-    fn mkdir(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
-        ext2::Ext2::mkdir(self, dir, name, now)
+    fn mkdir(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
+        ext2::Ext2::mkdir(self, dir, name, owner, now)
+    }
+    fn set_attr(
+        &mut self,
+        ino: u32,
+        perm: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        ext2::Ext2::set_attr(self, ino, perm, owner)
     }
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         ext2::Ext2::unlink(self, dir, name, now)
@@ -98,6 +113,7 @@ pub struct RamFs {
 
 struct Node {
     kind: Kind,
+    owner: Owner,
     parent: u32,
     name: String,
     data: Vec<u8>,
@@ -107,8 +123,14 @@ struct Node {
 
 impl RamFs {
     pub fn new(limit: usize) -> RamFs {
+        // `/tmp`: everyone may create files; only a file's owner may remove it (sticky bit).
         let root = Node {
             kind: Kind::Dir,
+            owner: Owner {
+                uid: 0,
+                gid: 0,
+                perm: 0o1777,
+            },
             parent: 1,
             name: String::new(),
             data: Vec::new(),
@@ -138,7 +160,14 @@ impl RamFs {
         Ok(n)
     }
 
-    fn add(&mut self, dir: u32, name: &str, kind: Kind, now: u32) -> Result<u32, Error> {
+    fn add(
+        &mut self,
+        dir: u32,
+        name: &str,
+        kind: Kind,
+        owner: Owner,
+        now: u32,
+    ) -> Result<u32, Error> {
         if name.is_empty() || name.len() > 255 {
             return Err(Error::NameTooLong);
         }
@@ -155,6 +184,7 @@ impl RamFs {
         } as u32;
         self.nodes[ino as usize] = Some(Node {
             kind,
+            owner,
             parent: dir,
             name: name.into(),
             data: Vec::new(),
@@ -214,6 +244,9 @@ impl Vfs for RamFs {
             kind: n.kind,
             mtime: n.mtime,
             links: 1,
+            uid: n.owner.uid,
+            gid: n.owner.gid,
+            perm: n.owner.perm,
         })
     }
     fn read(&mut self, ino: u32, pos: u64, buf: &mut [u8]) -> Result<usize, Error> {
@@ -289,11 +322,26 @@ impl Vfs for RamFs {
         };
         Ok(Some((entry, pos + 1)))
     }
-    fn create(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
-        self.add(dir, name, Kind::File, now)
+    fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
+        self.add(dir, name, Kind::File, owner, now)
     }
-    fn mkdir(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
-        self.add(dir, name, Kind::Dir, now)
+    fn mkdir(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
+        self.add(dir, name, Kind::Dir, owner, now)
+    }
+    fn set_attr(
+        &mut self,
+        ino: u32,
+        perm: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        let n = self.node(ino)?;
+        if let Some(p) = perm {
+            n.owner.perm = p & 0o7777;
+        }
+        if let Some((uid, gid)) = owner {
+            (n.owner.uid, n.owner.gid) = (uid, gid);
+        }
+        Ok(())
     }
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         self.remove(dir, name, Kind::File, now)

@@ -1,13 +1,13 @@
 # The seOS shell
 
-After the machine starts you see:
+After the machine starts you log in (see `accounts.md`), then see:
 
 ```
 Welcome to seOS. Type 'help' for the list of commands.
-/> 
+/home/alice> 
 ```
 
-The prompt shows the current directory. Type a command and press Enter. `help` lists everything.
+The shell runs as the user who logged in and starts in their home directory. The prompt shows the current directory. Type a command and press Enter. `help` lists everything.
 
 ## Editing the line
 
@@ -26,7 +26,7 @@ Accented letters (Vietnamese included) can be typed when the terminal sends UTF-
 
 Words are separated by spaces. Quote a word to keep spaces in it: `echo "a  b"`; single quotes keep `$` as is: `echo '$HOME'`. A backslash keeps the next character as is. `#` starts a comment.
 
-`$NAME` (or `${NAME}`) is replaced by the variable's value; `$?` by the exit code of the last command. `export NAME=value` sets a variable that programs started afterwards receive; `unset NAME` removes it; `export` alone lists them. `PATH` (default `/bin`) is where programs are looked up; `HOME` is `/home`.
+`$NAME` (or `${NAME}`) is replaced by the variable's value; `$?` by the exit code of the last command. `export NAME=value` sets a variable that programs started afterwards receive; `unset NAME` removes it; `export` alone lists them. `PATH` (default `/bin`) is where programs are looked up; `HOME` and `USER` are set at login.
 
 ## Joining commands
 
@@ -57,15 +57,15 @@ Only commands that change the shell itself are built in; they cannot be part of 
 | `history` | Show the last 100 commands |
 | `clear` | Clear the screen |
 | `time <command line>` | Run it, then print how long it took |
-| `exit [code]` | Leave the shell; a new one starts at once |
+| `exit [code]`, `logout` | Leave the shell: back to the login screen |
 
 ## Programs
 
-Everything else is a program in `/bin`: the commands of `/bin/core` (see `coreutils.md`: `ls`, `cat`, `grep`, `ps`, `shutdown`, …, and the editor `edit`, see `editor.md`) and the sample programs (`hello`, `counter [n]`, `spin`, `crash`, `greet`, `typing`, `parent`). A program elsewhere runs with its path: `./app`, `/home/sample`. Installing a program is copying it into `/bin`: `cp /home/sample /bin/hi`, then `hi`.
+Everything else is a program in `/bin`: the commands of `/bin/core` (see `coreutils.md`: `ls`, `cat`, `grep`, `ps`, `shutdown`, …, and the editor `edit`, see `editor.md`) and the sample programs (`hello`, `counter [n]`, `spin`, `crash`, `greet`, `typing`, `parent`). A program elsewhere runs with its path: `./app`, `/home/sample`. Installing a program is copying it into `/bin` (as root: `sudo cp /home/sample /bin/hi`), then `hi`. A copy keeps the original's permissions; a file runs only if it has an execute bit (`chmod 755 file`).
 
 The shell waits until a program ends, then shows the prompt again. While it runs, the program gets what you type and runs at the higher "focus" priority; Ctrl+C stops it (in a pipeline, the first program; the others end when their input closes).
 
-Exit codes in `$?`: the program's own code; 127 when the command does not exist (`command not found: xyz`); 126 when the file is not a program (`not a valid program`); 130 when the program was stopped by Ctrl+C or crashed.
+Exit codes in `$?`: the program's own code; 127 when the command does not exist (`command not found: xyz`); 126 when the file is not a program (`not a valid program`) or has no execute permission (`permission denied`); 130 when the program was stopped by Ctrl+C or crashed.
 
 ## At start
 
@@ -78,4 +78,5 @@ VirtualBox's *Machine → ACPI Shutdown* (on ARM VMs, a power button wired to a 
 ## If something goes wrong
 
 - A program that crashes is removed (`init` prints the fault) and the shell carries on.
-- If the shell itself ends or crashes, a new one starts within a few milliseconds.
+- If the shell itself ends or crashes, the login screen comes back.
+- If a system service crashes, it starts again on its own (`services.md`).
