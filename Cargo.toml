@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "drivers/pl011", "drivers/nvme", "apps/demo", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "apps/demo", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "xtask"]
 
@@ -15,6 +15,11 @@ fdt = "0.1.5"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.1", default-features = false }
 rand_chacha = { version = "0.10.0", default-features = false }
+# the virtio-net driver (PCI transport, virtqueues) and the TCP/IP stack.
+virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
+# Named only for virtio-drivers' `Transport` trait bounds; already in its dependency tree.
+zerocopy = { version = "0.8.40", default-features = false }
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
 # Our own crates (not counted as dependencies).
 resource = { path = "crates/resource" }
 abi = { path = "crates/abi" }
@@ -25,6 +30,7 @@ libos = { path = "crates/libos" }
 server = { path = "crates/server" }
 pl011 = { path = "drivers/pl011" }
 nvme = { path = "drivers/nvme" }
+virtio-net = { path = "drivers/virtio-net" }
 ext2 = { path = "crates/ext2" }
 usertimer = { path = "crates/usertimer" }
 

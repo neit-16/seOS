@@ -8,7 +8,7 @@
 use core::sync::atomic::Ordering;
 
 use abi::{NOTIFY_IRQ, NOTIFY_LOG, UiPage};
-use libos::sys;
+use libos::sel4 as sys;
 use pl011::Pl011;
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 

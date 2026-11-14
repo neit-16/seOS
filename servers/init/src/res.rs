@@ -33,6 +33,8 @@ pub fn init(bootinfo: &sel4::BootInfo) {
     let meta = unsafe { &mut *core::ptr::addr_of_mut!(META) };
     let mut a = Allocator::new(Sel4, meta);
     a.add_free_slots(bootinfo.empty().range());
+    // Keep split pieces for reuse (fast) until a quarter of the CNode is left.
+    a.set_merge_below(CNODE_SLOTS / 4);
     let first = bootinfo.untyped().start();
     for (i, d) in bootinfo.untyped_list().iter().enumerate() {
         a.add_untyped(

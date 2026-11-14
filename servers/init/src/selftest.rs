@@ -339,12 +339,27 @@ pub fn shared_timer() {
     let hz = crate::counter_hz();
     let ntfn = res::with(|r| r.alloc(TEST, ObjectBlueprint::Notification)).expect("notification");
     for ms in [10u64, 50, 100] {
-        let start = crate::counter();
-        res::set_timeout(start + hz * ms / 1000, ntfn).expect("set_timeout");
-        cap::<sel4::cap_type::Notification>(ntfn).wait();
-        let took = (crate::counter() - start) * 1_000_000 / hz;
-        let err = (took as i64 - (ms * 1000) as i64).abs();
-        assert!(err <= 10_000, "sleep {ms} ms woke after {took} us");
+        // Never early; late by at most the kernel tick (10 ms) plus host scheduling jitter.
+        // A busy Mac sometimes stalls the VM far longer (178 ms seen once): try again then.
+        let mut took = 0;
+        for _ in 0..3 {
+            let start = crate::counter();
+            res::set_timeout(start + hz * ms / 1000, ntfn).expect("set_timeout");
+            cap::<sel4::cap_type::Notification>(ntfn).wait();
+            took = (crate::counter() - start) * 1_000_000 / hz;
+            assert!(
+                took >= ms * 1000 - 100,
+                "sleep {ms} ms woke early, after {took} us"
+            );
+            if took <= ms * 1000 + 25_000 {
+                break;
+            }
+            log::warn!("shared timer: asked {ms} ms, woke after {took} us (host stall?); again");
+        }
+        assert!(
+            took <= ms * 1000 + 25_000,
+            "sleep {ms} ms woke after {took} us"
+        );
         log::info!("shared timer: asked {ms} ms, woke after {took} us");
     }
     // Cancelling must leave no pending signal.

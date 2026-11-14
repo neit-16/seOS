@@ -135,10 +135,10 @@ fn kernel_paddr(a: &mut Allocator<Mock>, slot: Slot) -> u64 {
 fn churn_returns_all_memory() {
     let mut a = setup(4096, &[(0x10_0000, 22, false), (0x80_0000, 23, false)]);
     let before = a.ram_free();
+    let slots_before = a.slots_free();
     assert_eq!(before, (1 << 22) + (1 << 23));
     let mix = [Obj::Small, Obj::Page, Obj::Small, Obj::Large, Obj::Page];
-    let mut slots_after_first = 0;
-    for round in 0..10_000 {
+    for _ in 0..10_000 {
         let slots: Vec<Slot> = mix.iter().map(|&o| a.alloc(1, o).unwrap()).collect();
         for &s in &slots {
             assert_eq!(
@@ -150,12 +150,9 @@ fn churn_returns_all_memory() {
         for s in slots {
             a.free(s).unwrap();
         }
-        // Pieces split off in round 0 keep their slots (no merging); after that, none may leak.
-        if round == 0 {
-            slots_after_first = a.slots_free();
-        }
+        // Freed halves merge back: every slot a split took is free again.
+        assert_eq!(a.slots_free(), slots_before, "slots leaked");
     }
-    assert_eq!(a.slots_free(), slots_after_first, "slots leaked");
     assert_eq!(a.ram_free(), before);
     assert_eq!(a.owner(1).used, 0);
     assert_eq!(a.owner(1).objects, 0);
@@ -249,4 +246,35 @@ fn copy_slots_are_freed_with_their_owner() {
     assert_eq!(a.slots_free(), after_one_round);
     assert!(after_one_round <= slots);
     assert_eq!(a.owner(3).objects, 0);
+}
+
+#[test]
+fn freeing_in_any_order_merges_all_splits() {
+    let mut a = setup(8192, &[(0x10_0000, 22, false)]);
+    let (ram, slots) = (a.ram_free(), a.slots_free());
+    let mut pages: Vec<Slot> = (0..1000).map(|_| a.alloc(1, Obj::Page).unwrap()).collect();
+    // Every other one first, then the rest backwards: halves come free out of order.
+    let odd: Vec<Slot> = pages.iter().copied().skip(1).step_by(2).collect();
+    pages.retain(|p| !odd.contains(p));
+    for s in odd.into_iter().chain(pages.into_iter().rev()) {
+        a.free(s).unwrap();
+    }
+    assert_eq!(a.slots_free(), slots);
+    assert_eq!(a.ram_free(), ram);
+    // The whole untyped can be taken again in one piece.
+    assert!(a.alloc(1, Obj::Untyped(22)).is_ok());
+}
+
+#[test]
+fn halves_are_kept_while_slots_are_plenty() {
+    let mut a = setup(8192, &[(0x10_0000, 22, false)]);
+    a.set_merge_below(100);
+    let slots = a.slots_free();
+    let p = a.alloc(1, Obj::Page).unwrap();
+    a.free(p).unwrap();
+    // The split pieces stay (10 levels: 20 slots), ready for the next page.
+    assert_eq!(a.slots_free(), slots - 20);
+    let q = a.alloc(1, Obj::Page).unwrap();
+    assert_eq!(a.slots_free(), slots - 21);
+    a.free(q).unwrap();
 }

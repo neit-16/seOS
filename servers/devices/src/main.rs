@@ -12,7 +12,7 @@ mod random;
 use core::sync::atomic::Ordering;
 
 use abi::{NOTIFY_IRQ, NOTIFY_TIMER};
-use libos::sys::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
+use libos::sel4::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 
 libos::entry!(main);
@@ -38,6 +38,8 @@ enum Wake {
     Caller(Token),
     /// `fs` (`ALARM`).
     Fs,
+    /// `net` (`ALARM` with `len` = 1).
+    Net,
     /// `init`'s restart timer (`DevPage::init_deadline`).
     Init,
 }
@@ -147,7 +149,8 @@ impl Handler for Devices {
                 let Some(free) = self.sleepers.iter().position(Option::is_none) else {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 };
-                self.sleepers[free] = Some((ticks() + delta.max(1), Wake::Fs));
+                let who = if req.len == 1 { Wake::Net } else { Wake::Fs };
+                self.sleepers[free] = Some((ticks() + delta.max(1), who));
                 self.rearm();
                 Reply::Now(Response::ok(0))
             }
@@ -222,6 +225,7 @@ impl Handler for Devices {
                 match token {
                     Wake::Caller(token) => ctx.respond(token, Response::ok(0)),
                     Wake::Fs => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
+                    Wake::Net => ipc().seL4_Signal(abi::CAP_NET_ALARM as seL4_Word),
                     Wake::Init => ipc().seL4_Signal(abi::CAP_INIT_ALARM as seL4_Word),
                 }
                 *s = None;

@@ -2,7 +2,10 @@
 //!
 //! Memory comes from seL4 untyped caps, split in halves (buddy style) down to the size of the
 //! object. Each object is the only child of its untyped piece, so freeing it is a revoke of the
-//! piece, after which seL4 resets the piece and it can be reused.
+//! piece, after which seL4 resets the piece and it can be reused. When both halves of a split
+//! are free again and CSlots run short, they are merged back (a revoke of their parent), so
+//! splits cannot use up `init`'s CNode. With slots to spare, split pieces are kept
+//! for the next allocation of their size, which is much faster.
 //!
 //! All bookkeeping lives in a caller-provided `[Meta]` (one entry per CSlot of the root CNode):
 //! lists are linked through it, so this crate never touches the heap. That lets the heap itself
@@ -70,6 +73,8 @@ pub struct Meta {
     next: Slot,
     prev: Slot,
     parent: Slot,
+    /// The other half of the split that made this piece (`NIL` for a root untyped).
+    buddy: Slot,
     paddr: u64,
     bits: u8,
     owner: Owner,
@@ -84,6 +89,7 @@ impl Meta {
         next: 0,
         prev: 0,
         parent: 0,
+        buddy: 0,
         paddr: 0,
         bits: 0,
         owner: 0,
@@ -96,6 +102,7 @@ impl Meta {
         next: NIL,
         prev: NIL,
         parent: NIL,
+        buddy: NIL,
         paddr: 0,
         bits: 0,
         owner: 0,
@@ -130,6 +137,8 @@ pub struct Allocator<'m, K: Kernel> {
     owners: [OwnerStats; MAX_OWNERS],
     kinds: [u32; KINDS],
     ram_free: u64,
+    /// Free halves merge back while fewer slots than this are free.
+    merge_below: usize,
 }
 
 impl<'m, K: Kernel> Allocator<'m, K> {
@@ -151,6 +160,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             owners: [owner; MAX_OWNERS],
             kinds: [0; KINDS],
             ram_free: 0,
+            merge_below: usize::MAX,
         }
     }
 
@@ -170,6 +180,11 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         let m = &mut self.meta[slot as usize];
         (m.paddr, m.bits, m.device) = (paddr, bits as u8, device);
         self.push_untyped(slot);
+    }
+
+    /// Merge free halves only while fewer than `slots` CSlots are free (default: always).
+    pub fn set_merge_below(&mut self, slots: usize) {
+        self.merge_below = slots;
     }
 
     pub fn set_limit(&mut self, owner: Owner, bytes: u64) {
@@ -350,8 +365,6 @@ impl<'m, K: Kernel> Allocator<'m, K> {
     }
 
     /// Takes a free RAM/device untyped of exactly `bits`, splitting a larger one if needed.
-    // shortcut: halves are never merged back, so heavy small-object churn fragments large
-    // untypeds; add buddy merging (revoke parent when both halves are free) if allocations fail.
     fn take_untyped(&mut self, bits: usize, device: bool) -> Result<Slot, Error> {
         let found = (bits..CLASSES)
             .find(|&b| self.free_untyped[device as usize][b] != NIL)
@@ -385,9 +398,10 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             return Err(Error::Kernel(e));
         }
         self.meta[piece as usize].state = State::Parent;
-        for (s, paddr) in [(lo, p.paddr), (hi, p.paddr + (1 << half))] {
+        for (s, buddy, paddr) in [(lo, hi, p.paddr), (hi, lo, p.paddr + (1 << half))] {
             self.meta[s as usize] = Meta {
                 parent: piece,
+                buddy,
                 paddr,
                 bits: half as u8,
                 device: p.device,
@@ -397,7 +411,26 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         Ok((lo, hi))
     }
 
+    /// Makes `s` a free untyped; merges it with its buddy (and on up) when that is free too.
     fn push_untyped(&mut self, s: Slot) {
+        let Meta { parent, buddy, .. } = self.meta[s as usize];
+        if buddy != NIL
+            && self.slots_free < self.merge_below
+            && self.meta[buddy as usize].state == State::FreeUntyped
+        {
+            self.unlink_untyped(buddy);
+            // Neither half has children, so this deletes just the two halves.
+            if self.kernel.revoke(parent).is_ok() {
+                self.free_slot(s);
+                self.free_slot(buddy);
+                return self.push_untyped(parent);
+            }
+            self.push_free(buddy);
+        }
+        self.push_free(s);
+    }
+
+    fn push_free(&mut self, s: Slot) {
         let m = &mut self.meta[s as usize];
         m.state = State::FreeUntyped;
         let (device, bits) = (m.device, m.bits as usize);

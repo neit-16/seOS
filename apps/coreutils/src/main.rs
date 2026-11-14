@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod edit;
 mod files;
+mod net;
 mod sys;
 mod text;
 mod users;
@@ -62,6 +63,7 @@ fn main(args: libos::Args) -> i64 {
         }
         "grep" | "head" | "tail" | "wc" | "sort" | "uniq" => text::run(name, rest),
         "chmod" | "chown" | "id" | "whoami" => users::run(name, rest),
+        "ifconfig" | "ping" | "fetch" | "httpd" => net::run(name, rest),
         "edit" => edit::run(rest),
         _ => sys::run(name, rest),
     }
@@ -79,6 +81,9 @@ fn message(e: Error) -> &'static str {
         Error::NotPermitted => "permission denied",
         Error::NotExecutable => "not a valid program",
         Error::NoMemory => "out of memory",
+        Error::TimedOut => "timed out",
+        Error::Refused => "connection refused",
+        Error::Closed => "connection closed",
         _ => "failed",
     }
 }

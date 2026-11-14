@@ -213,7 +213,7 @@ pub fn set_raw(raw: bool) -> Result<()> {
 }
 
 /// Raw mode: typed bytes waiting to be read (never blocks).
-fn stdin_pending() -> usize {
+pub fn stdin_pending() -> usize {
     console(0).control(abi::ui::PENDING, 0).unwrap_or(0) as usize
 }
 

@@ -10,7 +10,7 @@ use core::sync::atomic::Ordering;
 pub use ipc::{Op, Request, Response, Status};
 
 use libos::abi;
-use libos::sys::{seL4_IPCBuffer, seL4_MessageInfo, seL4_Word};
+use libos::sel4::{seL4_IPCBuffer, seL4_MessageInfo, seL4_Word};
 
 /// A request whose answer was deferred with [`Ctx::defer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +60,7 @@ impl Ctx {
         let (label, [value]) = r.encode();
         let slot = (abi::CAP_REPLY_FIRST + t.0) as seL4_Word;
         // Sending on a saved reply cap delivers the reply and empties the slot.
-        libos::sys::seL4_SendWithMRsWithoutIPCBuffer(
+        libos::sel4::seL4_SendWithMRsWithoutIPCBuffer(
             slot,
             seL4_MessageInfo::new(label, 0, 0, 1),
             Some(value),

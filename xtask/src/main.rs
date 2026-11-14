@@ -80,6 +80,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // it: Enter to the first line of `ls`; `cat | grep | wc -l` on 10 MiB.
     ("ls_first_line_us", 10_000),
     ("pipe_10mib_ms", 1_000),
+    // ping to the NAT gateway; TCP download at least 20 MB/s (a minimum: `_mbps`).
+    ("ping_gateway_us", 1_000),
+    ("net_tcp_mbps", 20),
 ];
 
 /// MVP budgets from the project plan.
@@ -96,6 +99,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("bin_bytes", 2 << 20),
     ("rust_loc", 50_000),
     ("deps", 20),
+    // M1: the system's size on the disk.
+    ("system_disk_bytes", 16 << 20),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -158,9 +163,10 @@ fn main() {
             .map(|()| println!("{}", qemu_disk().display())),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => vbox_test(),
+        Some("m1") => m1(platform),
         Some("setup") => setup(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
-        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|clean> [--platform qemu|vbox] [--release] [--disk-mib N]".into()),
+        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--disk-mib N]".into()),
     });
     if let Err(e) = result {
         eprintln!("xtask: {e}");
@@ -471,8 +477,10 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
         .env("FS_ELF", app_elf("fs"))
-        .env("LOGIN_SHA256", login_digest().0)
-        .env("LOGIN_LEN", login_digest().1.to_string())
+        .env("LOGIN_SHA256", digest("login").0)
+        .env("LOGIN_LEN", digest("login").1.to_string())
+        .env("NET_SHA256", digest("net").0)
+        .env("NET_LEN", digest("net").1.to_string())
         .args([
             subcommand,
             "-Zunstable-options",
@@ -488,11 +496,12 @@ fn cargo_sel4(subcommand: &str) -> Command {
     cmd
 }
 
-/// SHA-256 (hex) and length of the `login` binary: `init` runs exactly that image as root
-/// (ADR-23). Zeros when it is not built yet (`check` before `build`).
-fn login_digest() -> (String, usize) {
+/// SHA-256 (hex) and length of a program `init` trusts by its image: `login` runs as root
+/// (ADR-23), `net` gets the network card (ADR-24). Zeros when it is not built yet (`check`
+/// before `build`).
+fn digest(program: &str) -> (String, usize) {
     use sha2::{Digest, Sha256};
-    match fs::read(app_elf("login")) {
+    match fs::read(app_elf(program)) {
         Ok(elf) => {
             let hash: String = Sha256::digest(&elf)
                 .iter()
@@ -528,6 +537,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "bench",
             "-p",
             "login",
+            "-p",
+            "net",
         ])
         .args([
             "--release",
@@ -639,7 +650,12 @@ fn qemu_machine(machine: &str) -> Command {
             "file={},if=none,id=d0,format=raw",
             qemu_disk().display()
         ))
-        .args(["-device", "nvme,drive=d0,serial=os0"]);
+        .args(["-device", "nvme,drive=d0,serial=os0,addr=0x2"])
+        // user-mode networking like VirtualBox's NAT, with the guest's port 80 at
+        // the host's 8080. Slot 6 shares slot 2's INTx line, as the NIC and the disk do on
+        // VirtualBox, so the shared-interrupt path runs on both targets (ADR-24).
+        .args(["-netdev", "user,id=n0,hostfwd=tcp::8080-:80"])
+        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"]);
     match accel() {
         Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
         None => cmd.args(["-cpu", "cortex-a72"]),
@@ -674,6 +690,179 @@ fn dump_qemu_dtb() -> Result {
 
 /// Boots the image on QEMU, runs `steps` against the serial console and returns everything
 /// printed; the output is kept in `log_dir()/<log>.log`.
+/// The test host's HTTP server for `netbench`: `GET /bytes/<n>` answers `n` bytes.
+/// The guest reaches it at 10.0.2.2:18081 through QEMU's user networking or VirtualBox's NAT.
+fn host_server() -> Result {
+    use std::io::{Read, Write};
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if STARTED.get().is_some() {
+        return Ok(());
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:18081")
+        .map_err(|e| format!("test HTTP server on port 18081: {e}"))?;
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let n: usize = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.strip_prefix("/bytes/"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let block = vec![b'x'; 64 << 10];
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(block.len());
+                if conn.write_all(&block[..k]).is_err() {
+                    break;
+                }
+                left -= k;
+            }
+        }
+    });
+    let _ = STARTED.set(());
+    Ok(())
+}
+
+/// The M1 demo (`docs/demo/m1-script.md`): steps 2, 4, 6, 7, 8 and 10 of the first release
+/// demo, on a normal (not test) build, with a power off and a second boot.
+fn m1(platform: Platform) -> Result {
+    let first = m1_first_boot();
+    let second = [
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("/home/alice> "),
+        Step::Send("cat work/keep.txt\r"),
+        Step::Expect("saved before power off"),
+        Step::Send("sudo shutdown\r"),
+        Step::Expect("[sudo] password for alice: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("Powering off."),
+        Step::Off,
+    ];
+    match platform {
+        Platform::Qemu => {
+            let loader = build(Platform::Qemu, false, false)?;
+            disk_image(&qemu_disk(), None)?;
+            boot("m1-first-boot", &loader, &first)?;
+            boot("m1-second-boot", &loader, &second)?;
+        }
+        Platform::Vbox => {
+            vbox_session("m1-first-boot", Some(false), &first)?;
+            vbox_session("m1-second-boot", None, &second)?;
+        }
+    }
+    println!("M1 demo: PASS");
+    Ok(())
+}
+
+fn m1_first_boot() -> Vec<Step<'static>> {
+    vec![
+        // Step 2: log in; a wrong password is refused.
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("wrong\r"),
+        Step::Expect("Login incorrect"),
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("alice\r"),
+        Step::Expect("New password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("/home/alice> "),
+        // Step 4: files, processes, a pipe, redirection.
+        Step::Send("mkdir work; cd work\r"),
+        Step::Expect("/home/alice/work> "),
+        Step::Send("echo hi > a.txt; cp a.txt b.txt; mv b.txt c.txt\r"),
+        Step::Expect("> "),
+        Step::Send("ls | grep txt\r"),
+        Step::Expect("c.txt"),
+        Step::Send("cat a.txt\r"),
+        Step::Expect("hi"),
+        Step::Send("rm c.txt; ls\r"),
+        Step::Expect("a.txt"),
+        Step::Expect("> "),
+        Step::Send("ps\r"),
+        Step::Expect("net"),
+        Step::Expect("> "),
+        Step::Send("counter 100\r"),
+        Step::Expect("counter: 2"),
+        Step::Send("\x03"),
+        Step::Expect("> "),
+        Step::Send("kill 1\r"),
+        Step::Expect("kill: no such process: 1"),
+        // Step 6: the network through the NAT.
+        Step::Send("ifconfig\r"),
+        Step::Expect("inet 10.0.2.15/24 (DHCP)"),
+        Step::Expect("> "),
+        Step::Send("ping -c 5 8.8.8.8\r"),
+        Step::Expect("reply from 8.8.8.8"),
+        Step::Expect("ping statistics"),
+        Step::Expect("> "),
+        Step::Send("fetch http://example.com | grep title\r"),
+        Step::Expect("<title>Example Domain</title>"),
+        Step::Expect("> "),
+        // Step 7: a program that crashes, one that eats its memory; the system stays.
+        Step::Send("crash\r"),
+        Step::Expect("killed"),
+        Step::Expect("> "),
+        Step::Send("hog\r"),
+        Step::Expect("hog: out of memory after"),
+        Step::Expect("> "),
+        Step::Send("echo still alive\r"),
+        Step::Expect("still alive"),
+        // Step 8: another user's file is refused.
+        Step::Send("cat /home/bob/notes.txt\r"),
+        Step::Expect("cat: /home/bob/notes.txt: permission denied"),
+        // Step 10: write a file, power off (the next boot reads it back).
+        Step::Send("echo \"saved before power off\" > keep.txt\r"),
+        Step::Expect("> "),
+        Step::Send("sudo shutdown\r"),
+        Step::Expect("[sudo] password for alice: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("Powering off."),
+        Step::Off,
+    ]
+}
+
+fn httpd_check() -> Result {
+    host_get("Hello from seOS")
+}
+
+/// `GET /` from the guest's web server through the host's port 8080 (QEMU's hostfwd,
+/// VirtualBox's NAT port forwarding); the page must contain `want`.
+fn host_get(want: &str) -> Result {
+    use std::io::{Read, Write};
+    let mut s =
+        std::net::TcpStream::connect("127.0.0.1:8080").map_err(|e| format!("port 8080: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+    let mut page = String::new();
+    s.read_to_string(&mut page).map_err(|e| e.to_string())?;
+    if page.starts_with("HTTP/1.1 200") && page.contains(want) {
+        println!("host fetched the guest's web page through port 8080");
+        Ok(())
+    } else {
+        Err(format!("http://localhost:8080/ answered {page:?}"))
+    }
+}
+
 fn boot(log: &str, loader: &Path, steps: &[Step]) -> Result<String> {
     let mut child = qemu(loader)
         .stdin(Stdio::piped())
@@ -1053,6 +1242,35 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect("console back"),
         Step::Send("logs | grep svc:\r"),
         Step::Expect("svc: restarting fs (asked by pid"),
+        // the network, as root (it; the maintainer allows the real Internet).
+        Step::Send("ifconfig\r"),
+        Step::Expect("inet 10.0.2.15/24 (DHCP)"),
+        Step::Send("ping -c 3 10.0.2.2\r"),
+        Step::Expect("reply from 10.0.2.2: seq=1"),
+        Step::Expect("3 sent, 3 received"),
+        // ping reads the keyboard (for Ctrl+C) until it ends: wait for the prompt.
+        Step::Expect("> "),
+        Step::Send("ping -c 6 8.8.8.8\r"),
+        Step::Expect("reply from 8.8.8.8"),
+        Step::Expect("ping statistics"),
+        Step::Expect("> "),
+        Step::Send("fetch -o /tmp/example.html http://example.com\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK"),
+        Step::Send("grep title /tmp/example.html\r"),
+        Step::Expect("<title>Example Domain</title>"),
+        Step::Send("fetch https://example.com\r"),
+        Step::Expect("HTTPS is not supported yet"),
+        Step::Send("netbench\r"),
+        Step::Expect("netbench: "),
+        Step::Send("netcrash\r"),
+        Step::Expect("netcrash: the open connection got an error (Closed)"),
+        Step::Expect("netcrash: network back after"),
+        Step::Send("httpd 80\r"),
+        Step::Expect("httpd: serving /var/www on port 80"),
+        Step::Do(&httpd_check),
+        Step::Expect(" GET / 200"),
+        Step::Send("\x03"),
+        Step::Expect("> "),
         Step::Send("logs | grep nobody; logs | grep sudo:\r"),
         Step::Expect("login: failed for \"nobody\""),
         Step::Expect("sudo: alice runs whoami"),
@@ -1104,6 +1322,7 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 
 fn test(verbose: bool) -> Result {
     let loader = build(Platform::Qemu, false, true)?;
+    host_server()?;
     disk_image(&qemu_disk(), None)?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
@@ -1191,6 +1410,11 @@ fn budget(save: bool) -> Result {
             "bin_bytes",
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
         ),
+        // M1: the system on the disk (everything in the system partition's tree).
+        (
+            "system_disk_bytes",
+            tree_size(&root().join("target/qemu/rootfs"))?,
+        ),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
     ];
@@ -1239,6 +1463,21 @@ fn budget(save: bool) -> Result {
 }
 
 /// Total size of the files in `dir`.
+/// Bytes of the files under `dir`, subdirectories included.
+fn tree_size(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let m = e.metadata().map_err(|e| e.to_string())?;
+        total += if m.is_dir() {
+            tree_size(&e.path())?
+        } else {
+            m.len()
+        };
+    }
+    Ok(total)
+}
+
 fn dir_size(dir: &Path) -> Result<u64> {
     let mut total = 0;
     for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -1355,6 +1594,7 @@ fn bench(runs: usize, save: bool) -> Result {
         );
     }
     let loader = build(Platform::Qemu, true, true)?;
+    host_server()?;
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
         disk_image(&qemu_disk(), None)?;
@@ -1376,6 +1616,9 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("fsbench: done"),
                 Step::Send("pipebench\r"),
                 Step::Expect("pipebench: done"),
+                Step::Send("netbench\r"),
+                Step::Expect("netbench: "),
+                Step::Expect("> "),
             ],
         )?;
         let mut m = metrics(&out);
@@ -1404,8 +1647,10 @@ fn bench(runs: usize, save: bool) -> Result {
     let mut over = Vec::new();
     for &(k, v) in &medians {
         let budget = SPEED_BUDGETS.iter().find(|(n, _)| *n == k).map(|&(_, b)| b);
+        // Rates are minimums, times maximums.
+        let over_budget = |b: u64| if k.ends_with("_mbps") { v < b } else { v > b };
         let flag = match budget {
-            Some(b) if v > b => {
+            Some(b) if over_budget(b) => {
                 over.push(k);
                 format!("  OVER BUDGET ({b})")
             }
@@ -1595,10 +1840,18 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
 
 /// Demo commands installed as `#!/bin/demo` stubs (the others are self-test programs).
 const DEMO_COMMANDS: &[&str] = &[
-    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent", "wx",
+    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent", "wx", "hog",
 ];
 /// Measurement commands installed as `#!/bin/bench` stubs.
-const BENCH_COMMANDS: &[&str] = &["fsbench", "fscrash", "mkbig", "pipebench", "sectest"];
+const BENCH_COMMANDS: &[&str] = &[
+    "fsbench",
+    "fscrash",
+    "mkbig",
+    "netbench",
+    "netcrash",
+    "pipebench",
+    "sectest",
+];
 
 /// `/bin`: `core` and a `#!/bin/core` stub per command of apps/coreutils/commands.txt,
 /// the shell, `demo` with its stubs; `/home/sample`, a program to install by copying it.
@@ -1614,6 +1867,8 @@ fn install_programs(tree: &Path) -> Result {
     copy("bench", "bin/bench")?;
     copy("sample", "home/sample")?;
     copy("login", "bin/login")?;
+    fs::create_dir_all(tree.join("sbin")).map_err(|e| e.to_string())?;
+    copy("net", "sbin/net")?;
     let commands = fs::read_to_string(root().join("apps/coreutils/commands.txt"))
         .map_err(|e| e.to_string())?;
     let core = commands
@@ -1672,13 +1927,21 @@ fn install_accounts(tree: &Path) -> Result {
         "etc/groups",
         "# name:gid:members\nroot:0:\nadmin:10:alice\nusers:100:alice,bob\n",
     )?;
-    for d in ["var/log", "var/lib"] {
+    for d in ["var/log", "var/lib", "var/www"] {
         fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
     }
     // The first boot's seed (devices mixes it with its own entropy; fs replaces it every boot).
     let mut seed = [0u8; 32];
     urandom.read_exact(&mut seed).map_err(|e| e.to_string())?;
     fs::write(tree.join("var/lib/random-seed"), seed).map_err(|e| e.to_string())?;
+    // M1 step 8: a private file of bob's that alice tries to read.
+    fs::write(tree.join("home/bob/notes.txt"), "bob's private notes\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        tree.join("var/www/index.html"),
+        "<!doctype html>\n<title>seOS</title>\n<h1>Hello from seOS</h1>\n<p>Served by httpd on seL4.</p>\n",
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1693,7 +1956,9 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
             let rel = format!("/{}", path.strip_prefix(tree).unwrap().display());
             let is_dir = path.is_dir();
             let mode = match rel.as_str() {
-                "/etc/users" | "/var/lib/random-seed" => 0o100600,
+                "/etc/users" | "/var/lib/random-seed" | "/home/bob/notes.txt" => 0o100600,
+                // The network service's image: init starts it, nobody else needs it.
+                "/sbin/net" => 0o100700,
                 "/root" => 0o40700,
                 "/tmp" => 0o41777,
                 _ if is_dir => 0o40755,
@@ -1810,6 +2075,7 @@ fn vbox_create() -> Result {
         "--vram=16",
         "--nic1=nat",
         "--nic-type1=virtio",
+        "--natpf1=http,tcp,,8080,,80",
         "--usb-xhci=on",
         "--mouse=usbtablet",
         "--keyboard=usb",
@@ -1894,6 +2160,9 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
         "tcpserver",
         VBOX_SERIAL_PORT,
     ])?;
+    // VMs made have no port forwarding for httpd (host 8080 -> guest 80).
+    vbox_quiet(&["modifyvm", VM, "--natpf1", "delete", "http"]);
+    vbox(&["modifyvm", VM, "--natpf1", "http,tcp,,8080,,80"])?;
     vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
     println!("serial console: nc 127.0.0.1 {VBOX_SERIAL_PORT}");
     Ok(())
@@ -1903,9 +2172,10 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
 /// console input (the VirtualBox check), then the power button test. The output goes
 /// to logs/ (`log_dir`).
 fn vbox_test() -> Result {
+    host_server()?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
-    let log = vbox_session("vbox-demo", true, &demo_steps(&typed, &junk))?;
+    let log = vbox_session("vbox-demo", Some(true), &demo_steps(&typed, &junk))?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");
     }
@@ -1930,16 +2200,18 @@ fn vbox_test() -> Result {
     }
     println!("disk check on the host: PASS (e2fsck clean, /docs/note.txt read back)");
     let press = || vbox(&["controlvm", VM, "acpipowerbutton"]);
-    vbox_session("vbox-power-button", false, &power_button_steps(&press))?;
+    vbox_session("vbox-power-button", None, &power_button_steps(&press))?;
     println!("power button test: PASS");
     Ok(())
 }
 
 /// Starts the VM headless (rebuilding its disk when `rebuild`) and runs `steps` on its serial
 /// port. The VM is powered off afterwards in any case.
-fn vbox_session(log: &str, rebuild: bool, steps: &[Step]) -> Result<String> {
-    if rebuild {
-        vbox_run(false, Some("headless"), true)?;
+/// `rebuild`: `Some(selftest)` makes a fresh disk first (a test build or not); `None` boots the
+/// disk as it is.
+fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<String> {
+    if let Some(selftest) = rebuild {
+        vbox_run(false, Some("headless"), selftest)?;
     } else {
         vbox(&["startvm", VM, "--type", "headless"])?;
     }

@@ -58,6 +58,8 @@ pub const PROCESS_LIMIT: u64 = 16 << 20;
 const SERVER_LIMIT: u64 = 2 << 20;
 /// RAM that programs can never take: kept for the system servers.
 pub const SYSTEM_RESERVE: u64 = 8 << 20;
+/// A large page (heap growth in 2 MiB pieces).
+const LARGE: usize = 2 << 20;
 /// Where `init` maps a frame for a moment to fill it.
 const SCRATCH: usize = 0x60_0000_0000;
 /// `init`'s side of each process's `init` session: one page per process index.
@@ -70,6 +72,8 @@ const INIT_FS_PAGE: usize = 0x62_0000_1000;
 const INIT_EXEC: usize = 0x64_0000_0000;
 /// `init`'s mapping of the page it shares with `devices` (its timer, `devices`' waiters).
 const INIT_DEV_PAGE: usize = 0x62_0000_2000;
+/// `init`'s mapping of the page it shares with `net`.
+const INIT_NET_PAGE: usize = 0x62_0000_3000;
 /// `init`'s mapping of the system log ring it shares with `fs` (`abi::LOG_PAGES` pages).
 const INIT_LOG: usize = 0x62_0010_0000;
 /// Exit codes kept for a later `wait`.
@@ -85,6 +89,10 @@ pub enum Priority {
 const PRIO_UI: u8 = 200;
 const PRIO_DEVICES: u8 = 190;
 const PRIO_FS: u8 = 185;
+/// The same as `fs`: drivers sharing a PCIe line must not starve each other. If one has to
+/// wait (a new `net` starting while its card holds the shared line), round robin still gives it
+/// the CPU (ADR-24).
+const PRIO_NET: u8 = PRIO_FS;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -132,6 +140,7 @@ enum Kind {
     Ui,
     Devices,
     Fs,
+    Net,
 }
 
 struct Process {
@@ -147,9 +156,12 @@ struct Process {
     ntfn: Option<Slot>,
     /// Servers: where the next `MAP_PCI` BAR goes.
     mmio_next: usize,
+    /// Servers: the PCI functions it maps (`MAP_PCI`), whose INTx is disabled when it ends.
+    pci: Vec<usize>,
     /// The frames of its `fs` and console sessions, to share again with a restarted server.
     fs_frames: Vec<Slot>,
     ui_frames: Vec<Slot>,
+    net_frames: Vec<Slot>,
     /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
     exec_frames: Vec<Slot>,
     /// Who it runs as: carried in its badges, so servers know without asking.
@@ -189,9 +201,32 @@ fn ui_page() -> &'static abi::UiPage {
     unsafe { &*(INIT_UI_PAGE as *const abi::UiPage) }
 }
 
+fn net_page() -> &'static abi::NetPage {
+    // SAFETY: mapped at INIT_NET_PAGE in start_net before any use; fields are atomics.
+    unsafe { &*(INIT_NET_PAGE as *const abi::NetPage) }
+}
+
 fn dev_page() -> &'static abi::DevPage {
     // SAFETY: mapped at INIT_DEV_PAGE in start_servers before any use; fields are atomics.
     unsafe { &*(INIT_DEV_PAGE as *const abi::DevPage) }
+}
+
+/// The drivers of one PCIe INTx line. With one, the line signals it directly and it
+/// acknowledges the line itself. With more (`shared`), the line signals `init`, which signals
+/// every driver; each driver's `CAP_IRQ` is then a send cap to `init`'s notification (badge
+/// `NOTIFY_PCI_ACK0 << (8 * line + k)`), so its "acknowledge" tells `init` it is done, and
+/// `init` acknowledges the line once all are. A driver that acknowledged the line itself while
+/// another device still asserted it would make it fire again at once, waking that driver (if of
+/// higher priority) before the other could run: a livelock seen on QEMU and VirtualBox.
+#[derive(Default)]
+struct PciLine {
+    /// Process index and `init`'s send cap to its notification (`NOTIFY_IRQ`), per slot `k`.
+    holders: [Option<(usize, Slot)>; 8],
+    shared: bool,
+    /// Drivers signalled and not done yet (bit `k`).
+    pending: u8,
+    /// `init`'s badged send cap the line signals once shared.
+    to_init: Option<Slot>,
 }
 
 /// A process blocked in `WAIT`: its saved reply cap.
@@ -213,7 +248,8 @@ pub struct Processes {
     ecam: Vec<Slot>,
     /// IRQ handler caps of the four PCIe INTx lines, and which process holds each (`PCI_IRQ`).
     pci_irqs: [Option<Slot>; 4],
-    pci_irq_holder: [Option<usize>; 4],
+    /// The drivers of each PCIe INTx line (ADR-24).
+    pci_lines: [PciLine; 4],
     pci_irq_base: usize,
     /// The page shared with `fs`, and the send cap to its notification (`NOTIFY_CLIENTS`).
     fs_page: Option<Slot>,
@@ -224,6 +260,11 @@ pub struct Processes {
     fs_log: Option<Slot>,
     /// The system log ring's frames.
     log_frames: Vec<Slot>,
+    /// `net`: its process, the page it shares with `init`, the send cap to its
+    /// notification (`NOTIFY_CLIENTS`).
+    net: Option<usize>,
+    net_page: Option<Slot>,
+    net_signal: Option<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
     /// Objects that outlive a server, so it can start again: `ui`'s page, the IRQ handlers
@@ -273,13 +314,16 @@ impl Processes {
             fs: None,
             ecam: Vec::new(),
             pci_irqs: [None; 4],
-            pci_irq_holder: [None; 4],
+            pci_lines: Default::default(),
             pci_irq_base: 0,
             fs_page: None,
             fs_signal: None,
             fs_power: None,
             fs_log: None,
             log_frames: Vec::new(),
+            net: None,
+            net_page: None,
+            net_signal: None,
             hw: None,
             ui_page: None,
             ui_irq: None,
@@ -517,6 +561,10 @@ impl Processes {
             .fs
             .and_then(|f| self.procs[f].as_ref())
             .and_then(|p| p.ntfn);
+        let net_ntfn = self
+            .net
+            .and_then(|n| self.procs[n].as_ref())
+            .and_then(|p| p.ntfn);
         let (gpio_irq, init_ntfn, page) = (self.gpio_irq, self.init_ntfn, self.dev_page);
         if let Some(old) = self.dev_signal.take() {
             let _ = res::delete(old);
@@ -581,6 +629,15 @@ impl Processes {
                     )
                     .map_err(kernel)?;
                 signal = Some(send);
+                if let Some(net_ntfn) = net_ntfn {
+                    p.slot(abi::CAP_NET_ALARM)
+                        .mint(
+                            &abs(net_ntfn),
+                            CapRights::write_only(),
+                            abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
+                        )
+                        .map_err(kernel)?;
+                }
                 if let Some(fs_ntfn) = fs_ntfn {
                     p.slot(abi::CAP_ALARM)
                         .mint(
@@ -754,6 +811,183 @@ impl Processes {
         Ok(())
     }
 
+    /// Starts `net` from `/sbin/net`'s image: the network card's driver and TCP/IP
+    /// (ADR-3, ADR-24). It prints through `ui`, uses `devices` for time and its alarm, and takes
+    /// its card itself (`MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`). Running programs get a handle.
+    fn start_net(&mut self, image: &[u8]) -> Result<(), SpawnError> {
+        let (ui, devices) = (
+            self.ui.ok_or(SpawnError::NoSuchProgram)?,
+            self.devices.ok_or(SpawnError::NoSuchProgram)?,
+        );
+        let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let (devices_ep, devices_cnode) = self.procs[devices]
+            .as_ref()
+            .map(|p| (p.ep, p.cnode))
+            .unwrap();
+        let page = match self.net_page {
+            Some(page) => page,
+            None => {
+                let page = res::with(|r| -> Result<Slot, SpawnError> {
+                    let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+                    vspace::map(r, ROOT, VSPACE.cap(), page, INIT_NET_PAGE, Rights::RW)?;
+                    Ok(page)
+                })?;
+                self.net_page = Some(page);
+                page
+            }
+        };
+        if let Some(old) = self.net_signal.take() {
+            let _ = res::delete(old); // its notification died with the old net
+        }
+        let (mut signal, mut frames, mut fs_frames) = (None, Vec::new(), Vec::new());
+        let fs = self
+            .fs
+            .and_then(|f| self.procs[f].as_ref().map(|p| (f, p.ep, p.vspace)));
+        let memory = self.memory_of(Kind::Net);
+        let net = self.create(
+            Kind::Net,
+            image,
+            "net",
+            &["net"],
+            PRIO_NET,
+            None,
+            (0, 0, 0),
+            memory,
+            |r, p| {
+                let owner = owner_of(p.index);
+                frames = console(r, p, ui, ui_ep, ui_vspace)?;
+                p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
+                // Files (`/etc/network`), as root.
+                if let Some((fs, fs_ep, fs_vspace)) = fs {
+                    p.mint(abi::CAP_FS, fs_ep, ipc::badge(p.index as u64, 0))?;
+                    fs_frames = share(
+                        r,
+                        owner,
+                        p.vspace,
+                        abi::SHM_FS,
+                        owner_of(fs),
+                        cap(fs_vspace),
+                        abi::SESSIONS + p.index * abi::SESSION_STRIDE,
+                        abi::SHM_FS_SIZE,
+                    )?;
+                }
+                let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                let copy = r.alloc_copy(owner)?;
+                abs(copy)
+                    .copy(&abs(page), CapRights::all())
+                    .map_err(kernel)?;
+                vspace::map(r, owner, p.vspace, copy, abi::NET_PAGE, Rights::RW)?;
+                let send = r.alloc_copy(ROOT)?;
+                abs(send)
+                    .mint(
+                        &abs(ntfn),
+                        CapRights::write_only(),
+                        abi::NOTIFY_BADGE | abi::NOTIFY_CLIENTS,
+                    )
+                    .map_err(kernel)?;
+                signal = Some(send);
+                let alarm = slot_in(devices_cnode, abi::CAP_NET_ALARM);
+                let _ = alarm.delete();
+                alarm
+                    .mint(
+                        &abs(ntfn),
+                        CapRights::write_only(),
+                        abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
+                    )
+                    .map_err(kernel)
+            },
+        )?;
+        self.procs[net].as_mut().unwrap().ui_frames = frames;
+        self.procs[net].as_mut().unwrap().fs_frames = fs_frames;
+        self.net = Some(net);
+        self.net_signal = signal;
+        if let Some(s) = self
+            .services
+            .iter_mut()
+            .find(|s| s.which == crate::services::Which::Net)
+            && s.restarts_pending
+        {
+            s.restarts_pending = false;
+            s.restarts += 1;
+            log::warn!("net started again ({} restarts)", s.restarts);
+        }
+        self.service_started(crate::services::Which::Net, net);
+        self.reconnect_net()
+    }
+
+    /// Every program gets a handle to the (new) `net` and a session with it: the frames it had
+    /// with the old one, or new ones if it started while `net` was not running.
+    fn reconnect_net(&mut self) -> Result<(), SpawnError> {
+        let net = self.net.ok_or(SpawnError::NoSuchProgram)?;
+        let (net_ep, net_vspace) = self.procs[net].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let programs: Vec<usize> = (0..self.procs.len())
+            .filter(|&j| {
+                self.procs[j]
+                    .as_ref()
+                    .is_some_and(|p| p.kind == Kind::Program)
+            })
+            .collect();
+        for j in programs {
+            let p = self.procs[j].as_ref().unwrap();
+            let slot = slot_in(p.cnode, abi::CAP_NET);
+            let _ = slot.delete();
+            slot.mint(
+                &abs(net_ep),
+                CapRights::new(true, false, false, true),
+                ipc::badge_with_uid(j as u64, 0, p.uid as u64),
+            )
+            .map_err(kernel)?;
+            let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
+            let (old, vspace) = (p.net_frames.clone(), p.vspace);
+            let frames = res::with(|r| -> Result<Vec<Slot>, SpawnError> {
+                if old.is_empty() {
+                    return share(
+                        r,
+                        owner_of(j),
+                        cap(vspace),
+                        abi::SHM_NET,
+                        owner_of(net),
+                        cap(net_vspace),
+                        at,
+                        abi::SHM_NET_SIZE,
+                    );
+                }
+                for (k, &frame) in old.iter().enumerate() {
+                    let copy = r.alloc_copy(owner_of(j))?;
+                    abs(copy)
+                        .copy(&abs(frame), CapRights::all())
+                        .map_err(kernel)?;
+                    vspace::map(
+                        r,
+                        owner_of(net),
+                        cap(net_vspace),
+                        copy,
+                        at + k * PAGE,
+                        Rights::RW,
+                    )?;
+                }
+                Ok(old)
+            })?;
+            self.procs[j].as_mut().unwrap().net_frames = frames;
+        }
+        Ok(())
+    }
+
+    /// Asks `fs` for `/sbin/net` (`FsPage::want_net`, then a signal): `init` never calls `fs`.
+    fn want_net(&mut self) {
+        if let Some(signal) = self.fs_signal.filter(|_| self.fs.is_some()) {
+            // SAFETY: mapped in start_fs; init and fs only touch it atomically.
+            let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
+            page.want_net.store(1, Ordering::Release);
+            cap::<sel4::cap_type::Notification>(signal).signal();
+        }
+    }
+
+    fn service_stopped(&self, which: crate::services::Which) -> bool {
+        self.services.iter().any(|s| s.which == which && s.stopped)
+    }
+
     /// The memory budget of a system service, from the service table.
     fn memory_of(&self, kind: Kind) -> u64 {
         use crate::services::Which;
@@ -761,6 +995,7 @@ impl Processes {
             Kind::Ui => Which::Ui,
             Kind::Devices => Which::Devices,
             Kind::Fs => Which::Fs,
+            Kind::Net => Which::Net,
             Kind::Program => Which::Login,
         };
         self.services
@@ -830,6 +1065,14 @@ impl Processes {
             Which::Devices => self.start_devices(),
             Which::Fs => self.start_fs().and_then(|()| self.reconnect_fs()),
             Which::Login => self.start_leader(self.leader_args).map(drop),
+            Which::Net => {
+                // Its image is on the disk: fs sends it (NET_IMAGE), which starts it.
+                if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
+                    s.restarts_pending = true;
+                }
+                self.want_net();
+                return;
+            }
         };
         let s = self.services.iter_mut().find(|s| s.which == which).unwrap();
         match result {
@@ -941,7 +1184,7 @@ impl Processes {
         for (j, p) in self.procs.iter().enumerate() {
             let Some(p) = p
                 .as_ref()
-                .filter(|p| matches!(p.kind, Kind::Program | Kind::Fs))
+                .filter(|p| matches!(p.kind, Kind::Program | Kind::Fs | Kind::Net))
             else {
                 continue;
             };
@@ -963,15 +1206,19 @@ impl Processes {
         let fs = self.fs.ok_or(SpawnError::NoSuchProgram)?;
         let (fs_ep, fs_vspace) = self.procs[fs].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
         for (j, p) in self.procs.iter().enumerate() {
-            let Some(p) = p.as_ref().filter(|p| p.kind == Kind::Program) else {
+            let Some(p) = p
+                .as_ref()
+                .filter(|p| matches!(p.kind, Kind::Program | Kind::Net))
+            else {
                 continue;
             };
             let slot = slot_in(p.cnode, abi::CAP_FS);
             let _ = slot.delete();
+            // The uid goes with it, as at spawn (ADR-23).
             slot.mint(
                 &abs(fs_ep),
                 CapRights::new(true, false, false, true),
-                ipc::badge(j as u64, 0),
+                ipc::badge_with_uid(j as u64, 0, p.uid as u64),
             )
             .map_err(kernel)?;
             let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
@@ -1032,6 +1279,10 @@ impl Processes {
             page.ended[index / 64].fetch_or(bit, Ordering::Release);
             cap::<sel4::cap_type::Notification>(signal).signal();
         }
+        if let Some(signal) = self.net_signal.filter(|_| self.net.is_some()) {
+            net_page().ended[index / 64].fetch_or(bit, Ordering::Release);
+            cap::<sel4::cap_type::Notification>(signal).signal();
+        }
     }
 
     /// Starts program `name` with `args` (after the name), connected to the console, `devices`,
@@ -1083,9 +1334,9 @@ impl Processes {
             Some(pid) => Some(self.find(pid).ok_or(SpawnError::NoSuchProgram)?),
             None => None,
         };
-        let servers = [self.ui, self.devices, self.fs, connect]
+        let servers = [self.ui, self.devices, self.fs, connect, self.net]
             .map(|i| i.and_then(|i| self.procs[i].as_ref().map(|p| (i, p.ep, p.vspace))));
-        let (mut fs_frames, mut ui_frames) = (Vec::new(), Vec::new());
+        let (mut fs_frames, mut ui_frames, mut net_frames) = (Vec::new(), Vec::new(), Vec::new());
         let index = self.create(
             Kind::Program,
             image,
@@ -1133,9 +1384,24 @@ impl Processes {
                         size,
                     )?;
                 }
+                if let Some((net, ep, vspace)) = servers[4] {
+                    p.mint(abi::CAP_NET, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
+                    let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
+                    net_frames = share(
+                        r,
+                        owner,
+                        p.vspace,
+                        abi::SHM_NET,
+                        owner_of(net),
+                        cap(vspace),
+                        at,
+                        abi::SHM_NET_SIZE,
+                    )?;
+                }
                 Ok(())
             },
         )?;
+        self.procs[index].as_mut().unwrap().net_frames = net_frames;
         self.procs[index].as_mut().unwrap().fs_frames = fs_frames;
         self.procs[index].as_mut().unwrap().ui_frames = ui_frames;
         if focus {
@@ -1220,6 +1486,8 @@ impl Processes {
             ntfn: b.ntfn,
             mmio_next: abi::MMIO,
             fs_frames: Vec::new(),
+            net_frames: Vec::new(),
+            pci: Vec::new(),
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
             uid: ids.0,
@@ -1250,6 +1518,19 @@ impl Processes {
     /// Frees process `index`, wakes whoever waits for it, and keeps its exit code otherwise.
     fn end(&mut self, index: usize, code: i64) {
         let p = self.procs[index].take().expect("live process");
+        for &bdf in &p.pci {
+            let _ = self.pci_intx(bdf, false);
+        }
+        // Its IRQ send caps are freed with it (owned by it). A shared line it had not
+        // finished with must not stay masked.
+        for line in 0..4 {
+            for k in 0..8 {
+                if self.pci_lines[line].holders[k].is_some_and(|(h, _)| h == index) {
+                    self.pci_lines[line].holders[k] = None;
+                    self.pci_done(line, k);
+                }
+            }
+        }
         if p.kind == Kind::Devices {
             self.take_back_controls(&p);
         }
@@ -1289,6 +1570,7 @@ impl Processes {
             Kind::Ui => Some(Which::Ui),
             Kind::Devices => Some(Which::Devices),
             Kind::Fs => Some(Which::Fs),
+            Kind::Net => Some(Which::Net),
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
@@ -1300,6 +1582,11 @@ impl Processes {
             Kind::Devices => {
                 self.devices = None;
                 let w = &dev_page().waiting;
+                self.fail_owed(&w.current, &w.deferred);
+            }
+            Kind::Net => {
+                self.net = None;
+                let w = &net_page().waiting;
                 self.fail_owed(&w.current, &w.deferred);
             }
             Kind::Fs => {
@@ -1364,8 +1651,26 @@ impl Processes {
     pub fn handle_next(&mut self) {
         let (info, badge) = cap::<sel4::cap_type::Endpoint>(self.ep).recv(());
         if badge & abi::NOTIFY_BADGE != 0 {
-            // init's own notification: devices signalled the restart timer.
-            self.timer_fired();
+            // init's own notification: a shared PCIe line, or devices' restart timer.
+            for line in 0..4 {
+                if badge & (abi::NOTIFY_PCI_LINE0 << line) != 0 {
+                    let l = &mut self.pci_lines[line];
+                    for (k, holder) in l.holders.iter().enumerate() {
+                        if let Some((_, send)) = holder {
+                            l.pending |= 1 << k;
+                            cap::<sel4::cap_type::Notification>(*send).signal();
+                        }
+                    }
+                }
+                for k in 0..8 {
+                    if badge & (abi::NOTIFY_PCI_ACK0 << (8 * line + k)) != 0 {
+                        self.pci_done(line, k);
+                    }
+                }
+            }
+            if badge & abi::NOTIFY_TIMER != 0 {
+                self.timer_fired();
+            }
             return;
         }
         if badge & abi::FAULT_BADGE != 0 {
@@ -1437,9 +1742,42 @@ impl Processes {
                 }
                 _ => Response::err(Status::NotFound),
             },
+            abi::init::NET_IMAGE if Some(index) == self.fs => {
+                let len = req.offset as usize;
+                let result = self.map_exec(index, len).and_then(|copies| {
+                    // SAFETY: map_exec mapped `len` bytes of fs's buffer there until unmap_exec.
+                    let image = unsafe { core::slice::from_raw_parts(INIT_EXEC as *const u8, len) };
+                    let r = if !is_net(image) {
+                        log::error!("/sbin/net is not the net built with this system");
+                        Err(SpawnError::NoSuchProgram)
+                    } else if self.net.is_some()
+                        || self.service_stopped(crate::services::Which::Net)
+                    {
+                        Ok(())
+                    } else {
+                        self.start_net(image)
+                    };
+                    unmap_exec(copies);
+                    r
+                });
+                self.free_exec(index);
+                match result {
+                    Ok(()) => Response::ok(0),
+                    Err(e) => {
+                        log::error!("net: cannot start: {e:?}");
+                        Response::err(e.status())
+                    }
+                }
+            }
             abi::init::EXEC_BUFFER => match self.exec_buffer(index, req.offset as usize) {
                 Ok(()) => Response::ok(0),
-                Err(e) => Response::err(e.status()),
+                Err(e) => {
+                    log::warn!(
+                        "process {index}: EXEC buffer of {} bytes: {e:?}",
+                        req.offset
+                    );
+                    Response::err(e.status())
+                }
             },
             abi::init::LEADER_IMAGE if Some(index) == self.fs => {
                 let image = self.with_exec(index, req.offset as usize, |image| {
@@ -1651,7 +1989,10 @@ impl Processes {
                 self.free_exec(index);
                 match result {
                     Ok(pid) => Response::ok(pid),
-                    Err(e) => Response::err(e.status()),
+                    Err(e) => {
+                        log::warn!("spawn {name}: {e:?}");
+                        Response::err(e.status())
+                    }
                 }
             }
             _ => Response::err(Status::BadRequest),
@@ -1664,6 +2005,27 @@ impl Processes {
     fn map_pci(&mut self, index: usize, arg: u64) -> Result<usize, SpawnError> {
         let (bdf, bar) = ((arg & 0xff) as usize, (arg >> 8) as usize);
         let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
+        // The function has a driver again: it may interrupt.
+        if !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
+            self.procs[index].as_mut().unwrap().pci.push(bdf);
+            self.pci_intx(bdf, true)?;
+        }
+        if bar == abi::init::PCI_CONFIG_BAR as usize {
+            // The function's configuration page, for drivers that find their registers through
+            // PCI capabilities (virtio). Drivers are trusted (they program DMA anyway).
+            let p = self.procs[index].as_ref().unwrap();
+            let (owner, vspace, va) = (owner_of(index), p.vspace, p.mmio_next);
+            res::with(|r| -> Result<(), SpawnError> {
+                let copy = r.alloc_copy(owner)?;
+                abs(copy)
+                    .copy(&abs(page), CapRights::all())
+                    .map_err(kernel)?;
+                vspace::map(r, owner, cap(vspace), copy, va, Rights::Device)?;
+                Ok(())
+            })?;
+            self.procs[index].as_mut().unwrap().mmio_next += PAGE;
+            return Ok(va);
+        }
         if bar >= 6 {
             return Err(SpawnError::NoSuchProgram);
         }
@@ -1724,8 +2086,35 @@ impl Processes {
         Ok(va)
     }
 
-    /// `PCI_IRQ`: the handler cap of INTx line `spi` into the caller's `CAP_IRQ`, signalling its
-    /// bound notification with `NOTIFY_IRQ`.
+    /// Allows or forbids PCI function `bdf` to assert its INTx line (command register bit 10).
+    /// A driver that ends may leave its device asserting a line it shares with others, which
+    /// nobody would then clear; disabled, the device lets the line go (ADR-24).
+    fn pci_intx(&self, bdf: usize, on: bool) -> Result<(), SpawnError> {
+        let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
+        res::with(|r| -> Result<(), SpawnError> {
+            let copy = r.alloc_copy(ROOT)?;
+            abs(copy)
+                .copy(&abs(page), CapRights::all())
+                .map_err(kernel)?;
+            vspace::map(r, ROOT, VSPACE.cap(), copy, SCRATCH, Rights::Device)?;
+            let command = (SCRATCH + 4) as *mut u16;
+            // SAFETY: SCRATCH maps the function's configuration page; the command register is
+            // 16 bits at offset 4.
+            unsafe {
+                let v = command.read_volatile();
+                command.write_volatile(if on { v & !0x400 } else { v | 0x400 });
+            }
+            cap::<sel4::cap_type::UnspecifiedPage>(copy)
+                .frame_unmap()
+                .map_err(kernel)?;
+            r.free(copy)?;
+            Ok(())
+        })
+    }
+
+    /// `PCI_IRQ`: INTx line `spi` for the caller (its `CAP_IRQ`, signals with `NOTIFY_IRQ`).
+    /// The first driver of a line gets the line directly; a second one makes it shared
+    /// (`PciLine`, ADR-24).
     fn pci_irq(&mut self, index: usize, spi: u64) -> Result<(), SpawnError> {
         let line = (spi as usize)
             .checked_sub(self.pci_irq_base)
@@ -1735,27 +2124,124 @@ impl Processes {
         let ntfn = p.ntfn.ok_or(SpawnError::NoSuchProgram)?;
         let (owner, cnode) = (owner_of(index), p.cnode);
         let irq = self.pci_irqs[line].ok_or(SpawnError::NoSuchProgram)?;
-        if self.pci_irq_holder[line].is_some_and(|h| h != index && self.procs[h].is_some()) {
-            return Err(SpawnError::NoSuchProgram); // one driver per line
+        let init_ntfn = self.init_ntfn.ok_or(SpawnError::NoSuchProgram)?;
+        let l = &mut self.pci_lines[line];
+        if let Some(k) = l
+            .holders
+            .iter()
+            .position(|h| h.is_some_and(|(i, _)| i == index))
+        {
+            l.holders[k] = None; // asked again: start over
         }
-        res::with(|r| -> Result<(), SpawnError> {
-            let irq_ntfn = r.alloc_copy(owner)?;
-            abs(irq_ntfn)
+        let k = l
+            .holders
+            .iter()
+            .position(Option::is_none)
+            .ok_or(SpawnError::TooManyProcesses)?;
+        let others: Vec<(usize, usize)> = l
+            .holders
+            .iter()
+            .enumerate()
+            .filter_map(|(j, h)| h.map(|(i, _)| (j, i)))
+            .collect();
+        let shared = l.shared || !others.is_empty();
+        let switching = shared && !l.shared;
+        let to_init = l.to_init;
+        let cnode_of = |i: usize| self.procs[i].as_ref().map(|p| p.cnode);
+        let other_cnodes: Vec<(usize, Slot)> = others
+            .iter()
+            .filter_map(|&(j, i)| Some((j, cnode_of(i)?)))
+            .collect();
+        // A driver's CAP_IRQ on a shared line: its "acknowledge" signals init instead.
+        let ack_cap = |cnode: Slot, k: usize| -> Result<(), SpawnError> {
+            let slot = slot_in(cnode, abi::CAP_IRQ);
+            let _ = slot.delete();
+            slot.mint(
+                &abs(init_ntfn),
+                CapRights::write_only(),
+                abi::NOTIFY_BADGE | abi::NOTIFY_PCI_ACK0 << (8 * line + k),
+            )
+            .map_err(kernel)
+        };
+        let (send, new_to_init) = res::with(|r| -> Result<(Slot, Option<Slot>), SpawnError> {
+            let send = r.alloc_copy(owner)?;
+            abs(send)
                 .mint(
                     &abs(ntfn),
                     CapRights::write_only(),
                     abi::NOTIFY_BADGE | abi::NOTIFY_IRQ,
                 )
                 .map_err(kernel)?;
-            cap::<sel4::cap_type::IrqHandler>(irq)
-                .irq_handler_set_notification(cap(irq_ntfn))
-                .map_err(kernel)?;
-            slot_in(cnode, abi::CAP_IRQ)
-                .copy(&abs(irq), CapRights::all())
-                .map_err(kernel)
+            if !shared {
+                cap::<sel4::cap_type::IrqHandler>(irq)
+                    .irq_handler_set_notification(cap(send))
+                    .map_err(kernel)?;
+                let slot = slot_in(cnode, abi::CAP_IRQ);
+                let _ = slot.delete();
+                slot.copy(&abs(irq), CapRights::all()).map_err(kernel)?;
+                return Ok((send, None));
+            }
+            let mut new_to_init = None;
+            if switching {
+                let t = match to_init {
+                    Some(t) => t,
+                    None => {
+                        let t = r.alloc_copy(ROOT)?;
+                        abs(t)
+                            .mint(
+                                &abs(init_ntfn),
+                                CapRights::write_only(),
+                                abi::NOTIFY_BADGE | abi::NOTIFY_PCI_LINE0 << line,
+                            )
+                            .map_err(kernel)?;
+                        new_to_init = Some(t);
+                        t
+                    }
+                };
+                cap::<sel4::cap_type::IrqHandler>(irq)
+                    .irq_handler_set_notification(cap(t))
+                    .map_err(kernel)?;
+                for &(j, c) in &other_cnodes {
+                    ack_cap(c, j)?;
+                }
+            }
+            ack_cap(cnode, k)?;
+            Ok((send, new_to_init))
         })?;
-        self.pci_irq_holder[line] = Some(index);
+        let l = &mut self.pci_lines[line];
+        if new_to_init.is_some() {
+            l.to_init = new_to_init;
+        }
+        l.holders[k] = Some((index, send));
+        if switching {
+            l.shared = true;
+            l.pending = 0;
+            // The first driver may have been about to acknowledge through the cap just replaced:
+            // unmask now; a line still asserted fires again, into the shared path.
+            let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
+        }
+        if shared {
+            log::info!(
+                "pci: INTx line {spi} shared by {} drivers",
+                others.len() + 1
+            );
+        }
         Ok(())
+    }
+
+    /// Driver `k` of shared line `line` is done (or gone): once all are, the line is
+    /// acknowledged and can fire again.
+    fn pci_done(&mut self, line: usize, k: usize) {
+        let l = &mut self.pci_lines[line];
+        if !l.shared || l.pending & (1 << k) == 0 {
+            return;
+        }
+        l.pending &= !(1 << k);
+        if l.pending == 0
+            && let Some(irq) = self.pci_irqs[line]
+        {
+            let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
+        }
     }
 
     /// `DMA_ALLOC`: one 2 MiB page (physically contiguous) mapped at `abi::DMA`; its address.
@@ -1784,7 +2270,14 @@ impl Processes {
         let mut frames = Vec::new();
         let mapped = res::with(|r| -> Result<(), SpawnError> {
             for off in (0..len).step_by(PAGE) {
-                frames.push(map_new(r, owner, cap(vspace), abi::EXEC + off, Rights::RW)?);
+                frames.push(map_new(
+                    r,
+                    owner,
+                    cap(vspace),
+                    abi::EXEC + off,
+                    Rights::RW,
+                    false,
+                )?);
             }
             Ok(())
         });
@@ -1888,14 +2381,25 @@ impl Processes {
             return 0;
         };
         let len = bytes.div_ceil(PAGE) * PAGE;
-        if len == 0 || p.brk + len > abi::HEAP_BASE + abi::HEAP_MAX {
+        // A large request starts at the next 2 MiB boundary (dlmalloc takes separate pieces),
+        // so it is nearly all large pages.
+        let start = if len >= LARGE {
+            p.brk.next_multiple_of(LARGE)
+        } else {
+            p.brk
+        };
+        if len == 0 || start + len > abi::HEAP_BASE + abi::HEAP_MAX {
             return 0;
         }
         let vspace = cap(p.vspace);
-        let start = p.brk;
-        let mut frames = Vec::with_capacity(len / PAGE);
-        for page in (start..start + len).step_by(PAGE) {
-            match res::with(|r| map_new(r, owner, vspace, page, Rights::RW)) {
+        let end = start + len;
+        let mut frames = Vec::new();
+        let mut page = start;
+        while page < end {
+            // Whole 2 MiB pieces of the request get one large page each: one CSlot of init's
+            // fixed CNode instead of 512 (an 8 MiB Argon2 heap took 2,048).
+            let large = page % LARGE == 0 && end - page >= LARGE;
+            match res::with(|r| map_new(r, owner, vspace, page, Rights::RW, large)) {
                 Ok(frame) => frames.push(frame),
                 Err(_) => {
                     // All or nothing: give back what this request already got.
@@ -1903,8 +2407,9 @@ impl Processes {
                     return 0;
                 }
             }
+            page += if large { LARGE } else { PAGE };
         }
-        p.brk += len;
+        p.brk = end;
         start
     }
 }
@@ -1912,12 +2417,20 @@ impl Processes {
 /// Whether `image` is the `/bin/login` built with this system: same length, same SHA-256
 /// (both given to `init` at build time by xtask).
 fn is_login(image: &[u8]) -> bool {
+    matches_digest(image, env!("LOGIN_LEN"), env!("LOGIN_SHA256"))
+}
+
+/// Whether `image` is the `/sbin/net` built with this system.
+fn is_net(image: &[u8]) -> bool {
+    matches_digest(image, env!("NET_LEN"), env!("NET_SHA256"))
+}
+
+fn matches_digest(image: &[u8], len: &str, sha256_hex: &str) -> bool {
     use sha2::{Digest, Sha256};
-    let len: usize = env!("LOGIN_LEN").parse().unwrap_or(0);
-    if image.len() != len {
+    if image.len() != len.parse().unwrap_or(0) {
         return false;
     }
-    let want = env!("LOGIN_SHA256").as_bytes();
+    let want = sha256_hex.as_bytes();
     let got = Sha256::digest(image);
     want.len() == 64
         && got.iter().enumerate().all(|(i, b)| {
@@ -2058,7 +2571,7 @@ fn share(
 ) -> Result<Vec<Slot>, SpawnError> {
     let mut frames = Vec::new();
     for off in (0..size).step_by(PAGE) {
-        let frame = map_new(r, client, client_vspace, client_at + off, Rights::RW)?;
+        let frame = map_new(r, client, client_vspace, client_at + off, Rights::RW, false)?;
         frames.push(frame);
         let copy = r.alloc_copy(client)?;
         abs(copy)
@@ -2076,11 +2589,17 @@ fn map_new(
     vspace: sel4::cap::VSpace,
     vaddr: usize,
     rights: Rights,
+    large: bool,
 ) -> Result<Slot, ResError> {
-    if r.ram_free() < SYSTEM_RESERVE + PAGE as u64 {
+    let (size, kind) = if large {
+        (LARGE, FrameObjectType::LargePage)
+    } else {
+        (PAGE, FrameObjectType::GRANULE)
+    };
+    if r.ram_free() < SYSTEM_RESERVE + size as u64 {
         return Err(ResError::OutOfMemory);
     }
-    let frame = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
+    let frame = r.alloc(owner, kind.blueprint())?;
     vspace::map(r, owner, vspace, frame, vaddr, rights).inspect_err(|_| {
         let _ = r.free(frame);
     })?;
@@ -2187,9 +2706,9 @@ fn build(
             vspace::map(r, owner, vspace, frame, page, rights(flags)?)?;
         }
         for page in (abi::STACK_TOP - abi::STACK_SIZE..abi::STACK_TOP).step_by(PAGE) {
-            map_new(r, owner, vspace, page, Rights::RW)?;
+            map_new(r, owner, vspace, page, Rights::RW, false)?;
         }
-        let ipc = map_new(r, owner, vspace, abi::IPC_BUFFER, Rights::RW)?;
+        let ipc = map_new(r, owner, vspace, abi::IPC_BUFFER, Rights::RW, false)?;
         let arg_frame = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
         fill_frame(r, arg_frame, false, |dst| dst.copy_from_slice(&argbuf))?;
         vspace::map(r, owner, vspace, arg_frame, abi::ARGS, Rights::R)?;

@@ -126,10 +126,10 @@ fn asid_limit(pm: &mut Processes) {
     );
     res::with(|r| r.free_owner(TEST)).expect("free VSpaces");
     assert_eq!(run(pm, "hello", &[]), Exit::Code(0));
-    // ASID 0 is invalid, init has 1, ui, devices and fs one each: 251 are free.
-    assert_eq!(taken.len(), 251);
+    // ASID 0 is invalid, init has 1, ui, devices, fs and net one each: 250 are free.
+    assert_eq!(taken.len(), 250);
     log::info!(
-        "ASID limit: 251 address spaces besides init, ui, devices, fs; then spawn refused cleanly"
+        "ASID limit: 250 address spaces besides init, ui, devices, fs, net; then spawn refused cleanly"
     );
 }
 

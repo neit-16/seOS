@@ -35,13 +35,13 @@ After changing a program, `cargo xtask disk` (QEMU) or `cargo xtask image` / `vb
 | Entry | `entry!`, `Args` (`get`, `iter`), `exit` |
 | Environment | `var`, `vars`, `cwd`, `set_cwd`, `absolute` |
 | Console and streams | `print!`, `println!`, `eprintln!`, `read_line`, `read_stdin`, `write_stdout`, `set_raw`, `terminal_size`; `stdio::{fd, set_fd, Fd}` (fd 0-2: the console or an `fs` handle) |
-| Processes | `spawn`, `Command` (`arg`, `args`, `envs`, `cwd`, `stdin`, `stdout`, `stderr`, `focus`, `spawn`), `Stdio`, `which`, `wait`, `kill`, `getpid`, `Pid` |
+| Processes | `spawn`, `Command` (`arg`, `args`, `envs`, `cwd`, `stdin`, `stdout`, `stderr`, `focus`, `user`, `spawn`), `Stdio`, `which`, `wait`, `getpid`, `Pid`, `ids`, `Ids` |
 | Files | `fs::File` (`open`, `create`, `append`, `read`, `read_to_end`, `write_all`, `seek`, `metadata`, `handle`), `fs::{read, read_to_string, write, metadata, read_dir, create_dir, remove_file, remove_dir, rename, sync, statfs, pipe}` |
-| Time | `now` (monotonic, no system call), `sleep`, `wall_clock` |
-| System | `ps`, `meminfo`, `pci_devices`, `shutdown`, `reboot` |
+| Time | `now` (monotonic, no system call), `sleep`, `wall_clock`; `random` |
+| Network | `net::TcpStream` (`connect` with a timeout, `read`, `write`, `write_all`, `set_read_timeout`), `net::TcpListener` (`bind`, `accept`), `net::UdpSocket` (`bind`, `send_to`, `recv_from`, `set_read_timeout`), `net::resolve`; addresses are `core::net::{Ipv4Addr, SocketAddrV4}` |
+| System (`libos::sys`, counted apart, maintainer decision) | `ps`, `meminfo`, `kill`, `services`, `restart_service`, `shutdown`, `reboot`, `pci_devices`, `net_info`, `ping`; for drivers `map_pci`, `pci_irq`, `dma_alloc` |
 | Memory | heap (`alloc`: `Vec`, `Box`, `String`, `try_reserve` to see out-of-memory), `grow` |
 | Handles | `Handle` (`read`, `write`, `control`, `call`, `from_slot`), `connected`, `connect_shm` |
-| Drivers only | `map_pci`, `pci_irq`, `dma_alloc` |
 | Errors | `Error`, `Result` |
 
 Relative paths are taken from the current directory. A child gets this program's environment, current directory and streams unless `Command` says otherwise; `Stdio::Handle(file.handle())` passes a file or pipe end. Example: `ls | wc -l` by hand:
@@ -55,6 +55,6 @@ libos::wait(ls)?;
 libos::wait(wc)?;
 ```
 
-91 public items (methods included); the budget for the first release is 80. Every fallible call returns `libos::Result`.
+103 public items in the application API (methods included) and 13 in `libos::sys`; the budget for the first release is 80 for the application API. Raw seL4 calls for servers are `libos::sel4`. Every fallible call returns `libos::Result`.
 
 A panic prints its message on stderr and exits with code 101. A fault (bad memory access, executing data) is reported by `init`, which then ends the program; others keep running.

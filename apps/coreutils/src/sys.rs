@@ -50,7 +50,7 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             println!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC");
             0
         }
-        "free" => match libos::meminfo() {
+        "free" => match libos::sys::meminfo() {
             Ok(m) => {
                 let kib = |b: u64| b / 1024;
                 println!("{:>12} {:>12} {:>12}", "total", "used", "free");
@@ -66,7 +66,7 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
         },
         "ps" => ps(),
         "kill" => match args.first().and_then(|p| p.parse().ok()) {
-            Some(pid) => match libos::kill(pid) {
+            Some(pid) => match libos::sys::kill(pid) {
                 Ok(()) => 0,
                 Err(_) => {
                     eprintln!("kill: no such process: {pid}");
@@ -78,12 +78,12 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
         "sync" => libos::fs::sync().map_or_else(|e| fail("sync", "/", e), |()| 0),
         "shutdown" => {
             println!("Powering off.");
-            eprintln!("shutdown failed: {:?}", libos::shutdown());
+            eprintln!("shutdown failed: {:?}", libos::sys::shutdown());
             1
         }
         "reboot" => {
             println!("Restarting.");
-            eprintln!("reboot failed: {:?}", libos::reboot());
+            eprintln!("reboot failed: {:?}", libos::sys::reboot());
             1
         }
         "lspci" => lspci(),
@@ -94,7 +94,7 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
 
 fn ps() -> i64 {
     let mut procs = [abi::ProcInfo::default(); 64];
-    let Ok(n) = libos::ps(&mut procs) else {
+    let Ok(n) = libos::sys::ps(&mut procs) else {
         eprintln!("ps: failed");
         return 1;
     };
@@ -115,7 +115,7 @@ fn ps() -> i64 {
 /// `svc list`, `svc restart <name>`.
 fn svc(args: &[&str]) -> i64 {
     let mut list = [abi::ServiceInfo::default(); 8];
-    let n = match libos::services(&mut list) {
+    let n = match libos::sys::services(&mut list) {
         Ok(n) => n,
         Err(e) => return fail("svc", "services", e),
     };
@@ -148,7 +148,7 @@ fn svc(args: &[&str]) -> i64 {
         }
         ["restart", which] => match list[..n].iter().position(|s| name(s) == *which) {
             // Restarting fs drops its cache: write it back first.
-            Some(i) => match libos::fs::sync().and_then(|()| libos::restart_service(i)) {
+            Some(i) => match libos::fs::sync().and_then(|()| libos::sys::restart_service(i)) {
                 Ok(()) => {
                     println!("{which} restarted");
                     0
@@ -170,7 +170,7 @@ fn svc(args: &[&str]) -> i64 {
 
 fn lspci() -> i64 {
     let mut list = [abi::PciInfo::default(); 32];
-    let n = match libos::pci_devices(&mut list) {
+    let n = match libos::sys::pci_devices(&mut list) {
         Ok(n) => n,
         Err(e) => return fail("lspci", "devices", e),
     };

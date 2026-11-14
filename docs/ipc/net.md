@@ -1,0 +1,45 @@
+# The `net` protocol
+
+`net` (ADR-24) is the network card's driver and the TCP/IP stack (smoltcp) in one process. It serves sockets over the handle protocol (`docs/ipc/handle.md`, ADR-9). Every program has `CAP_NET` (badge = its process index and uid) and an 8 KiB session region shared with `net` at `SHM_NET`. Constants are in `abi::net`; programs use `libos::net` (and `libos::sys::{ping, net_info}`) rather than this protocol.
+
+## Sockets are handles
+
+A socket is a number in a table `net` keeps, at most 64 for all clients together. The client is identified by the badge (ADR-6), so a client can only use its own sockets. When a program ends, `init` sets its bit in `NetPage::ended` and signals `net` (`NOTIFY_CLIENTS`), which closes its sockets and forgets its waiting calls.
+
+`read`, `write` and `close` work as for files: `read` (word 1 = handle, `offset`, `len` in the session region) waits until data arrives and returns how much, 0 once the peer closed its side; `write` waits while the connection's send buffer is full and returns how much it took. `close` of a TCP connection sends what is left and a FIN in the background (at most 10 s).
+
+## Control codes
+
+Endpoints are packed as `ip << 16 | port`, IPv4 addresses in host order.
+
+| Code | Arguments | Reply |
+|---|---|---|
+| `TCP_CONNECT` 1 | `offset` = endpoint, `len` = timeout in ms (0: 10 s) | the handle once connected; `Refused`, `TimedOut` |
+| `TCP_LISTEN` 2 | `offset` = port (below 1024: uid 0 only) | a listening handle; `Exists` if the port is taken |
+| `ACCEPT` 3 | `len` = listening handle | the new connection's handle when a client connects; its endpoint (u64) at session offset 0 |
+| `UDP_BIND` 4 | `offset` = port (0: any free; below 1024: uid 0) | a UDP handle |
+| `SEND_TO` 5 | `offset` = endpoint, `len` = handle << 32 \| bytes at offset 0 | bytes sent |
+| `RECV_FROM` 6 | `len` = handle << 32 \| room | the datagram's length; sender at offset 0, data from offset 8 |
+| `RESOLVE` 7 | host name at offset 0, `len` bytes | its IPv4 address (DNS, three tries; a dotted address as is); `NotFound` |
+| `PING` 8 | `offset` = address, `len` = sequence number | the round trip in µs; `TimedOut` after 2 s |
+| `INFO` 9 | — | an `abi::NetInfo` at offset 0: MAC, link, address, prefix, gateway, DNS, how it was set, packet counts |
+| `SET_TIMEOUT` 10 | `offset` = ms (0: none), `len` = handle | later `read`s, `accept`s, `recv_from`s on it fail with `TimedOut` after that long |
+
+Calls that wait use deferred replies (`crates/server`): at most 32 at a time for all clients (`WouldBlock` beyond). Calls made before the address is known (DHCP still running) wait for it within their timeout.
+
+Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket or TCP buffer left), `TooLarge`, `TimedOut`, `Refused`, `Closed`, `NotFound` (no network card, unknown host).
+
+## Inside `net`
+
+- **Card:** virtio-net (modern or transitional, PCI vendor 1af4), through the `virtio-drivers` crate: 64 descriptors per queue, interrupts (INTx), no polling. `net` maps the function's configuration page and BARs (`MAP_PCI`), takes its line (`PCI_IRQ`, possibly shared with the disk) and a 2 MiB DMA region.
+- **Memory:** the DMA region holds the virtqueues and 160 bounce buffers of 2 KiB (384 KiB), then the TCP buffers: 52 chunks of 16 KiB + 16 KiB (one per TCP socket, listening sockets included). Everything is fixed at start: `net` uses about 2.6 MB (budget 4 MB).
+- **Stack:** smoltcp 0.14 with IPv4, ARP, ICMP, UDP, TCP, DHCP and DNS. Settings from DHCP, or static from `/etc/network`:
+
+  ```
+  address = 10.0.2.15/24     # or: dhcp (the default)
+  gateway = 10.0.2.2
+  dns = 10.0.2.3
+  ```
+
+- **Timers:** after every event, `net` asks `devices` for one alarm (`ALARM`, `len` = 1) at smoltcp's next deadline or the next call timeout, if that is sooner than the alarm already asked. An idle network has no deadline and no wake-up.
+- **Restart:** if `net` ends, the service manager starts it again from `/sbin/net` (which `fs` sends); calls it owed end with `Closed`, and old handles fail (`libos` reports `Closed`).

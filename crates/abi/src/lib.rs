@@ -37,6 +37,10 @@ pub const SHM_CONNECT_SIZE: usize = 64 << 10;
 /// Session with `fs` (file data).
 pub const SHM_FS: usize = 0x20_0003_0000;
 pub const SHM_FS_SIZE: usize = 64 << 10;
+/// Session with `net` (socket data). Small: every process has one, and a process
+/// must cost at most 256 KiB; socket data moves 8 KiB per call.
+pub const SHM_NET: usize = 0x20_0004_0000;
+pub const SHM_NET_SIZE: usize = 8 << 10;
 /// Server side: the session region of client `i` (its process index, from the badge) is at
 /// `SESSIONS + i * SESSION_STRIDE`.
 pub const SESSIONS: usize = 0x30_0000_0000;
@@ -59,6 +63,8 @@ pub const CAP_SERVE: usize = 7;
 pub const CAP_CONNECT: usize = 8;
 /// Handle to `fs` (files).
 pub const CAP_FS: usize = 9;
+/// Handle to `net` (sockets).
+pub const CAP_NET: usize = 10;
 /// Server extras: the IRQ handler, `IRQControl` (for `devices`' timer), and a send cap to the
 /// process's bound notification (for registering wake-ups).
 pub const CAP_IRQ: usize = 16;
@@ -89,6 +95,15 @@ pub const NOTIFY_POWER: u64 = 16;
 pub const NOTIFY_INIT_TIMER: u64 = 32;
 /// A send cap to `init`'s own notification (`devices` only), signalled at `init_deadline`.
 pub const CAP_INIT_ALARM: usize = 22;
+/// `devices` only: a send cap to `net`'s notification (`NOTIFY_TIMER`), for `ALARM` with
+/// `len` = 1.
+pub const CAP_NET_ALARM: usize = 23;
+/// `init`'s own notification: PCIe INTx line `i` fired while several drivers share it
+///; `init` signals each of them.
+pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
+/// `init`'s own notification: driver `k` of shared line `line` is done with an interrupt
+/// (`NOTIFY_PCI_ACK0 << (8 * line + k)`, k < 8); its `CAP_IRQ` signals this (ADR-24).
+pub const NOTIFY_PCI_ACK0: u64 = 1 << 16;
 
 /// Clients a server owes a reply, so that `init` can end those calls with `Closed` if the
 /// server dies (without MCS the reply caps die with it): bit `i` for process `i`.
@@ -178,11 +193,19 @@ pub mod init {
     /// (the shell before). `init` checks it is the login built with this system (its
     /// SHA-256), keeps a copy and starts it, again whenever it ends.
     pub const LEADER_IMAGE: u64 = 15;
+    /// From `fs` only: the image in its `EXEC` buffer is `/sbin/net`, checked like `login`'s;
+    /// `init` starts the `net` service from it unless it runs. `fs` sends it after
+    /// mounting and whenever `FsPage::want_net` is set.
+    pub const NET_IMAGE: u64 = 20;
     /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
-    /// caller at the next free place of its `MMIO` window. Reply: the address.
+    /// caller at the next free place of its `MMIO` window. Reply: the address. BAR 6 means the
+    /// function's 4 KiB configuration page (virtio finds its structures there).
     pub const MAP_PCI: u64 = 11;
+    pub const PCI_CONFIG_BAR: u8 = 6;
     /// Servers only: the IRQ handler for GIC interrupt `offset` (a PCIe INTx line) into
-    /// `CAP_IRQ`, signalling the caller's notification with `NOTIFY_IRQ`. One holder per line.
+    /// `CAP_IRQ`, signalling the caller's notification with `NOTIFY_IRQ`. Several drivers may
+    /// share a line: each services its device, then acknowledges `CAP_IRQ`, which
+    /// on a shared line tells `init` (it acknowledges the line once every driver did).
     pub const PCI_IRQ: u64 = 12;
     /// Servers only: `offset` bytes (at most `DMA_SIZE`) of physically contiguous RAM mapped at
     /// `DMA`. Reply: the physical address.
@@ -206,8 +229,9 @@ pub mod devices {
     pub const SHUTDOWN: u64 = 3;
     /// Resets the machine (PSCI SYSTEM_RESET). No reply.
     pub const REBOOT: u64 = 4;
-    /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`).
-    /// Replies at once; `fs` uses it to write cached data back within a second.
+    /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`), or
+    /// `net` if `len` = 1 (`CAP_NET_ALARM`). Replies at once; `fs` uses it to write cached data
+    /// back within a second, `net` for TCP/IP timers. System processes only.
     pub const ALARM: u64 = 7;
     /// Reply: 8 random bytes (salts, tokens).
     pub const RANDOM: u64 = 8;
@@ -306,6 +330,67 @@ pub struct FsPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
     /// Who `fs` owes a reply: the request in progress, clients waiting on a pipe.
     pub waiting: Waiting,
+    /// Set by `init` (then a `NOTIFY_CLIENTS` signal): send `/sbin/net` again (`NET_IMAGE`).
+    pub want_net: core::sync::atomic::AtomicU32,
+}
+
+/// Page shared by `init` and `net`: clients that ended (their sockets close) and who `net`
+/// owes a reply.
+#[repr(C)]
+pub struct NetPage {
+    pub ended: [core::sync::atomic::AtomicU64; 4],
+    pub waiting: Waiting,
+}
+
+/// Where `net` maps its `NetPage`.
+pub const NET_PAGE: usize = 0x40_0006_0000;
+
+/// `control` codes of `net` (`docs/ipc/net.md`). Addresses are IPv4 in host order;
+/// `ip << 16 | port` packs an endpoint. Sockets are handles: `read`, `write`, `close` as for
+/// files.
+pub mod net {
+    /// `offset` = endpoint, `len` = timeout in ms (0: 10 s). Reply when connected: the handle.
+    pub const TCP_CONNECT: u64 = 1;
+    /// `offset` = port (below 1024: root only). Reply: a listening handle.
+    pub const TCP_LISTEN: u64 = 2;
+    /// `len` = listening handle. Reply when a client connects: its handle; the client's
+    /// endpoint (u64) at session offset 0.
+    pub const ACCEPT: u64 = 3;
+    /// `offset` = port (0: any free port). Reply: a UDP handle.
+    pub const UDP_BIND: u64 = 4;
+    /// `offset` = destination endpoint, `len` = handle << 32 | bytes at session offset 0.
+    pub const SEND_TO: u64 = 5;
+    /// `len` = handle << 32 | room. Reply when a datagram arrives: its length; the sender's
+    /// endpoint (u64) at session offset 0, the data from offset 8.
+    pub const RECV_FROM: u64 = 6;
+    /// Host name at session offset 0, `len` bytes. Reply: its IPv4 address (DNS, or a dotted
+    /// address as is).
+    pub const RESOLVE: u64 = 7;
+    /// `offset` = address, `len` = sequence number. Reply when the echo reply arrives: the
+    /// round trip in µs; `TimedOut` after 2 s.
+    pub const PING: u64 = 8;
+    /// A `NetInfo` at session offset 0.
+    pub const INFO: u64 = 9;
+    /// `offset` = ms (0: none), `len` = handle: later `read`s and `accept`s fail with
+    /// `TimedOut` after that long.
+    pub const SET_TIMEOUT: u64 = 10;
+}
+
+/// `net::INFO`'s answer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    /// 1: link up.
+    pub link: u8,
+    /// 1: address from DHCP, 2: static (`/etc/network`), 0: none yet.
+    pub config: u8,
+    pub ip: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    pub dns: u32,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
 }
 
 /// `init`'s system log: a fixed 64 KiB ring that `init` appends its log records to
@@ -339,7 +424,7 @@ pub mod pci {
     pub const FIELDS: u64 = 16;
 }
 
-/// One PCI function, as `libos::pci_devices` assembles it from `PCI_INFO`.
+/// One PCI function, as `libos::sys::pci_devices` assembles it from `PCI_INFO`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PciInfo {
     /// device << 3 | function (bus 0).

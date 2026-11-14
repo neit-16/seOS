@@ -19,8 +19,8 @@
 
 | Limitation | Effect | When to address |
 |---|---|---|
-| Buddy halves are never merged | Churning many small objects fragments large untypeds | When large allocations start to fail: revoke the parent once both halves are free (`shortcut:` in `lib.rs`) |
-| Root CNode fixed at 2^14 slots | About 16,000 caps in `init` at most | earlier+: two-level CSpace once the number of processes grows |
+| Buddy halves merge only when slots run short | Above a quarter of the CNode free, split pieces are kept for reuse (fast `spawn`); below, freed halves merge back (a revoke of their parent) and give their slots back | — |
+| Root CNode fixed at 2^14 slots | About 16,000 caps in `init` at most; every frame takes one, so program heaps grow in 2 MiB pages where they can | Two-level CSpace if slots run short again (`METRIC init_slots_free` in test builds) |
 
 ## `init` CSpace layout
 

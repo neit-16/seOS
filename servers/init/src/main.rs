@@ -133,6 +133,8 @@ fn selftests_with_servers(pm: &mut process::Processes, start: u64) {
     let free = res::with(|r| r.ram_free());
     crate::out!("METRIC ram_free_bytes={free}");
     proctest::run_all(pm);
+    // init's free CSlots after the process tests (its CNode is fixed, `resource.md`).
+    crate::out!("METRIC init_slots_free={}", res::with(|r| r.slots_free()));
     // Log bytes lost because ui could not keep up with init (expected: 0).
     crate::out!("METRIC log_dropped_bytes={}", console::dropped());
     // Time spent in self-tests: bench subtracts it from the shell's prompt time.

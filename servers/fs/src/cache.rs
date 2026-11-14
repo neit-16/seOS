@@ -6,7 +6,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use libos::sys::{seL4_IPCBuffer, seL4_Word};
+use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 
 pub const BLOCK: usize = ext2::BLOCK;
 /// Most blocks read ahead: 128 KiB.
@@ -41,6 +41,11 @@ fn ipc() -> &'static mut seL4_IPCBuffer {
     unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
 }
 
+/// Acknowledges the disk's interrupt line (on a shared line, tells `init` this driver is done).
+pub fn ack_irq() {
+    ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
+}
+
 /// Waits until the disk has no command in flight. Returns the first command error and the other
 /// signals that arrived meanwhile (timer, clients ended), which the caller must not lose.
 pub fn wait_disk(disk: &mut nvme::Nvme) -> (Result<(), nvme::Error>, u64) {
@@ -50,7 +55,7 @@ pub fn wait_disk(disk: &mut nvme::Nvme) -> (Result<(), nvme::Error>, u64) {
         let bits = bits & !abi::NOTIFY_BADGE;
         if bits & abi::NOTIFY_IRQ != 0 {
             disk.complete(|_, r| first = first.and(r));
-            ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
+            ack_irq();
         }
         other |= bits & !abi::NOTIFY_IRQ;
     }

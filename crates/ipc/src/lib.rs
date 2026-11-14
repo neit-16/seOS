@@ -91,6 +91,9 @@ pub enum Status {
     IsDir = 11,
     NotEmpty = 12,
     NoSpace = 13,
+    // Network.
+    TimedOut = 14,
+    Refused = 15,
 }
 
 impl Status {
@@ -109,6 +112,8 @@ impl Status {
             11 => Status::IsDir,
             12 => Status::NotEmpty,
             13 => Status::NoSpace,
+            14 => Status::TimedOut,
+            15 => Status::Refused,
             _ => Status::BadRequest,
         }
     }
@@ -222,6 +227,8 @@ mod tests {
             Status::IsDir,
             Status::NotEmpty,
             Status::NoSpace,
+            Status::TimedOut,
+            Status::Refused,
         ] {
             assert_eq!(Status::from_label(s as u64), s);
         }

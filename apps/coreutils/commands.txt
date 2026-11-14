@@ -10,17 +10,21 @@ echo	print its arguments
 edit	edit a text file: edit <file>
 env	print the environment
 false	do nothing, unsuccessfully
+fetch	download a URL: fetch [-o file] http://host[:port]/path
 find	find files by name: find [dir] [-name pattern]
 free	memory: total, used, free
 grep	print lines containing a text: grep [-i] [-n] <text> [file]...
+httpd	serve the files of a directory: httpd [port] [dir]
 head	first lines: head [-n N] [file]...
 id	your user and groups
+ifconfig	network address, gateway, DNS, counters
 kill	end a process: kill <pid>
 logs	the system log (root and the admin group)
 ls	list a directory: ls [-l] [path]
 lspci	list PCI devices
 mkdir	create directories: mkdir <dir>...
 mv	move or rename: mv <from> <to>
+ping	send ICMP echo requests: ping [-c count] <host>
 ps	list processes: PID, state, memory, name
 reboot	restart the machine
 rm	remove files, or directories with -r: rm [-r] <path>...

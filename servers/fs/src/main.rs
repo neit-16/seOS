@@ -962,6 +962,10 @@ impl Fs {
     /// Closes the handles of the clients `init` reported ended, forgets their waiting requests
     /// and the tokens they shared but nobody redeemed.
     fn close_ended(&mut self, ctx: &mut Ctx) {
+        // init asks for the network service's image this way too (it never calls fs).
+        if page().want_net.swap(0, Ordering::AcqRel) != 0 {
+            send_image(self, "/sbin/net", abi::init::NET_IMAGE);
+        }
         let mut ended = [0u64; 4];
         for (e, w) in ended.iter_mut().zip(&page().ended) {
             *e = w.swap(0, Ordering::AcqRel);
@@ -1049,6 +1053,11 @@ impl Handler for Fs {
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
+        if bits & abi::NOTIFY_IRQ != 0 {
+            // No disk command in flight (wait_disk handles those): the line is shared with
+            // another device (ADR-24); say we are done with it.
+            cache::ack_irq();
+        }
         if bits & abi::NOTIFY_CLIENTS != 0 {
             self.close_ended(ctx);
         }
@@ -1115,9 +1124,15 @@ fn refresh_seed(fs: &mut Fs) {
 /// Reads `/bin/login` into an `EXEC` buffer and hands it to `init`, which starts the login
 /// screen from it (programs live on the disk, it; `init` never calls `fs`).
 fn send_shell(fs: &mut Fs) {
+    send_image(fs, "/bin/login", abi::init::LEADER_IMAGE);
+}
+
+/// Reads the program at `path` into an `EXEC` buffer and hands it to `init` with `code`
+/// (`LEADER_IMAGE`, `NET_IMAGE`); `init` checks it is the image built with the system.
+fn send_image(fs: &mut Fs, path: &str, code: u64) {
     let result = (|| -> Result<(), String> {
         let (m, ino) = fs
-            .resolve(&ROOT, "/bin/login")
+            .resolve(&ROOT, path)
             .map_err(|e| alloc::format!("{e:?}"))?;
         let v = fs.vfs(m).map_err(|e| alloc::format!("{e:?}"))?;
         let size = v.stat(ino).map_err(|e| alloc::format!("{e:?}"))?.size as usize;
@@ -1130,12 +1145,12 @@ fn send_shell(fs: &mut Fs) {
         if got != size {
             return Err("short read".into());
         }
-        init.call(Op::Control, abi::init::LEADER_IMAGE, size as u64, 0)
+        init.call(Op::Control, code, size as u64, 0)
             .map(drop)
             .map_err(|e| alloc::format!("{e:?}"))
     })();
     if let Err(e) = result {
-        eprintln!("fs: cannot hand /bin/login to init: {e}");
+        eprintln!("fs: cannot hand {path} to init: {e}");
     }
 }
 
@@ -1255,14 +1270,14 @@ fn selftest(disk: &mut nvme::Nvme) -> Result<(), nvme::Error> {
 
 fn start_disk() -> Result<nvme::Nvme, String> {
     let mut list = [abi::PciInfo::default(); 32];
-    let n = libos::pci_devices(&mut list).unwrap_or(0);
+    let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
     let dev = list[..n]
         .iter()
         .find(|d| d.class >> 8 == 0x0108)
         .ok_or_else(|| String::from("no NVMe controller on the PCIe bus"))?;
-    let regs = libos::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
-    let dma_pa = libos::dma_alloc(abi::DMA_SIZE).map_err(|e| alloc::format!("DMA: {e:?}"))?;
-    libos::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
+    let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
+    let dma_pa = libos::sys::dma_alloc(abi::DMA_SIZE).map_err(|e| alloc::format!("DMA: {e:?}"))?;
+    libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
     // SAFETY: init mapped BAR 0 at `regs` and the DMA region at abi::DMA for this process.
     unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa) }.map_err(|e| alloc::format!("{e:?}"))
 }
@@ -1339,6 +1354,7 @@ fn main(args: libos::Args) -> i64 {
     refresh_seed(&mut fs);
     fs.drain_log();
     send_services(&mut fs);
+    send_image(&mut fs, "/sbin/net", abi::init::NET_IMAGE);
     send_shell(&mut fs);
     if let Some(d) = fs.disk.as_mut() {
         let (total, free) = Vfs::statfs(d);

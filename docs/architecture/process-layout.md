@@ -11,6 +11,7 @@ earlier, extended (sessions, servers), earlier (`fs`, driver services), earlier 
 | `0x20_0001_0000` (`SHM_UI`) | Session with `ui`: 16 KiB (console data) | `RW` |
 | `0x20_0002_0000` (`SHM_CONNECT`) | Session with the server given to `spawn(.., connect)`: 64 KiB | `RW` |
 | `0x20_0003_0000` (`SHM_FS`) | Session with `fs`: 64 KiB (paths, file data, directory records) | `RW` |
+| `0x20_0004_0000` (`SHM_NET`) | Session with `net`: 8 KiB (socket data; small so a process stays within 256 KiB) | `RW` |
 | `0x30_0000_0000` (`SESSIONS`) | Servers only: client `i`'s session region at `SESSIONS + i * 64 KiB` | `RW` |
 | `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`, `GPIO`), `devices`' view of PCIe bus 0 (`ECAM`, 1 MiB), `fs`'s page shared with `init` (`FS_PAGE`), `devices`' page shared with `init` (`DEV_PAGE`: `init`'s wake-up time, owed replies), the system log ring (`LOG`, 64 KiB, `fs`) | `RW` / device |
 | `0x50_0000_0000` (`DMA`) | Servers only: 2 MiB of physically contiguous RAM from `DMA_ALLOC` (`fs`: NVMe queues and the block cache) | `RW` |
@@ -37,7 +38,8 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
 | 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
 | 9 `CAP_FS` | Handle to `fs` (files, docs/ipc/fs.md) |
-| 16-22 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), `IRQControl` (`devices`), send cap to the bound notification (`devices` for timer wake-ups; `fs` waits on it for disk completions), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer) |
+| 10 `CAP_NET` | Handle to `net` (sockets, docs/ipc/net.md) |
+| 16-23 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), `IRQControl` (`devices`), send cap to the bound notification (`devices` for timer wake-ups; `fs` waits on it for disk completions), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer), send cap to `net`'s notification (`devices`, `CAP_NET_ALARM`) |
 | 32-63 | Servers only: saved reply caps of deferred requests |
 
 Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.
@@ -48,7 +50,7 @@ Every process has a user id, a group id and a real user id, kept by `init` and i
 
 ## Requests to init
 
-Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXEC_BUFFER` (fresh memory at `EXEC` for a program's image), `SPAWN` (from that image; a `SpawnHeader` and the new `ARGS` strings in the session page; `focus` gives it the console), `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the leader), `GETUID` (`abi::ids`: uid, gid, real uid), `SVC_LIST` (`abi::ServiceInfo` records), `SVC_RESTART` (root only). `KILL` works on the caller's own processes, or any for root. For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; one holder per line), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (`init` signals `fs`, which syncs the disk and powers off); from `fs`: `LEADER_IMAGE` (the image in its `EXEC` buffer is `/bin/login`, checked against its built-in digest; `init` keeps a copy) and `SERVICES` (the text of `/etc/services`). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
+Handle protocol (`docs/ipc/handle.md`), `control` sub-codes in `abi::init`: `EXEC_BUFFER` (fresh memory at `EXEC` for a program's image), `SPAWN` (from that image; a `SpawnHeader` and the new `ARGS` strings in the session page; `focus` gives it the console), `WAIT` (deferred until the process ends; the exit code, or `KILLED` after a fault), `KILL`, `EXIT`, `GROW`, `GETPID`, `PS` (`abi::ProcInfo` records in the session page), `MEMINFO` (`abi::MemInfo`), `INTERRUPT` (from `ui` on Ctrl+C: ends the foreground program unless it is the leader), `GETUID` (`abi::ids`: uid, gid, real uid), `SVC_LIST` (`abi::ServiceInfo` records), `SVC_RESTART` (root only). `KILL` works on the caller's own processes, or any for root. For servers only: `MAP_PCI` (a PCI BAR into the caller's `MMIO` window; "BAR 6": the function's configuration page), `PCI_IRQ` (the handler of a PCIe INTx line into `CAP_IRQ`; a line shared by several drivers signals `init`, which signals each, ADR-24), `DMA_ALLOC` (2 MiB of contiguous RAM at `DMA`, its physical address in the reply); from `devices`: `POWER_BUTTON` (`init` signals `fs`, which syncs the disk and powers off); from `fs`: `LEADER_IMAGE` (the image in its `EXEC` buffer is `/bin/login`, checked against its built-in digest; `init` keeps a copy) `SERVICES` (the text of `/etc/services`) and `NET_IMAGE` (`/sbin/net`, checked against its digest). `init` keeps the last 64 exit codes nobody waited for yet. `init` never calls a server; servers call `init` (`ui` for `INTERRUPT`, `devices` for `POWER_BUTTON`, drivers at start), which cannot form a cycle.
 
 ## Server crashes (service manager)
 
@@ -68,7 +70,7 @@ A new instance gets the old one's place: every running program gets a handle to 
 
 ## Priorities (ADR-14)
 
-`init` 255, `ui` 200, `devices` 190, focused program 60 (`Priority::Focus`, also gets the console's input), background program 50. Equal priorities are time-sliced by the kernel (2 ms tick).
+`init` 255, `ui` 200, `devices` 190, `fs` and `net` 185 (equal: they share a PCIe line on VirtualBox, ADR-24), focused program 60 (`Priority::Focus`, also gets the console's input), background program 50. Equal priorities are time-sliced by the kernel (2 ms tick).
 
 ## Programs
 

@@ -21,6 +21,8 @@ fn main(args: libos::Args) -> i64 {
             args.get(2).and_then(|m| m.parse().ok()).unwrap_or(10),
         ),
         "pipebench" => pipebench(),
+        "netbench" => netbench(),
+        "netcrash" => netcrash(),
         "fsbench" => fsbench(),
         "fscrash" => {
             // Test builds only: fs panics on purpose; init starts it again.
@@ -266,11 +268,15 @@ fn sectest(mode: Option<&str>) -> i64 {
     );
     check(
         "power the machine off",
-        libos::shutdown() == Error::NotPermitted,
+        libos::sys::shutdown() == Error::NotPermitted,
+    );
+    check(
+        "listen on port 80",
+        libos::net::TcpListener::bind(80).err() == Some(Error::NotPermitted),
     );
     check(
         "restart a system service",
-        libos::restart_service(2) == Err(Error::NotPermitted),
+        libos::sys::restart_service(2) == Err(Error::NotPermitted),
     );
     let denied = |r: libos::Result<()>| r == Err(Error::NotPermitted);
     check(
@@ -297,7 +303,7 @@ fn sectest(mode: Option<&str>) -> i64 {
     check("redeem guessed handle tokens", guessed);
     // Process control: another user's processes and root's identity.
     let mut procs = [abi::ProcInfo::default(); 64];
-    let n = libos::ps(&mut procs).unwrap_or(0);
+    let n = libos::sys::ps(&mut procs).unwrap_or(0);
     let root_programs: alloc::vec::Vec<u64> = procs[..n]
         .iter()
         .filter(|p| p.uid == 0 && p.state != abi::state::SERVER)
@@ -305,9 +311,12 @@ fn sectest(mode: Option<&str>) -> i64 {
         .collect();
     check(
         "kill a root program (login)",
-        !root_programs.is_empty() && root_programs.iter().all(|&pid| libos::kill(pid).is_err()),
+        !root_programs.is_empty()
+            && root_programs
+                .iter()
+                .all(|&pid| libos::sys::kill(pid).is_err()),
     );
-    check("kill a system server", libos::kill(1).is_err());
+    check("kill a system server", libos::sys::kill(1).is_err());
     check(
         "start a program as root",
         Command::new("whoami").user(0, 0).spawn() == Err(Error::NotPermitted),
@@ -337,5 +346,94 @@ fn sectest(mode: Option<&str>) -> i64 {
     } else {
         println!("SECURITY TESTS: FAIL ({failed})");
         1
+    }
+}
+
+/// it speed budgets: round trip to the NAT gateway (10 pings, median) and TCP download
+/// from the test host (`xtask` serves `GET /bytes/<n>` on port 18081, which the NAT's
+/// 10.0.2.2 reaches).
+fn netbench() -> i64 {
+    use core::net::{Ipv4Addr, SocketAddrV4};
+    use libos::net::TcpStream;
+    let gateway = Ipv4Addr::new(10, 0, 2, 2);
+    let mut rtts: alloc::vec::Vec<u64> = (1..=10)
+        .filter_map(|seq| libos::sys::ping(gateway, seq).ok())
+        .map(|t| t.as_micros() as u64)
+        .collect();
+    rtts.sort_unstable();
+    if let Some(&median) = rtts.get(rtts.len() / 2) {
+        println!("METRIC ping_gateway_us={median}");
+    }
+    let run = || -> libos::Result<(u64, u64)> {
+        const BYTES: u64 = 32 << 20;
+        let start = libos::now();
+        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081), None)?;
+        let request = alloc::format!("GET /bytes/{BYTES} HTTP/1.1\r\nHost: host\r\n\r\n");
+        s.write_all(request.as_bytes())?;
+        let mut buf = alloc::vec![0u8; abi::SHM_NET_SIZE];
+        let mut total = 0u64;
+        loop {
+            let n = s.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+        }
+        Ok((total, (libos::now() - start).as_micros() as u64))
+    };
+    match run() {
+        Ok((bytes, us)) => {
+            let mbps = bytes * 1_000_000 / us.max(1) / (1 << 20);
+            println!("METRIC net_tcp_mbps={mbps}");
+            println!("netbench: {bytes} bytes in {} ms: done", us / 1000);
+            0
+        }
+        Err(e) => {
+            eprintln!("netbench: {e:?}");
+            1
+        }
+    }
+}
+
+/// the network service ends while a connection is open (root: `svc restart net`).
+/// The connection must fail with an error, not hang, and the network must come back.
+fn netcrash() -> i64 {
+    use core::net::{Ipv4Addr, SocketAddrV4};
+    use libos::net::TcpStream;
+    let gateway = Ipv4Addr::new(10, 0, 2, 2);
+    let run = || -> libos::Result<u64> {
+        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081), None)?;
+        s.write_all(b"GET /bytes/4194304 HTTP/1.1\r\nHost: host\r\n\r\n")?;
+        let mut buf = [0u8; 4096];
+        s.read(&mut buf)?;
+        let mut list = [abi::ServiceInfo::default(); 8];
+        let n = libos::sys::services(&mut list)?;
+        let net = list[..n]
+            .iter()
+            .position(|s| s.name.starts_with(b"net\0"))
+            .ok_or(libos::Error::NotFound)?;
+        libos::sys::restart_service(net)?;
+        match s.read(&mut buf) {
+            Ok(n) => println!("netcrash: the open connection still read {n} bytes"),
+            Err(e) => println!("netcrash: the open connection got an error ({e:?})"),
+        }
+        let start = libos::now();
+        for seq in 1..=50 {
+            if libos::sys::ping(gateway, seq).is_ok() {
+                return Ok((libos::now() - start).as_millis() as u64);
+            }
+            let _ = libos::sleep(core::time::Duration::from_millis(100));
+        }
+        Err(libos::Error::TimedOut)
+    };
+    match run() {
+        Ok(ms) => {
+            println!("netcrash: network back after {ms} ms");
+            0
+        }
+        Err(e) => {
+            eprintln!("netcrash: {e:?}");
+            1
+        }
     }
 }

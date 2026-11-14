@@ -14,10 +14,11 @@ Who holds which capability, and why. Slot numbers are in `crates/abi`; how `init
 | Holder | Capabilities | Why |
 |---|---|---|
 | `init` (root task) | All untyped memory, IRQControl (while `devices` is not running), the SMC cap (idem), every IRQ handler (created once at boot), its own notification, the pages it shares with `ui`, `devices`, `fs`, the log ring | It builds and frees every process (ADR-2, ADR-3) and restarts the services, so it must keep what a new instance needs |
-| Program (any user) | `CAP_INIT` (badge: its index), `CAP_FAULT`, stdin/stdout/stderr to `ui`, `CAP_DEVICES`, `CAP_FS` (badges: index + uid), its own endpoint `CAP_SERVE`, `CAP_CONNECT` if started with a connection | Process services, console, time and randomness, files |
+| Program (any user) | `CAP_INIT` (badge: its index), `CAP_FAULT`, stdin/stdout/stderr to `ui`, `CAP_DEVICES`, `CAP_FS`, `CAP_NET` (badges: index + uid), its own endpoint `CAP_SERVE`, `CAP_CONNECT` if started with a connection | Process services, console, time and randomness, files, sockets |
 | `ui` | The PL011's frame, the UART IRQ handler, its notification, the `UiPage` (log ring, foreground, owed calls), each client's console session | Console driver |
 | `devices` | RTC and GPIO frames, the GPIO IRQ handler, PCIe bus 0 configuration space (`ECAM`), **IRQControl** and the **SMC cap** (moved, not copied: they cannot be copied), send caps to `fs`'s and `init`'s notifications, the `DevPage` | Time, the shared kernel timer (patch 5), power off/reset (PSCI, patch 6), the power button, PCI discovery, the service manager's timer |
 | `fs` | `CAP_DEVICES`, the NVMe controller's BAR frames (`MAP_PCI`), its INTx IRQ handler (`PCI_IRQ`), 2 MiB of DMA memory (`DMA_ALLOC`), the `FsPage`, the log ring | Disk driver, file system, pipes, system log |
+| `net` (image checked like `login`'s) | `CAP_DEVICES`, `CAP_FS` (reads `/etc/network`), the network card's configuration page and BARs (`MAP_PCI`), its INTx line (`PCI_IRQ`, shared with the disk on VirtualBox), 2 MiB of DMA memory, the `NetPage` | Network driver and TCP/IP (ADR-24) |
 | `login` (privileged image) | The same caps as any program; runs as uid 0 | The only way to change identity (ADR-23) |
 
 `devices` gives IRQControl and the SMC cap back to `init` before it is freed, so a new `devices` can get them.
@@ -33,6 +34,7 @@ Who holds which capability, and why. Slot numbers are in `crates/abi`; how `init
 | Use other clients' handle numbers, guess handle tokens | Handles are per client (badge); tokens are random 64-bit values from `devices` |
 | Kill `login` or a system server | `KILL` only for the caller's own processes (or root) |
 | Power off, restart a service | `devices` and `init` refuse callers whose uid is not 0 |
+| Listen on a port below 1024 | `net` refuses callers whose uid is not 0 |
 | Read the UART's or the disk's registers | No mapping: the access faults and `init` kills the program |
 | Execute a data page | `ExecuteNever`: instruction fetch fault, killed |
 
@@ -40,5 +42,5 @@ Who holds which capability, and why. Slot numbers are in `crates/abi`; how `init
 
 - The seL4 kernel, with the six patches listed in ADR-17 and ADR-20.
 - `init` (all memory, all processes).
-- **Drivers that use DMA (`fs` with NVMe; later `net`, `ui`'s USB).** Without an IOMMU (VirtualBox ARM offers none) a device can read and write any physical memory, so the driver that programs it can too. Capability isolation does not cover device DMA. See `known-limits.md`.
+- **Drivers that use DMA (`fs` with NVMe, `net` with virtio-net; later `ui`'s USB).** Without an IOMMU (VirtualBox ARM offers none) a device can read and write any physical memory, so the driver that programs it can too. Capability isolation does not cover device DMA. See `known-limits.md`.
 - `fs` for file permissions, `login` for passwords.

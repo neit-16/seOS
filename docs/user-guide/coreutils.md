@@ -14,17 +14,21 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `edit <file>` | Edit a text file (see `editor.md`) |
 | `env` | Print the environment |
 | `false`, `true` | Exit with 1 / 0 |
+| `fetch [-o file] <url>` | HTTP download (see `network.md`) |
 | `find [dir] [-name pattern]` | Paths under `dir` whose name matches (`*` and `?` wildcards) |
 | `free` | Memory: total, used, free (KiB) |
 | `grep [-i] [-n] <text> [file]...` | Lines containing `text` (`-i`: ignore ASCII case, `-n`: line numbers). Exit 1 when nothing matched |
 | `head [-n N] [file]...`, `tail [-n N] [file]...` | First / last N lines (10 by default) |
+| `httpd [port] [dir]` | Web server for a directory (see `network.md`) |
 | `id` | Your user id, group id and groups |
+| `ifconfig` | Network address, gateway, DNS (see `network.md`) |
 | `kill <pid>` | End a process (your own; root: any) |
 | `logs` | The system log (root and `admin`), see `services.md` |
 | `ls [-l] [path]...` | List directories (`-l`: permissions, owner, group, size, date); directories end with `/` |
 | `lspci` | PCI devices |
 | `mkdir <dir>...` | Create directories |
 | `mv <from> <to>` | Move or rename (into `<to>` if it is a directory; not between `/tmp` and the disk) |
+| `ping [-c N] <host>` | ICMP echo with round-trip times; Ctrl+C prints the statistics |
 | `ps` | Processes: PID, state (`running`, `waiting`, `server`), memory, name |
 | `reboot`, `shutdown` | Restart / power off the machine (cached files are written first); root only |
 | `rm [-r] <path>...` | Remove files; `-r` also directories and their contents |

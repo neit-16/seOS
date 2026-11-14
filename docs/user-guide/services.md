@@ -1,6 +1,6 @@
 # System services and the system log
 
-seOS runs four system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files) and `login` (the login screen). `init` starts them in that order and starts them again when they end.
+seOS runs five system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files), `net` (the network card and TCP/IP, started from `/sbin/net` once the disk is mounted) and `login` (the login screen). `init` starts them in that order and starts them again when they end. After `net` starts again, programs' open connections report `connection closed`.
 
 ## If a service crashes
 

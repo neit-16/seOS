@@ -1,0 +1,8 @@
+[package]
+name = "virtio-net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+virtio-drivers.workspace = true
+zerocopy.workspace = true

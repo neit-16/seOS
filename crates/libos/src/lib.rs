@@ -9,8 +9,10 @@ extern crate alloc;
 
 pub mod fs;
 mod heap;
+pub mod net;
 mod process;
 pub mod stdio;
+pub mod sys;
 
 pub use process::{
     Args, Command, Ids, Stdio, absolute, cwd, ids, set_cwd, spawn, var, vars, which,
@@ -20,7 +22,8 @@ pub use stdio::{read_line, read_stdin, set_raw, terminal_size, write_stdout};
 use core::time::Duration;
 
 pub use abi;
-pub use sel4_sys as sys;
+/// Raw seL4 system calls (servers and drivers).
+pub use sel4_sys as sel4;
 use sel4_sys::{seL4_MessageInfo, seL4_Word};
 
 /// Process identifier, unique for the life of the system.
@@ -42,6 +45,10 @@ pub enum Error {
     IsDir,
     NotEmpty,
     NoSpace,
+    /// A network operation took longer than its timeout.
+    TimedOut,
+    /// The peer refused the connection.
+    Refused,
     /// Not a program (no ELF image, or a `#!` stub pointing at another stub).
     NotExecutable,
 }
@@ -62,6 +69,8 @@ impl From<ipc::Status> for Error {
             IsDir => Error::IsDir,
             NotEmpty => Error::NotEmpty,
             NoSpace => Error::NoSpace,
+            TimedOut => Error::TimedOut,
+            Refused => Error::Refused,
             Ok | BadRequest => Error::BadRequest,
         }
     }
@@ -120,7 +129,7 @@ pub(crate) fn init() -> Handle {
     Handle::from_slot(abi::CAP_INIT)
 }
 
-fn devices() -> Handle {
+pub(crate) fn devices() -> Handle {
     Handle::from_slot(abi::CAP_DEVICES)
 }
 
@@ -141,111 +150,9 @@ pub(crate) fn init_shm() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) }
 }
 
-/// The processes, into `out`; returns how many were written.
-pub fn ps(out: &mut [abi::ProcInfo]) -> Result<usize> {
-    let n = init().control(abi::init::PS, 0)? as usize;
-    let records = init_shm().as_ptr().cast::<abi::ProcInfo>();
-    for (i, slot) in out.iter_mut().take(n).enumerate() {
-        // SAFETY: init wrote `n` records into the page; read unaligned, they are plain data.
-        *slot = unsafe { records.add(i).read_unaligned() };
-    }
-    Ok(n.min(out.len()))
-}
-
-/// The system services (`init`'s service manager), into `out`; returns how many were written.
-pub fn services(out: &mut [abi::ServiceInfo]) -> Result<usize> {
-    let n = init().control(abi::init::SVC_LIST, 0)? as usize;
-    let records = init_shm().as_ptr().cast::<abi::ServiceInfo>();
-    for (i, slot) in out.iter_mut().take(n).enumerate() {
-        // SAFETY: init wrote `n` records into the page; read unaligned, they are plain data.
-        *slot = unsafe { records.add(i).read_unaligned() };
-    }
-    Ok(n.min(out.len()))
-}
-
-/// Root only: ends system service `index` (of [`services`]) and starts it again.
-pub fn restart_service(index: usize) -> Result<()> {
-    init()
-        .control(abi::init::SVC_RESTART, index as u64)
-        .map(drop)
-}
-
-/// Total and free RAM.
-pub fn meminfo() -> Result<abi::MemInfo> {
-    init().control(abi::init::MEMINFO, 0)?;
-    // SAFETY: init wrote a MemInfo at the start of the page.
-    Ok(unsafe { init_shm().as_ptr().cast::<abi::MemInfo>().read_unaligned() })
-}
-
-/// The PCI functions on bus 0, as `devices` found them.
-pub fn pci_devices(out: &mut [abi::PciInfo]) -> Result<usize> {
-    let n = devices().control(abi::devices::PCI_COUNT, 0)? as usize;
-    for (i, info) in out.iter_mut().take(n).enumerate() {
-        let get =
-            |f: u64| devices().control(abi::devices::PCI_INFO, i as u64 * abi::pci::FIELDS + f);
-        let id = get(abi::pci::FIELD_ID)?;
-        *info = abi::PciInfo {
-            bdf: id as u16,
-            vendor: (id >> 16) as u16,
-            device: (id >> 32) as u16,
-            irq: (id >> 48) as u16,
-            class: get(abi::pci::FIELD_CLASS)? as u32,
-            ..abi::PciInfo::default()
-        };
-        for k in 0..6 {
-            info.bar[k] = get(abi::pci::FIELD_BAR + k as u64)?;
-            info.bar_len[k] = get(abi::pci::FIELD_BAR_LEN + k as u64)?;
-        }
-    }
-    Ok(n.min(out.len()))
-}
-
-/// Servers only: maps BAR `bar` of PCI function `bdf` (bus 0) into this process and
-/// returns the address of its registers.
-pub fn map_pci(bdf: u16, bar: u8) -> Result<usize> {
-    init()
-        .control(abi::init::MAP_PCI, bdf as u64 | (bar as u64) << 8)
-        .map(|v| v as usize)
-}
-
-/// Servers only: takes the IRQ handler of GIC interrupt `spi` (a PCIe INTx line) into
-/// `CAP_IRQ`; it signals this process's notification with `NOTIFY_IRQ`.
-pub fn pci_irq(spi: u16) -> Result<()> {
-    init().control(abi::init::PCI_IRQ, spi as u64).map(drop)
-}
-
-/// Servers only: `len` bytes of physically contiguous RAM, mapped at `abi::DMA`; returns the
-/// physical address.
-pub fn dma_alloc(len: usize) -> Result<u64> {
-    init().control(abi::init::DMA_ALLOC, len as u64)
-}
-
-/// Powers the machine off, after writing cached file data to the disk. Returns only if that
-/// failed.
-pub fn shutdown() -> Error {
-    let _ = fs::sync();
-    devices()
-        .control(abi::devices::SHUTDOWN, 0)
-        .err()
-        .unwrap_or(Error::NotPermitted)
-}
-
-/// Resets the machine. Returns only if that failed.
-pub fn reboot() -> Error {
-    let _ = fs::sync();
-    devices()
-        .control(abi::devices::REBOOT, 0)
-        .err()
-        .unwrap_or(Error::NotPermitted)
-}
-
 /// Waits for `pid` to end and returns its exit code (`abi::init::KILLED` after a fault).
 pub fn wait(pid: Pid) -> Result<i64> {
     init().control(abi::init::WAIT, pid).map(|c| c as i64)
-}
-
-pub fn kill(pid: Pid) -> Result<()> {
-    init().control(abi::init::KILL, pid).map(drop)
 }
 
 pub fn getpid() -> Pid {

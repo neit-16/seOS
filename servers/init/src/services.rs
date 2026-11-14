@@ -18,6 +18,7 @@ pub enum Which {
     Ui,
     Devices,
     Fs,
+    Net,
     Login,
 }
 
@@ -43,7 +44,15 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "dma",
             "fs-page",
         ],
-        Which::Login => &["console", "devices", "fs", "set-user"],
+        Which::Net => &[
+            "console",
+            "devices",
+            "pci-device",
+            "pci-irq",
+            "dma",
+            "net-page",
+        ],
+        Which::Login => &["console", "devices", "fs", "net", "set-user"],
     }
 }
 
@@ -57,6 +66,8 @@ pub struct Service {
     /// Counter ticks of its recent crashes.
     crashes: Vec<u64>,
     pub restarts: u32,
+    /// Asked to start again, waiting for its image (`net`).
+    pub restarts_pending: bool,
     pub stopped: bool,
     /// Counter tick at which it should start again.
     pub due: Option<u64>,
@@ -67,6 +78,7 @@ pub fn table() -> Vec<Service> {
         ("ui", Which::Ui),
         ("devices", Which::Devices),
         ("fs", Which::Fs),
+        ("net", Which::Net),
         ("login", Which::Login),
     ]
     .into_iter()
@@ -78,6 +90,7 @@ pub fn table() -> Vec<Service> {
         index: None,
         crashes: Vec::new(),
         restarts: 0,
+        restarts_pending: false,
         stopped: false,
         due: None,
     })
@@ -194,12 +207,12 @@ pub fn check() {
     assert_eq!(delays, [Some(0), Some(100), Some(400), Some(1600), None]);
     assert!(fs.stopped);
     // Crashes more than a minute apart never stop it.
-    let login = &mut list[3];
+    let login = &mut list[4];
     assert!((0..10).all(|i| crashed(login, i * 61_000, hz) == Some(0)));
     assert!(apply(&mut list, "[fs]\nmemory = 4096\nrestart = never\n", false).is_ok());
     assert!(list[2].memory_kib == 4096 && !list[2].restart);
     assert!(apply(&mut list, "[fs]\ncaps = console\n", false).is_err());
-    assert!(apply(&mut list, "[net]\nrestart = always\n", false).is_err());
+    assert!(apply(&mut list, "[nope]\nrestart = always\n", false).is_err());
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
     log::info!("services: policy self-check passed");
