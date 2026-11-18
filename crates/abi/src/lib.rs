@@ -140,10 +140,14 @@ impl Waiting {
 
 /// Page shared by `init` and `devices`: `init`'s wake-up time (the service
 /// manager's restart backoff; ticks of `CNTVCT`, `u64::MAX` = none) and who `devices` owes.
+/// the wall clock as last set (µs since the epoch at counter 0; 0 = not set, use the
+/// RTC) and its source, which outlive a restart of `devices`.
 #[repr(C)]
 pub struct DevPage {
     pub init_deadline: core::sync::atomic::AtomicU64,
     pub waiting: Waiting,
+    pub wall_base_us: core::sync::atomic::AtomicU64,
+    pub clock_source: core::sync::atomic::AtomicU64,
 }
 
 /// Where `devices` maps its `DevPage`.
@@ -276,6 +280,20 @@ pub mod devices {
     pub const RANDOM: u64 = 8;
     /// `offset` = 8 bytes of entropy to mix in (`fs` sends the seed it keeps on the disk).
     pub const ADD_ENTROPY: u64 = 9;
+    /// `offset` = microseconds since the Unix epoch, `len` = its source (`clock::*`): sets the
+    /// wall clock. `net` (SNTP) and root only.
+    pub const SET_WALL_CLOCK: u64 = 10;
+    /// Reply: where the wall clock was last set from (`clock::*`).
+    pub const CLOCK_SOURCE: u64 = 11;
+    /// Sources of the wall clock.
+    pub mod clock {
+        /// The PL031 real-time clock, read at boot.
+        pub const RTC: u64 = 0;
+        /// SNTP, by `net`.
+        pub const NTP: u64 = 1;
+        /// Set by hand (`date -s`).
+        pub const MANUAL: u64 = 2;
+    }
     /// Reply: number of PCI functions found on bus 0.
     pub const PCI_COUNT: u64 = 5;
     /// `offset` = index * `pci::FIELDS` + field. Reply: that field of PCI function `index`.

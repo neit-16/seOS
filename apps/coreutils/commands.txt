@@ -10,7 +10,6 @@ echo	print its arguments
 edit	edit a text file: edit <file>
 env	print the environment
 false	do nothing, unsuccessfully
-fetch	download a URL: fetch [-o file] http://host[:port]/path
 find	find files by name: find [dir] [-name pattern]
 free	memory: total, used, free
 grep	print lines containing a text: grep [-i] [-n] <text> [file]...

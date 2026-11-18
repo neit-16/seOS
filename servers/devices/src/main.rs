@@ -26,8 +26,6 @@ struct Devices {
     pci: Option<pci::Pci>,
     random: random::Random,
     hz: u64,
-    boot_ticks: u64,
-    boot_wall: u64,
     /// Deadlines and who to wake.
     sleepers: [Option<(u64, Wake)>; SLEEPERS],
 }
@@ -98,6 +96,10 @@ fn watch_power_button(pin: u32) {
     ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
 }
 
+fn micros(ticks: u64, hz: u64) -> u64 {
+    (ticks as u128 * 1_000_000 / hz as u128) as u64
+}
+
 fn ticks() -> u64 {
     let t: u64;
     // SAFETY: the kernel lets EL0 read the virtual counter.
@@ -127,6 +129,7 @@ impl Handler for Devices {
                 | abi::devices::REBOOT
                 | abi::devices::ALARM
                 | abi::devices::ADD_ENTROPY
+                | abi::devices::SET_WALL_CLOCK
         );
         if req.op == Op::Control && privileged && ipc::badge_uid(badge) != 0 {
             return Reply::Now(Response::err(Status::NotPermitted));
@@ -195,9 +198,20 @@ impl Handler for Devices {
                 }
             }
             (Op::Control, abi::devices::WALL_CLOCK) => {
-                let since = (ticks() - self.boot_ticks) / self.hz;
-                Reply::Now(Response::ok(self.boot_wall + since))
+                let base = dev_page().wall_base_us.load(Ordering::Acquire);
+                Reply::Now(Response::ok((base + micros(ticks(), self.hz)) / 1_000_000))
             }
+            (Op::Control, abi::devices::SET_WALL_CLOCK)
+                if req.len <= abi::devices::clock::MANUAL =>
+            {
+                let base = req.offset.saturating_sub(micros(ticks(), self.hz)).max(1);
+                dev_page().wall_base_us.store(base, Ordering::Release);
+                dev_page().clock_source.store(req.len, Ordering::Release);
+                Reply::Now(Response::ok(0))
+            }
+            (Op::Control, abi::devices::CLOCK_SOURCE) => Reply::Now(Response::ok(
+                dev_page().clock_source.load(Ordering::Acquire),
+            )),
             _ => Reply::Now(Response::err(Status::BadRequest)),
         }
     }
@@ -279,13 +293,16 @@ fn main(args: libos::Args) -> i64 {
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
     // SAFETY: init maps the PL031's registers at abi::RTC; RTCDR (offset 0) is the time in seconds.
     let wall = unsafe { core::ptr::read_volatile(abi::RTC as *const u32) } as u64;
+    // The clock as set before a restart, if it was; else the RTC's.
+    if dev_page().wall_base_us.load(Ordering::Acquire) == 0 {
+        let base = (wall * 1_000_000).saturating_sub(micros(ticks(), hz));
+        dev_page().wall_base_us.store(base, Ordering::Release);
+    }
     let mut devices = Devices {
         power_pin,
         pci,
         random: random::Random::new(wall),
         hz,
-        boot_ticks: ticks(),
-        boot_wall: wall,
         sleepers: [None; SLEEPERS],
     };
     // Nothing is printed from here on (prints go through ui, which may now call devices).

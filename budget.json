@@ -1,15 +1,16 @@
 {
-  "init_bytes": 185296,
+  "init_bytes": 185288,
   "ui_bytes": 124776,
-  "fs_bytes": 108384,
-  "devices_bytes": 40672,
+  "fs_bytes": 108568,
+  "devices_bytes": 40848,
   "image_bytes": 767240,
-  "ram_used_bytes": 18847536,
+  "ram_used_bytes": 18851632,
   "init_ram_bytes": 1851392,
   "shell_bytes": 96184,
-  "core_bytes": 122512,
-  "bin_bytes": 580142,
-  "system_disk_bytes": 720165,
-  "rust_loc": 22547,
-  "deps": 12
+  "core_bytes": 115672,
+  "fetch_bytes": 792752,
+  "bin_bytes": 1366042,
+  "system_disk_bytes": 1512537,
+  "rust_loc": 23306,
+  "deps": 16
 }

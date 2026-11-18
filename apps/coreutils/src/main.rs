@@ -63,7 +63,7 @@ fn main(args: libos::Args) -> i64 {
         }
         "grep" | "head" | "tail" | "wc" | "sort" | "uniq" => text::run(name, rest),
         "chmod" | "chown" | "id" | "whoami" => users::run(name, rest),
-        "ifconfig" | "ping" | "fetch" | "httpd" => net::run(name, rest),
+        "ifconfig" | "ping" | "httpd" => net::run(name, rest),
         "edit" => edit::run(rest),
         _ => sys::run(name, rest),
     }

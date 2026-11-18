@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — HTTPS
+
+- `fetch https://…`: TLS 1.3 and 1.2 (rustls with ring), with the server's certificate checked against Mozilla's trusted authorities; `--cacert` adds a CA, nothing skips the check. `fetch` is now its own program, `/bin/fetch` (ADR-29).
+- The clock: `net` sets it once by SNTP after the network is up (`pool.ntp.org`; `ntp =` in `/etc/network`). `date` shows its source; root sets it with `date -s`.
+- `crates/tls`: TLS for programs.
+- Fixed: `fs` gave file times from its own start, not the clock's; a restart of `devices` lost a clock set since boot.
+
 ## 0.1.0 — MVP (2026-11)
 
 The first release, for VirtualBox 7.2+ on Apple Silicon Macs, as one OVA file.

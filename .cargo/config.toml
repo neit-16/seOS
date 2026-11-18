@@ -3,6 +3,9 @@ xtask = "run --quiet --package xtask --"
 
 [env]
 RUST_TARGET_PATH = { value = "support/targets", relative = true }
+# ring's C code for the seL4 target: no C library there (ADR-29).
+CFLAGS_aarch64_sel4 = "-ffreestanding -DRING_CORE_NOSTDLIBINC=1"
+
 
 [target.aarch64-sel4-roottask]
 rustflags = ["-Zunstable-options"]

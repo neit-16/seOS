@@ -29,7 +29,7 @@ To remove seOS: right-click **seOS** in VirtualBox → **Remove… → Delete al
 | A black window, nothing after 30 seconds | Close the window and choose **Power off**, then start again. If it stays black, send a serial log (below). |
 | The login screen is too large for the Mac's screen | **View → Scaled Mode** in the VM's window. The size inside seOS stays 1920 × 1080. |
 | The mouse pointer is offset | **Input → Mouse Integration** must be on (the default). |
-| `ping` or `fetch` gets no answer | The Mac must be online. HTTPS addresses are not supported, only `http://`. |
+| `ping` or `fetch` gets no answer | The Mac must be online. For HTTPS certificate errors, see `network.md`. |
 | The VM hangs before the login screen after you changed **Serial Ports** | Set Port 1 back to off, or to **Raw File** (below). The *Disconnected* mode hangs VirtualBox's firmware. |
 
 ## Sending a serial log with a bug report

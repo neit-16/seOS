@@ -45,11 +45,26 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             println!("up {}h {:02}m {:02}s", s / 3600, s / 60 % 60, s % 60);
             0
         }
-        "date" => {
-            let (y, mo, d, h, mi, s) = crate::civil(libos::wall_clock().unwrap_or(0));
-            println!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC");
-            0
-        }
+        "date" => match args {
+            [] => {
+                let (y, mo, d, h, mi, s) = crate::civil(libos::wall_clock().unwrap_or(0));
+                let source = match libos::sys::clock_source() {
+                    Ok(abi::devices::clock::NTP) => "ntp",
+                    Ok(abi::devices::clock::MANUAL) => "set by hand",
+                    _ => "rtc",
+                };
+                println!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC ({source})");
+                0
+            }
+            ["-s", secs] => match secs.parse() {
+                Ok(secs) => match libos::sys::set_wall_clock(secs) {
+                    Ok(()) => 0,
+                    Err(e) => fail("date", "the clock", e),
+                },
+                Err(_) => usage("date [-s <seconds since 1970>]"),
+            },
+            _ => usage("date [-s <seconds since 1970>]"),
+        },
         "free" => match libos::sys::meminfo() {
             Ok(m) => {
                 let kib = |b: u64| b / 1024;

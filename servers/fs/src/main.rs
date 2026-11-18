@@ -16,6 +16,7 @@ mod vfs;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
 use abi::fs as api;
@@ -181,7 +182,8 @@ struct Fs {
     pipes: Vec<Option<Pipe>>,
     shared: Vec<Shared>,
     users: Users,
-    boot_wall: u64,
+    /// (uptime, wall clock) in seconds when last read from `devices`.
+    wall: Cell<(u64, u64)>,
     alarm_set: bool,
     /// Started with `--selftest` (test builds): `CRASH` is accepted.
     selftest: bool,
@@ -244,8 +246,17 @@ fn path_at(shm: &[u8], off: usize, len: usize) -> Result<String, Status> {
 }
 
 impl Fs {
+    /// Seconds since the epoch; asks `devices` again each minute, which picks up SNTP's setting.
     fn now(&self) -> u32 {
-        (self.boot_wall + libos::now().as_secs()) as u32
+        let up = libos::now().as_secs();
+        let (at, wall) = self.wall.get();
+        if up >= at + 60
+            && let Ok(w) = libos::wall_clock()
+        {
+            self.wall.set((up, w));
+            return w as u32;
+        }
+        (wall + up - at) as u32
     }
 
     fn vfs(&mut self, m: Mount) -> Result<&mut dyn Vfs, Error> {
@@ -1324,7 +1335,7 @@ fn main(args: libos::Args) -> i64 {
         pipes: Vec::new(),
         shared: Vec::new(),
         users: Users::default(),
-        boot_wall: libos::wall_clock().unwrap_or(0),
+        wall: Cell::new((libos::now().as_secs(), libos::wall_clock().unwrap_or(0))),
         alarm_set: false,
         selftest: args.iter().any(|a| a == "--selftest"),
     };

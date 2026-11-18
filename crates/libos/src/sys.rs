@@ -32,6 +32,23 @@ pub fn restart_service(index: usize) -> Result<()> {
         .map(drop)
 }
 
+/// Root only: sets the wall clock to `secs` since the Unix epoch (`date -s`).
+pub fn set_wall_clock(secs: u64) -> Result<()> {
+    devices()
+        .call(
+            ipc::Op::Control,
+            abi::devices::SET_WALL_CLOCK,
+            secs * 1_000_000,
+            abi::devices::clock::MANUAL,
+        )
+        .map(drop)
+}
+
+/// Where the wall clock was last set from (`abi::devices::clock::*`).
+pub fn clock_source() -> Result<u64> {
+    devices().control(abi::devices::CLOCK_SOURCE, 0)
+}
+
 /// Total and free RAM.
 pub fn meminfo() -> Result<abi::MemInfo> {
     init().control(abi::init::MEMINFO, 0)?;

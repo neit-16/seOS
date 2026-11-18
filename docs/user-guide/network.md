@@ -1,12 +1,12 @@
 # The network
 
-seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU's user networking, it is `10.0.2.15`, the gateway (which is also the host) `10.0.2.2`, the DNS server `10.0.2.3` (QEMU) or the host's. HTTPS is not supported in this version.
+seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU's user networking, it is `10.0.2.15`, the gateway (which is also the host) `10.0.2.2`, the DNS server `10.0.2.3` (QEMU) or the host's. Once it has an address it sets its clock from the Internet (`time.cloudflare.com`, else `pool.ntp.org` or `time.google.com`), so that certificates can be checked.
 
 | Command | Does |
 |---|---|
 | `ifconfig` | Link, MAC address, IP address and how it was set (DHCP or static), gateway, DNS, packet counts |
 | `ping [-c N] <host>` | One echo request a second, with the round trip; Ctrl+C (or `-c N`) stops and prints the statistics |
-| `fetch [-o file] http://host[:port]/path` | Downloads with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. `https://` URLs say so: not supported yet |
+| `fetch [-v] [--cacert ca.pem] [-o file] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
 | `httpd [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, root only below 1024). One line per request; Ctrl+C stops it |
 
 Examples:
@@ -15,6 +15,7 @@ Examples:
 /root> ping -c 3 8.8.8.8
 /root> fetch http://example.com | grep title
 /root> fetch -o page.html http://example.com
+/root> fetch https://example.com | grep title
 /root> httpd 80
 ```
 
@@ -22,6 +23,19 @@ Examples:
 
 - **QEMU** (`cargo xtask run`): guest port 80 is the host's port 8080. Run `httpd 80` as root, then open `http://localhost:8080/` in a browser on the host.
 - **VirtualBox:** `cargo xtask vbox-create` and `vbox-run` set a NAT port forward from the host's 8080 to the guest's 80 (*Settings → Network → Port Forwarding*, rule `http`). Same address.
+
+## HTTPS errors
+
+| `fetch` says | Means |
+|---|---|
+| `the server's certificate has expired` / `is not valid yet` | The site's certificate is out of date, or seOS's clock is wrong: check `date` |
+| `the system clock is wrong; check it with date` | seOS's clock is before this release: the time could not be set (no Internet?). Root can set it: `date -s <seconds since 1970>` |
+| `the server's certificate is for another name` | The certificate belongs to another site: the address may be wrong, or someone is in the middle |
+| `not from a trusted authority (self-signed or unknown)` | Self-signed, or signed by a CA seOS does not know. For your own CA: `fetch --cacert ca.pem …` |
+
+## The clock
+
+`date` shows where the time came from: `ntp` (the Internet), `rtc` (the VM's clock, if the Internet did not answer) or `set by hand`. Other time servers, or none: `ntp = <host> [<host>...]` (tried in turn) or `ntp = off` in `/etc/network`.
 
 ## Static address
 
@@ -33,8 +47,8 @@ gateway = 192.168.56.1
 dns = 192.168.56.1
 ```
 
-`address = dhcp` (or no file) means DHCP.
+`address = dhcp` (or no file) means DHCP. The file may also hold `ntp = <host>` or `ntp = off`.
 
 ## Programs
 
-Programs use `libos::net`: `TcpStream::connect`, `TcpListener::bind` and `accept`, `UdpSocket`, `resolve(host)`, with timeouts (`docs/app-dev/getting-started.md`, `docs/ipc/net.md`). Their sockets close when they end.
+Programs use `libos::net`: `TcpStream::connect`, `TcpListener::bind` and `accept`, `UdpSocket`, `resolve(host)`, with timeouts (`docs/app-dev/getting-started.md`, `docs/ipc/net.md`). Their sockets close when they end. TLS: the `tls` crate (`TlsStream::connect(host, port, &[], None)`, then `read`/`write_all`), which adds about 750 KB to a program (ADR-29).

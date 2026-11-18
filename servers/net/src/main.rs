@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod nic;
+mod ntp;
 
 use alloc::string::String;
 use alloc::vec;
@@ -179,6 +180,8 @@ struct Net {
     /// When the alarm asked from `devices` fires (µs).
     alarm: Option<u64>,
     next_port: Cell<u16>,
+    /// The clock's SNTP query, until it is answered or given up.
+    ntp: Option<ntp::Ntp>,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -752,6 +755,110 @@ impl Net {
             .update_servers(&servers);
     }
 
+    /// The clock's SNTP query: resolve the server, send, wait for the answer; each attempt ends
+    /// at its deadline, then the next one waits twice as long.
+    fn sntp(&mut self) {
+        if !self.configured() {
+            return;
+        }
+        let Some(mut n) = self.ntp.take() else { return };
+        let at = now_us();
+        if n.deadline == 0 {
+            n.deadline = at + ntp::FIRST_WAIT_US;
+        }
+        if at >= n.deadline {
+            if let Some(udp) = n.udp.take() {
+                drop(self.sockets.remove(udp));
+            }
+            n.tries += 1;
+            if n.tries >= ntp::TRIES {
+                eprintln!(
+                    "net: no answer from the time servers ({}); keeping the RTC's time",
+                    n.servers.join(" ")
+                );
+                return;
+            }
+            n.server = n.servers[n.tries as usize % n.servers.len()].clone();
+            (n.addr, n.query) = (n.server.parse().ok(), None);
+            n.deadline = at + (ntp::FIRST_WAIT_US << n.tries);
+        }
+        if n.addr.is_none() {
+            n.addr = n.server.parse().ok();
+        }
+        if n.addr.is_none() && self.info.dns != 0 {
+            let iface = self.iface.as_mut().unwrap();
+            let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
+            match n.query {
+                None => {
+                    n.query = socket
+                        .start_query(iface.context(), &n.server, DnsQueryType::A)
+                        .ok()
+                }
+                Some(q) => match socket.get_query_result(q) {
+                    Ok(addrs) => n.addr = addrs.iter().map(|IpAddress::Ipv4(a)| *a).next(),
+                    Err(dns::GetQueryResultError::Pending) => {}
+                    Err(_) => n.query = None, // asked again at the next pump
+                },
+            }
+        }
+        let Some(addr) = n.addr else {
+            self.ntp = Some(n);
+            return;
+        };
+        let server = IpEndpoint::new(IpAddress::Ipv4(addr), ntp::PORT);
+        let udp = match n.udp {
+            Some(udp) => udp,
+            None => {
+                let buffer =
+                    || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 128]);
+                let mut socket = udp::Socket::new(buffer(), buffer());
+                let _ = libos::random(&mut n.nonce);
+                if socket.bind(self.port()).is_err()
+                    || socket.send_slice(&ntp::request(n.nonce), server).is_err()
+                {
+                    self.ntp = Some(n);
+                    return;
+                }
+                n.sent = at;
+                let udp = self.sockets.add(socket);
+                n.udp = Some(udp);
+                udp
+            }
+        };
+        let mut answer = [0u8; 128];
+        while let Ok((len, meta)) = self
+            .sockets
+            .get_mut::<udp::Socket>(udp)
+            .recv_slice(&mut answer)
+        {
+            let Some(times) = (meta.endpoint == server)
+                .then(|| ntp::parse(&answer[..len], n.nonce))
+                .flatten()
+            else {
+                continue;
+            };
+            let wall = ntp::now(times, n.sent, now_us());
+            let before = libos::wall_clock().unwrap_or(0) as i64;
+            let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
+            match devices.call(
+                Op::Control,
+                abi::devices::SET_WALL_CLOCK,
+                wall,
+                abi::devices::clock::NTP,
+            ) {
+                Ok(_) => println!(
+                    "net: time from {} ({addr}); the RTC was {} s off",
+                    n.server,
+                    (wall / 1_000_000) as i64 - before
+                ),
+                Err(e) => eprintln!("net: cannot set the clock: {e:?}"),
+            }
+            drop(self.sockets.remove(udp));
+            return;
+        }
+        self.ntp = Some(n);
+    }
+
     /// Clients that ended: their sockets close and their waiting calls are forgotten.
     fn forget_ended(&mut self, ctx: &mut Ctx) {
         let mut ended = [0u64; 4];
@@ -783,6 +890,7 @@ impl Net {
         };
         iface.poll(instant(), nic, &mut self.sockets);
         self.dhcp_events();
+        self.sntp();
         self.echo_replies(ctx);
         let at = now_us();
         let mut pending = core::mem::take(&mut self.pending);
@@ -842,6 +950,11 @@ impl Net {
             .into_iter()
             .chain(self.pending.iter().map(|p| p.deadline))
             .chain(self.closing.iter().map(|c| Some(c.2)))
+            .chain(
+                self.ntp
+                    .as_ref()
+                    .map(|n| Some(n.deadline).filter(|&d| d != 0)),
+            )
             .flatten()
             .min();
         let Some(next) = next else { return };
@@ -903,10 +1016,23 @@ impl Handler for Net {
     }
 }
 
-/// Static settings from `/etc/network`: `address = dhcp` (the default) or
-/// `address = <ip>/<prefix>` with `gateway` and `dns`.
-fn static_config() -> Option<(Ipv4Cidr, Option<Ipv4Addr>, Option<Ipv4Addr>)> {
-    let text = libos::fs::read_to_string("/etc/network").ok()?;
+type Static = (Ipv4Cidr, Option<Ipv4Addr>, Option<Ipv4Addr>);
+
+/// Settings from `/etc/network`: `address = dhcp` (the default) or
+/// `address = <ip>/<prefix>` with `gateway` and `dns`; `ntp = <host> [<host>...]` or `off`.
+fn settings() -> (Option<Static>, Option<String>) {
+    let text = libos::fs::read_to_string("/etc/network").unwrap_or_default();
+    let mut ntp = Some(String::from(ntp::DEFAULT_SERVERS));
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(("ntp", value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            ntp = (value != "off").then(|| value.into());
+        }
+    }
+    (static_config(&text), ntp)
+}
+
+fn static_config(text: &str) -> Option<Static> {
     let mut cidr = None;
     let (mut gw, mut dns) = (None, None);
     for line in text.lines() {
@@ -923,6 +1049,7 @@ fn static_config() -> Option<(Ipv4Cidr, Option<Ipv4Addr>, Option<Ipv4Addr>)> {
             }
             "gateway" => gw = value.parse().ok(),
             "dns" => dns = value.parse().ok(),
+            "ntp" => {}
             _ => eprintln!("net: /etc/network: unknown key {:?}", key.trim()),
         }
     }
@@ -1006,10 +1133,12 @@ fn main(_args: libos::Args) -> i64 {
         info: abi::NetInfo::default(),
         alarm: None,
         next_port: Cell::new(EPHEMERAL + (now_us() % 1000) as u16),
+        ntp: None,
     };
     // Read before taking the interrupt line: from then on net must never wait for fs, which may
     // be waiting for the disk's interrupt on the same line, that net would have to acknowledge.
-    let settings = static_config();
+    let (settings, ntp_server) = settings();
+    net.ntp = ntp_server.and_then(|s| ntp::Ntp::new(&s));
     match start_card() {
         Ok((mut card, link, irq)) => {
             let mac = card.mac_address();

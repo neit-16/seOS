@@ -15,6 +15,10 @@ Every third-party dependency is declared **once** in `[workspace.dependencies]` 
 | `virtio-drivers` | The virtio-net driver's virtqueues, feature negotiation and PCI transport (the plan names it). No default features, `alloc` only. `drivers/virtio-net` provides its DMA, bounce buffers and PCI configuration access | in `/sbin/net` only | MIT |
 | `smoltcp` | TCP/IP for `net`: IPv4, ARP, ICMP, UDP, TCP, DHCP, DNS; `no_std`, chosen by the plan | in `/sbin/net` only (net is 120 KB) | 0BSD |
 | `zerocopy` | Already a dependency of `virtio-drivers`; named directly only because its `Transport` trait bounds use it (our 32-bit queue register wrapper, ADR-24) | none (already built) | BSD-2-Clause/Apache-2.0/MIT |
+| `rustls` | TLS 1.3/1.2 client for programs (ADR-29). No default features: `ring` and `tls12`; `no_std`, unbuffered API | in `/bin/fetch` only (with the three below: about 750 KB) | Apache-2.0/ISC/MIT |
+| `ring` | rustls's cryptography (ADR-29). Named for its feature `less-safe-getrandom-custom-or-rdrand`, which targets without an OS need; its aarch64 assembly is linked by `crates/tls/build.rs` | about 290 KB of `/bin/fetch` | Apache-2.0 AND ISC |
+| `getrandom` | ring's source of random bytes: the `custom` hook, which `crates/tls` points at `devices` (`libos::random`) | very small | MIT/Apache-2.0 |
+| `webpki-roots` | Mozilla's list of trusted CAs (CCADB), compiled into programs that use TLS | about 70 KB of `/bin/fetch` | CDLA-Permissive-2.0 |
 | `rand_chacha` | ChaCha20 generator behind `devices::RANDOM`, keyed from the entropy pool and re-keyed after every request. No default features | small, `devices` only | MIT/Apache-2.0 |
 
 Both rust-sel4 crates come from `github.com/seL4/rust-sel4`, tag `v6.0.0`, which targets seL4 17.0.0.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
@@ -20,6 +20,12 @@ virtio-drivers = { version = "0.13.0", default-features = false, features = ["al
 # Named only for virtio-drivers' `Transport` trait bounds; already in its dependency tree.
 zerocopy = { version = "0.8.40", default-features = false }
 smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
+# TLS for applications (ADR-29). rustls's no_std build has only the unbuffered API.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+# Named for its feature: on targets without an OS, ring takes random bytes from getrandom's custom hook.
+ring = { version = "0.17.14", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2.17", default-features = false, features = ["custom"] }
+webpki-roots = { version = "1.0.12", default-features = false }
 # Our own crates (not counted as dependencies).
 resource = { path = "crates/resource" }
 abi = { path = "crates/abi" }
@@ -37,6 +43,7 @@ fw-cfg = { path = "drivers/fw-cfg" }
 ramfb = { path = "drivers/ramfb" }
 ext2 = { path = "crates/ext2" }
 usertimer = { path = "crates/usertimer" }
+tls = { path = "crates/tls" }
 font = { path = "crates/font" }
 term = { path = "crates/term" }
 widgets = { path = "crates/widgets" }

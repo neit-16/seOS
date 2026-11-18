@@ -39,7 +39,11 @@ Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket 
   address = 10.0.2.15/24     # or: dhcp (the default)
   gateway = 10.0.2.2
   dns = 10.0.2.3
+  ntp = time.cloudflare.com pool.ntp.org time.google.com   # the default; or: off
   ```
+
+- **Clock (ADR-29):** once an address is set, `net` asks for the time once by SNTP, one server of `ntp` per attempt in turn (UDP 123; a random transmit time the answer must echo; tries after 5, 10, 20, 40 s), then sets `devices`' clock (`SET_WALL_CLOCK`) and logs `net: time from <server> (<address>); the RTC was N s off`. No answer: the RTC's time stays.
+- **TLS** is not in `net`: programs carry it (`crates/tls`, ADR-29) over ordinary TCP sockets.
 
 - **Timers:** after every event, `net` asks `devices` for one alarm (`ALARM`, `len` = 1) at smoltcp's next deadline or the next call timeout, if that is sooner than the alarm already asked. An idle network has no deadline and no wake-up.
 - **Restart:** if `net` ends, the service manager starts it again from `/sbin/net` (which `fs` sends); calls it owed end with `Closed`, and old handles fail (`libos` reports `Closed`).

@@ -8,13 +8,13 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `chmod <octal> <path>...` | Change permissions (owner or root), see `accounts.md` |
 | `chown <user>[:<group>] <path>...` | Change owner and group (root only) |
 | `cp <from> <to>` | Copy a file (into `<to>` if it is a directory); a new copy keeps the source's permissions |
-| `date` | Date and time (UTC) |
+| `date [-s seconds]` | Date and time (UTC) and where it came from (`ntp`, `rtc`, `set by hand`); root sets it with `-s` |
 | `df` | Disk size, used and free space |
 | `echo <words>` | Print its arguments |
 | `edit <file>` | Edit a text file (see `editor.md`) |
 | `env` | Print the environment |
 | `false`, `true` | Exit with 1 / 0 |
-| `fetch [-o file] <url>` | HTTP download (see `network.md`) |
+| `fetch [-v] [--cacert ca.pem] [-o file] <url>` | HTTP and HTTPS download, its own program `/bin/fetch` (see `network.md`) |
 | `find [dir] [-name pattern]` | Paths under `dir` whose name matches (`*` and `?` wildcards) |
 | `free` | Memory: total, used, free (KiB) |
 | `grep [-i] [-n] <text> [file]...` | Lines containing `text` (`-i`: ignore ASCII case, `-n`: line numbers). Exit 1 when nothing matched |

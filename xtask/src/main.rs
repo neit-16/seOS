@@ -114,6 +114,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // ping to the NAT gateway; TCP download at least 20 MB/s (a minimum: `_mbps`).
     ("ping_gateway_us", 1_000),
     ("net_tcp_mbps", 20),
+    // TCP connect and TLS handshake to the test host; an HTTPS download.
+    ("tls_connect_us", 100_000),
+    ("https_mbps", 20),
     // it: the whole screen drawn at 60 frames a second; USB interrupt to the screen
     // updated (the pointer; a typed key echoed by the shell) within a frame.
     ("screen_redraw_us", 16_666),
@@ -142,6 +145,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("shell_bytes", 256 << 10),
     // /bin/core, and everything in /bin.
     ("core_bytes", 512 << 10),
+    // a program with TLS may be 1 MB, as a server (ADR-29).
+    ("fetch_bytes", 1 << 20),
     ("bin_bytes", 2 << 20),
     ("rust_loc", 50_000),
     ("deps", 20),
@@ -622,6 +627,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "login",
             "-p",
             "net",
+            "-p",
+            "fetch",
         ])
         .args([
             "--release",
@@ -919,6 +926,17 @@ fn host_server() -> Result {
                     head.push(byte[0]);
                 }
                 let head = String::from_utf8_lossy(&head);
+                // the test CA, for `fetch --cacert`.
+                if head.starts_with("GET /ca.pem ") {
+                    let pem = fs::read(tls_dir().join("ca.pem")).unwrap_or_default();
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pem.len()
+                    );
+                    let _ = conn.write_all(&pem);
+                    return;
+                }
                 let n: usize = head
                     .split_whitespace()
                     .nth(1)
@@ -942,6 +960,81 @@ fn host_server() -> Result {
         }
     });
     let _ = STARTED.set(());
+    Ok(())
+}
+
+fn tls_dir() -> PathBuf {
+    root().join("target/tls-test")
+}
+
+/// The test host's HTTPS servers (`support/tls-test-server.py`) with certificates made
+/// now by `openssl`: a test CA (served at http://10.0.2.2:18081/ca.pem), a certificate it signed
+/// for 10.0.2.2 (port 18443), one for another name (18444), a self-signed one (18445) and one
+/// from another CA (18446). The server ends when xtask does (its stdin closes).
+fn tls_server() -> Result {
+    use std::io::{BufRead, BufReader};
+    static STARTED: std::sync::OnceLock<std::process::ChildStdin> = std::sync::OnceLock::new();
+    if STARTED.get().is_some() {
+        return Ok(());
+    }
+    host_server()?;
+    let dir = tls_dir();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::write(
+        dir.join("ext.cnf"),
+        "[ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n\
+         subjectKeyIdentifier = hash\n\
+         [good]\nsubjectAltName = IP:10.0.2.2\nbasicConstraints = CA:FALSE\nextendedKeyUsage = serverAuth\n\
+         [wrong]\nsubjectAltName = DNS:wrong.example\nbasicConstraints = CA:FALSE\nextendedKeyUsage = serverAuth\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let openssl = |args: &str| -> Result {
+        sh(Command::new("openssl")
+            .current_dir(&dir)
+            .args(args.split_whitespace())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()))
+    };
+    for ca in ["ca", "otherca"] {
+        openssl(&format!(
+            "req -x509 -newkey rsa:2048 -nodes -keyout {ca}.key -out {ca}.pem -days 30 \
+             -subj /CN=seOS-test-{ca} -config ext.cnf -extensions ca"
+        ))?;
+    }
+    for (name, ca, ext) in [
+        ("good", "ca", "good"),
+        ("wrong", "ca", "wrong"),
+        ("other", "otherca", "good"),
+    ] {
+        openssl(&format!(
+            "req -new -newkey rsa:2048 -nodes -keyout {name}.key -out {name}.csr -subj /CN={name} \
+             -config ext.cnf"
+        ))?;
+        openssl(&format!(
+            "x509 -req -in {name}.csr -CA {ca}.pem -CAkey {ca}.key -CAcreateserial -days 30 \
+             -out {name}.pem -extfile ext.cnf -extensions {ext}"
+        ))?;
+    }
+    openssl(
+        "req -x509 -newkey rsa:2048 -nodes -keyout self.key -out self.pem -days 30 \
+         -subj /CN=self -config ext.cnf -extensions good",
+    )?;
+    let mut child = Command::new("python3")
+        .arg(root().join("support/tls-test-server.py"))
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("python3: {e}"))?;
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .map_err(|e| e.to_string())?;
+    if !ready.contains("ready") {
+        return Err("support/tls-test-server.py did not start".into());
+    }
+    let _ = STARTED.set(child.stdin.take().unwrap());
     Ok(())
 }
 
@@ -2049,8 +2142,8 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         Step::Expect("fetch: HTTP/1.1 200 OK"),
         Step::Send("grep title /tmp/example.html\r"),
         Step::Expect("<title>Example Domain</title>"),
-        Step::Send("fetch https://example.com\r"),
-        Step::Expect("HTTPS is not supported yet"),
+        // the clock from SNTP, and HTTPS.
+        Step::Send("HTTPS_STEPS"),
         Step::Send("netbench\r"),
         Step::Expect("netbench: "),
         Step::Send("netcrash\r"),
@@ -2093,7 +2186,101 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         .position(|s| matches!(s, Step::Send("USB_STEPS")))
         .unwrap();
     steps.splice(at..=at, usb);
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("HTTPS_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, https_steps());
     steps
+}
+
+/// earlier, as root: the clock set by SNTP, then `fetch https://` against the test host's
+/// servers (`tls_server`) and the real Internet. Leaves the clock wrong (the next boot sets it).
+fn https_steps() -> Vec<Step<'static>> {
+    let mut steps = vec![
+        Step::Send("date\r"),
+        Step::Expect(" UTC (ntp)"),
+        Step::Do(&note_clock),
+        Step::Send("fetch -o /tmp/ca.pem http://10.0.2.2:18081/ca.pem\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK"),
+        Step::Send("fetch --cacert /tmp/ca.pem https://10.0.2.2:18443/bytes/100000 > /tmp/b\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK (100000 bytes)"),
+    ];
+    // The test CA unknown, a certificate for another name, a self-signed one, another CA's.
+    for (cacert, port, want) in [
+        ("", 18443, "not from a trusted authority"),
+        ("--cacert /tmp/ca.pem ", 18444, "is for another name"),
+        (
+            "--cacert /tmp/ca.pem ",
+            18445,
+            "not from a trusted authority",
+        ),
+        (
+            "--cacert /tmp/ca.pem ",
+            18446,
+            "not from a trusted authority",
+        ),
+    ] {
+        let cmd = format!("fetch {cacert}https://10.0.2.2:{port}/bytes/10\r");
+        steps.push(Step::Send(cmd.leak()));
+        steps.push(Step::Expect(want));
+    }
+    steps.extend([
+        Step::Send("fetch https://example.com | grep title\r"),
+        Step::Expect("<title>Example Domain</title>"),
+        Step::Send("fetch https://expired.badssl.com/\r"),
+        Step::Expect("the server's certificate has expired"),
+        // The clock by hand: in 2100 the certificate has expired; in 2001 the clock is wrong.
+        Step::Send("date -s 4102444800; date\r"),
+        Step::Expect("2100-01-01 00:00:0"),
+        Step::Expect("(set by hand)"),
+        Step::Send("fetch --cacert /tmp/ca.pem https://10.0.2.2:18443/bytes/10\r"),
+        Step::Expect("the server's certificate has expired"),
+        Step::Send("date -s 1000000000\r"),
+        Step::Send("fetch --cacert /tmp/ca.pem https://10.0.2.2:18443/bytes/10\r"),
+        Step::Expect("the system clock is wrong"),
+    ]);
+    steps
+}
+
+/// The host's time when the guest printed its `date` (seconds since the epoch).
+static HOST_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_clock() -> Result {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    HOST_CLOCK.store(now.as_secs(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// the guest's `date` (set by SNTP) within a second of the host's.
+fn check_clock(out: &str) -> Result {
+    let line = out
+        .lines()
+        .rev()
+        .find(|l| l.contains(" UTC (ntp)"))
+        .ok_or("no `date` output")?;
+    let at = line.find(" UTC (ntp)").unwrap();
+    let text = line.get(at.saturating_sub(19)..at).unwrap_or("");
+    let n: Vec<u64> = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let [y, mo, d, h, mi, s] = n[..] else {
+        return Err(format!("cannot read the date in {line:?}"));
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, mo) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * (mo - 3) + 2) / 5 + d - 719_469;
+    let guest = days * 86_400 + h * 3600 + mi * 60 + s;
+    let host = HOST_CLOCK.load(Ordering::Relaxed);
+    let skew = guest as i64 - host as i64;
+    println!("METRIC clock_skew_seconds {}", skew.unsigned_abs());
+    if skew.abs() > 1 {
+        return Err(format!("the guest's clock is {skew} s off the host's"));
+    }
+    Ok(())
 }
 
 /// Boots to the prompt, presses the power button, and waits for the machine to power off.
@@ -2122,7 +2309,7 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 
 fn test(verbose: bool) -> Result {
     let loader = build(Platform::Qemu, false, true)?;
-    host_server()?;
+    tls_server()?;
     disk_image(&qemu_disk(), None)?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
@@ -2136,6 +2323,7 @@ fn test(verbose: bool) -> Result {
     }
     check_desktop_ram(&out)?;
     check_window_moves(&out)?;
+    check_clock(&out)?;
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The file written in the demo is on the disk, and the host's fsck finds no error.
     let note = host_check(&qemu_disk(), "/docs/note.txt")?;
@@ -2232,6 +2420,7 @@ fn budget(save: bool) -> Result {
         ("init_ram_bytes", metric("init_ram_bytes")?),
         ("shell_bytes", size(&app_elf("shell"))?),
         ("core_bytes", size(&app_elf("coreutils"))?),
+        ("fetch_bytes", size(&app_elf("fetch"))?),
         (
             "bin_bytes",
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
@@ -2420,7 +2609,7 @@ fn bench(runs: usize, save: bool) -> Result {
         );
     }
     let loader = build(Platform::Qemu, true, true)?;
-    host_server()?;
+    tls_server()?;
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
         disk_image(&qemu_disk(), None)?;
@@ -2445,6 +2634,11 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
+                Step::Send("fetch -o /tmp/ca.pem http://10.0.2.2:18081/ca.pem\r"),
+                Step::Expect("> "),
+                Step::Send("fetch -v --cacert /tmp/ca.pem -o /root/b https://10.0.2.2:18443/bytes/20000000\r"),
+                Step::Expect("fetch: body in "),
+                Step::Expect("> "),
                 input(
                     r#"[{"type":"abs","data":{"axis":"x","value":9000}},{"type":"abs","data":{"axis":"y","value":9000}}]"#,
                 ),
@@ -2461,6 +2655,7 @@ fn bench(runs: usize, save: bool) -> Result {
             .collect::<Vec<_>>(),
         )?;
         let mut m = metrics(&out);
+        m.extend(fetch_metrics(&out));
         let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
         if let (Some(prompt), Some(tests)) = (get("prompt_us"), get("selftest_us")) {
             m.push(("boot_to_prompt_us".into(), prompt.saturating_sub(tests)));
@@ -2509,6 +2704,28 @@ fn bench(runs: usize, save: bool) -> Result {
     } else {
         Err(format!("over speed budget: {}", over.join(", ")))
     }
+}
+
+/// `fetch -v`'s lines as metrics: `tls_connect_us` (TCP connect and TLS handshake) and
+/// `https_mbps`.
+fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
+    let number = |l: &str, after: &str| -> Option<u64> {
+        let rest = &l[l.find(after)? + after.len()..];
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    let mut m = Vec::new();
+    for l in out.lines() {
+        if l.contains("fetch: connected to 10.0.2.2:18443") {
+            m.extend(number(l, " in ").map(|v| ("tls_connect_us".to_string(), v)));
+        }
+        if l.starts_with("fetch: body in ") {
+            m.extend(number(l, ", ").map(|v| ("https_mbps".to_string(), v)));
+        }
+    }
+    m
 }
 
 /// CRC-32 (IEEE), as GPT requires.
@@ -2757,6 +2974,7 @@ fn install_programs(tree: &Path) -> Result {
     copy("demo", "bin/demo")?;
     copy("desk", "bin/desk")?;
     copy("bench", "bin/bench")?;
+    copy("fetch", "bin/fetch")?;
     copy("sample", "home/sample")?;
     copy("login", "bin/login")?;
     fs::create_dir_all(tree.join("sbin")).map_err(|e| e.to_string())?;
@@ -3361,7 +3579,7 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
 /// console input (the VirtualBox check), then the power button test. The output goes
 /// to logs/ (`log_dir`).
 fn vbox_test() -> Result {
-    host_server()?;
+    tls_server()?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
     let log = vbox_session(
@@ -3371,6 +3589,7 @@ fn vbox_test() -> Result {
     )?;
     check_desktop_ram(&log)?;
     check_window_moves(&log)?;
+    check_clock(&log)?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");
     }
