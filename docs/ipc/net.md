@@ -10,19 +10,19 @@ A socket is a number in a table `net` keeps, at most 64 for all clients together
 
 ## Control codes
 
-Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `scope`, 16 bytes of address (IPv4 in the first 4). IPv6 answers `NotFound`.
+Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `scope`, 16 bytes of address (IPv4 in the first 4). IPv6 since ADR-31.
 
 | Code | Arguments | Reply |
 |---|---|---|
-| `TCP_CONNECT` 1 | a `SockAddr` at offset 0; `len` = timeout in ms (0: 10 s) | the handle once connected; `Refused`, `TimedOut` |
+| `TCP_CONNECT` 1 | `offset` = how many `SockAddr`s from offset 0 (0: one; at most 8); `len` = timeout in ms (0: 10 s). Happy eyeballs: the next address 250 ms after the last started, or at once when all so far failed | the handle once one connected; `Refused`, `TimedOut` |
 | `TCP_LISTEN` 2 | `offset` = port (below 1024: uid 0 only) | a listening handle; `Exists` if the port is taken |
 | `ACCEPT` 3 | `len` = listening handle | the new connection's handle when a client connects; its `SockAddr` at offset 0 |
 | `UDP_BIND` 4 | `offset` = port (0: any free; below 1024: uid 0) | a UDP handle |
 | `SEND_TO` 5 | the destination `SockAddr` at offset 0, the data from `DATA` (24); `len` = handle << 32 \| bytes | bytes sent |
 | `RECV_FROM` 6 | `len` = handle << 32 \| room | the datagram's length; the sender's `SockAddr` at offset 0, the data from `DATA` |
-| `RESOLVE` 7 | host name at offset 0, `len` bytes | how many addresses: `SockAddr`s from offset 0 (DNS, three tries; an address as is); `NotFound` |
-| `PING` 8 | `offset` = IPv4 address, `len` = sequence number | the round trip in µs; `TimedOut` after 2 s |
-| `INFO` 9 | — | an `abi::NetInfo` at offset 0: MAC, link, address, prefix, gateway, DNS, how it was set, packet counts |
+| `RESOLVE` 7 | host name at offset 0, `len` bytes | how many addresses: `SockAddr`s from offset 0, IPv6 first (AAAA when this machine has a routable IPv6 address, then A; an IPv4 or IPv6 address as is); `NotFound` |
+| `PING` 8 | a `SockAddr` at offset 0 (IPv4 or IPv6); `len` = sequence number \| payload bytes << 16 (at most 1472, IPv6 1452) \| hop limit << 32 (0: 64) | the round trip in µs; `TimedOut` after 5 s; `TooLarge` |
+| `INFO` 9 | — | an `abi::NetInfo` at offset 0: MAC, link, address, prefix, gateway, DNS, how it was set, packet counts; up to 4 IPv6 addresses with prefix lengths, the IPv6 DNS server |
 | `SET_TIMEOUT` 10 | `offset` = ms (0: none), `len` = handle | later `read`s, `accept`s, `recv_from`s on it fail with `TimedOut` after that long |
 | `SET_OPTION` 11 | `offset` = value, `len` = option << 32 \| handle | 0. Options: `NODELAY` 1 (TCP, 1 = no Nagle), `KEEPALIVE` 2 (TCP, interval in ms, 0 = off), `NONBLOCK` 3 (1: calls that would wait answer `WouldBlock`) |
 | `SHUTDOWN` 12 | `offset` = `READ` 1 \| `WRITE` 2, `len` = TCP handle | 0. `WRITE` sends the FIN, reading goes on; `READ`: later reads return 0 |
@@ -53,5 +53,6 @@ Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket 
 - **TLS** is not in `net`: programs carry it (`crates/tls`, ADR-29) over ordinary TCP sockets.
 
 - **Timers:** after every event, `net` asks `devices` for one alarm (`ALARM`, `len` = 1) at smoltcp's next deadline or the next call timeout, if that is sooner than the alarm already asked. An idle network has no deadline and no wake-up.
+- **IPv6 (ADR-31):** link-local from the MAC, SLAAC, `::1`; the DNS server from routers' advertisements (RDNSS, read from a raw ICMPv6 socket); IPv4 fragments sent and received, IPv6 fragments received. `net` answers pings (smoltcp's `auto-icmp-echo-reply`).
 - **Loopback:** the interface also has `127.0.0.1/8`, after its real address (smoltcp takes the first address as the source for other networks). Frames to its own MAC address, and ARP requests for its own addresses, never reach the card: the device puts them back in its receive queue, and `net` runs the stack again until none are left. So `127.0.0.1`, `localhost` and the machine's own address reach this machine, with all of TCP's behaviour. Measured: 569 MB/s on QEMU.
 - **Restart:** if `net` ends, the service manager starts it again from `/sbin/net` (which `fs` sends); calls it owed end with `Closed`, and old handles fail (`libos` reports `Closed`).

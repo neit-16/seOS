@@ -377,7 +377,7 @@ fn netbench() -> i64 {
     use libos::net::TcpStream;
     let gateway = Ipv4Addr::new(10, 0, 2, 2);
     let mut rtts: alloc::vec::Vec<u64> = (1..=10)
-        .filter_map(|seq| libos::sys::ping(gateway, seq).ok())
+        .filter_map(|seq| libos::sys::ping(gateway.into(), seq).ok())
         .map(|t| t.as_micros() as u64)
         .collect();
     rtts.sort_unstable();
@@ -439,7 +439,7 @@ fn netcrash() -> i64 {
         }
         let start = libos::now();
         for seq in 1..=50 {
-            if libos::sys::ping(gateway, seq).is_ok() {
+            if libos::sys::ping(gateway.into(), seq).is_ok() {
                 return Ok((libos::now() - start).as_millis() as u64);
             }
             let _ = libos::sleep(core::time::Duration::from_millis(100));
@@ -806,7 +806,7 @@ fn soak(seconds: u64, seed: u64) -> i64 {
                 }
             }
             4 => {
-                if let Err(e) = libos::sys::ping(host, (r >> 8) as u16) {
+                if let Err(e) = libos::sys::ping(host.into(), (r >> 8) as u16) {
                     fail("ping", &e);
                 }
             }
@@ -928,6 +928,23 @@ fn nettest() -> i64 {
         );
         let (k, from) = u2.recv_from(&mut buf)?;
         good &= check("udp data", k == 8 && from.port() == u1.local_addr()?.port());
+        // 8000 bytes in one datagram, fragmented over loopback (MTU 1500).
+        u1.send_to(&[0x42; 8000], to)?;
+        good &= check(
+            "udp fragmented",
+            poll(&mut fu, Some(Duration::from_secs(1)))? == 1,
+        );
+        let (k, _) = u2.recv_from(&mut buf)?;
+        good &= check(
+            "udp reassembled",
+            k == 8000 && buf[..k].iter().all(|&b| b == 0x42),
+        );
+        // ...and IPv6 loopback.
+        let six = TcpListener::bind(5556)?;
+        let mut c6 = TcpStream::connect("[::1]:5556".parse().unwrap(), None)?;
+        let (mut s6, _) = six.accept()?;
+        c6.write_all(b"v6")?;
+        good &= check("::1", s6.read(&mut buf)? == 2 && c6.peer_addr()?.is_ipv6());
 
         // `ss` sees the listening socket.
         let pid = libos::Command::new("ss").arg("-l").spawn()?;

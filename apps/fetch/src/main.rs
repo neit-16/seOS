@@ -89,9 +89,20 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| "bad port")?),
-        None => (host_port, if https { 443 } else { 80 }),
+    let default = if https { 443 } else { 80 };
+    // `[v6 address]` or `[v6 address]:port`, else `host` or `host:port`.
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or("bad IPv6 address")?;
+        match after.strip_prefix(':') {
+            Some(p) => (h, p.parse().map_err(|_| "bad port")?),
+            None if after.is_empty() => (h, default),
+            None => return Err("bad IPv6 address"),
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().map_err(|_| "bad port")?),
+            None => (host_port, default),
+        }
     };
     if host.is_empty() {
         return Err("no host");
@@ -107,6 +118,13 @@ enum Conn {
 }
 
 impl Conn {
+    fn peer_addr(&self) -> tls::Result<core::net::SocketAddr> {
+        match self {
+            Conn::Plain(s) => Ok(s.peer_addr()?),
+            Conn::Tls(s) => s.peer_addr(),
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> tls::Result<usize> {
         match self {
             Conn::Plain(s) => Ok(s.read(buf)?),
@@ -232,10 +250,20 @@ fn fetch(mut args: Vec<&str>) -> i64 {
         };
         if verbose {
             let us = (libos::now() - start).as_micros();
-            eprintln!("fetch: connected to {host}:{port} in {us} us");
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            eprintln!("fetch: connected to {host}:{port} ({peer}) in {us} us");
         }
+        // An IPv6 address goes in brackets, in `Host` and in URLs.
+        let name = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: seOS-fetch/0.13\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {name}\r\nUser-Agent: seOS-fetch/0.13\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         if let Err(e) = stream.write_all(request.as_bytes()) {
             return report(&host, e);
@@ -258,7 +286,7 @@ fn fetch(mut args: Vec<&str>) -> i64 {
             eprintln!("fetch: {code} -> {location}");
             url = if location.starts_with('/') {
                 let scheme = if https { "https" } else { "http" };
-                format!("{scheme}://{host}:{port}{location}")
+                format!("{scheme}://{name}:{port}{location}")
             } else {
                 location.into()
             };

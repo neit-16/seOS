@@ -168,16 +168,25 @@ impl TcpStream {
         Ok(TcpStream { h })
     }
 
-    /// Connects to `host:port`, trying its addresses in turn.
+    /// Connects to `host:port`: `net` tries its addresses (IPv6 first when it has a route
+    /// for it), the next 250 ms after the last started; the first to connect wins (RFC 8305).
     pub fn connect_host(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
-        let mut last = Error::NotFound;
-        for ip in resolve_all(host)? {
-            match TcpStream::connect(SocketAddr::new(ip, port), timeout) {
-                Ok(s) => return Ok(s),
-                Err(e) => last = e,
-            }
+        let ips = resolve_all(host)?;
+        let size = core::mem::size_of::<SockAddr>();
+        let n = ips.len().min(8);
+        for (i, ip) in ips.iter().take(n).enumerate() {
+            let raw = to_raw(SocketAddr::new(*ip, port));
+            // SAFETY: SockAddr is plain repr(C) data; 8 of them fit in the region.
+            unsafe {
+                shm()
+                    .as_mut_ptr()
+                    .add(i * size)
+                    .cast::<SockAddr>()
+                    .write_unaligned(raw)
+            };
         }
-        Err(last)
+        let h = control(abi::net::TCP_CONNECT, n as u64, millis(timeout))?;
+        Ok(TcpStream { h })
     }
 
     /// Reads what has arrived, waiting for at least one byte; 0 once the peer closed its side.
@@ -328,9 +337,11 @@ pub(crate) fn info() -> Result<abi::NetInfo> {
     Ok(unsafe { shm().as_ptr().cast::<abi::NetInfo>().read_unaligned() })
 }
 
-/// One ICMP echo to `addr`: the round trip (`TimedOut` after 2 s).
-pub(crate) fn ping(addr: Ipv4Addr, seq: u16) -> Result<Duration> {
-    control(abi::net::PING, addr.to_bits() as u64, seq as u64).map(Duration::from_micros)
+/// One echo to `addr`: the round trip (`TimedOut` after 2 s).
+pub(crate) fn ping(addr: IpAddr, seq: u16, size: usize, ttl: Option<u8>) -> Result<Duration> {
+    put_addr(SocketAddr::new(addr, 0));
+    let len = seq as u64 | (size as u64 & 0xffff) << 16 | (ttl.unwrap_or(0) as u64) << 32;
+    control(abi::net::PING, 0, len).map(Duration::from_micros)
 }
 
 /// `poll::ARM` on socket `h`.

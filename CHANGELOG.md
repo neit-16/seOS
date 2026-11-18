@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased — the socket API, `poll`, loopback
+## Unreleased — IPv6
+
+- IPv6 beside IPv4: link-local, SLAAC, `::1`, DNS from routers (RDNSS), AAAA, happy eyeballs (RFC 8305) for every connection by name; `ifconfig` shows `inet6` (ADR-31).
+- `ping -6`, `-s`, `-t`; seOS answers pings.
+- IPv4 fragments sent and received (UDP datagrams up to 8 KB); IPv6 fragments received.
+- UDP reports "port unreachable" as `Refused`.
+- `fetch` takes IPv6 addresses in URLs; `fetch -v` shows the address it connected to.
+- Fixed: data arriving through loopback could wait for the next network event (up to the call's timeout); the first packet to a new loopback address waited a second.
+- `cargo xtask run --fresh`: a new disk first.
+
+## the socket API, `poll`, loopback
 
 - `libos::poll`: wait for several sockets, pipes and stdin at once, with a timeout, without polling (ADR-30). Non-blocking sockets.
 - Loopback: `127.0.0.1` and `localhost` (and the machine's own address) reach this machine.

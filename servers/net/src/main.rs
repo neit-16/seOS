@@ -11,23 +11,23 @@ extern crate alloc;
 mod nic;
 mod ntp;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::Ordering;
 
 use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::socket::{dhcpv4, dns, icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
-    IpEndpoint, Ipv4Cidr,
+    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol,
+    IpVersion, Ipv4Cidr, Ipv6Cidr,
 };
 use virtio_net::virtio_drivers::transport::Transport as _;
 use virtio_net::virtio_drivers::transport::pci::PciTransport;
@@ -44,7 +44,16 @@ const MAX_SOCKETS: usize = 64;
 /// Listening sockets kept ready per listener (connections arriving together).
 const BACKLOG: usize = 2;
 const CONNECT_MS: u64 = 10_000;
-const PING_MS: u64 = 2_000;
+/// An echo waits this long (Linux waits 10 s); the first one to a new loopback address takes
+/// about 2 s.
+const PING_MS: u64 = 5_000;
+/// `ping -s`: payload bytes at most, so that the echo is not fragmented: smoltcp 0.14 sends no
+/// IPv6 fragments, and its IPv4 fragments of ICMP carry a checksum over its whole fragment
+/// buffer (wrong after the first such packet;
+const PING_MAX: usize = 1472;
+const PING_MAX_V6: usize = 1452;
+/// UDP over IPv6: smoltcp sends no IPv6 fragments, so a larger datagram is refused.
+const UDP_MAX_V6: usize = 1452;
 /// A closed TCP socket keeps its buffers this long to send what is left and its FIN.
 const LINGER_MS: u64 = 10_000;
 /// First local port for outgoing connections and `UDP_BIND` of port 0.
@@ -65,29 +74,85 @@ fn ip(v: u32) -> IpAddress {
 /// The address `net` keeps for its loopback interface.
 const LOOPBACK: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 8);
 
+/// IPv6 loopback.
+const LOOPBACK6: Ipv6Cidr = Ipv6Cidr::new(Ipv6Addr::LOCALHOST, 128);
+/// Happy eyeballs (RFC 8305): the next address is tried this long after the last one started.
+const ATTEMPT_DELAY_US: u64 = 250_000;
+
 fn sock_addr(e: IpEndpoint) -> abi::SockAddr {
-    let IpAddress::Ipv4(a) = e.addr;
     let mut raw = abi::SockAddr {
-        family: 4,
         port: e.port,
         ..abi::SockAddr::default()
     };
-    raw.addr[..4].copy_from_slice(&a.octets());
+    match e.addr {
+        IpAddress::Ipv4(a) => {
+            raw.family = 4;
+            raw.addr[..4].copy_from_slice(&a.octets());
+        }
+        IpAddress::Ipv6(a) => {
+            raw.family = 6;
+            raw.addr = a.octets();
+        }
+    }
     raw
 }
 
-/// The `SockAddr` at session offset 0 (IPv4 only).
-fn read_addr(shm: &[u8]) -> Result<(u32, u16), Status> {
-    // SAFETY: SockAddr is plain repr(C) data; the session region is larger.
-    let raw = unsafe { shm.as_ptr().cast::<abi::SockAddr>().read_unaligned() };
-    match raw.family {
-        4 => Ok((
-            u32::from_be_bytes(raw.addr[..4].try_into().unwrap()),
-            raw.port,
-        )),
-        6 => Err(Status::NotFound),
-        _ => Err(Status::BadRequest),
+/// The `SockAddr` at session offset `at`.
+fn read_addr_at(shm: &[u8], at: usize) -> Result<IpEndpoint, Status> {
+    let size = core::mem::size_of::<abi::SockAddr>();
+    if at + size > shm.len() {
+        return Err(Status::TooLarge);
     }
+    // SAFETY: SockAddr is plain repr(C) data, inside the region (checked above).
+    let raw = unsafe {
+        shm.as_ptr()
+            .add(at)
+            .cast::<abi::SockAddr>()
+            .read_unaligned()
+    };
+    let addr = match raw.family {
+        4 => IpAddress::Ipv4(Ipv4Addr::new(
+            raw.addr[0],
+            raw.addr[1],
+            raw.addr[2],
+            raw.addr[3],
+        )),
+        6 => IpAddress::Ipv6(Ipv6Addr::from(raw.addr)),
+        _ => return Err(Status::BadRequest),
+    };
+    Ok(IpEndpoint::new(addr, raw.port))
+}
+
+fn read_addr(shm: &[u8]) -> Result<IpEndpoint, Status> {
+    read_addr_at(shm, 0)
+}
+
+fn is_loopback(a: IpAddress) -> bool {
+    match a {
+        IpAddress::Ipv4(a) => LOOPBACK.contains_addr(&a),
+        IpAddress::Ipv6(a) => a.is_loopback(),
+    }
+}
+
+/// The state of connect attempt `i` (0: the socket's own, then `more`).
+fn attempt_state(
+    set: &SocketSet,
+    first: SocketHandle,
+    more: &[(SocketHandle, usize)],
+    i: usize,
+) -> tcp::State {
+    let s = if i == 0 { first } else { more[i - 1].0 };
+    set.get::<tcp::Socket>(s).state()
+}
+
+/// The link-local address from a MAC address (EUI-64, RFC 4291).
+fn link_local(mac: [u8; 6]) -> Ipv6Cidr {
+    let mut a = [0u8; 16];
+    a[..2].copy_from_slice(&[0xfe, 0x80]);
+    a[8..11].copy_from_slice(&[mac[0] ^ 2, mac[1], mac[2]]);
+    a[11..13].copy_from_slice(&[0xff, 0xfe]);
+    a[13..].copy_from_slice(&mac[3..]);
+    Ipv6Cidr::new(Ipv6Addr::from(a), 64)
 }
 
 fn write_addr(shm: &mut [u8], at: usize, e: IpEndpoint) {
@@ -171,6 +236,10 @@ struct Sock {
     nonblocking: bool,
     /// `shutdown(Read)`: reads return 0.
     read_shut: bool,
+    /// UDP: where it last sent, and whether that peer answered "port unreachable"
+    /// (the next receive fails with `Refused`).
+    peer: Option<IpEndpoint>,
+    refused: bool,
 }
 
 impl Sock {
@@ -181,15 +250,22 @@ impl Sock {
             timeout: None,
             nonblocking: false,
             read_shut: false,
+            peer: None,
+            refused: false,
         }
     }
 }
 
 enum Wait {
+    /// Happy eyeballs: attempt `i` uses `remotes[i]`; attempt 0 is the socket's own,
+    /// later ones get their own sockets (`more`). The first one connected wins.
     Connect {
         h: usize,
-        remote: (u32, u16),
-        started: bool,
+        remotes: Vec<IpEndpoint>,
+        /// Attempts started, and when the last one started (µs).
+        next: usize,
+        last: u64,
+        more: Vec<(SocketHandle, usize)>,
     },
     Read {
         h: usize,
@@ -208,14 +284,20 @@ enum Wait {
         h: usize,
         room: usize,
     },
+    /// AAAA first (when this machine has a routable IPv6 address), then A.
     Resolve {
         name: String,
         query: Option<dns::QueryHandle>,
         tries: u8,
+        aaaa: bool,
+        found: Vec<IpAddress>,
     },
     Ping {
-        addr: u32,
+        addr: IpAddress,
         seq: u16,
+        /// Payload bytes and hop limit (`ping -s`, `-t`).
+        size: usize,
+        ttl: Option<u8>,
         sent: Option<u64>,
     },
 }
@@ -230,7 +312,8 @@ struct Pending {
 
 struct Net {
     nic: Option<Nic>,
-    iface: Option<Interface>,
+    /// On the heap: with IPv6 and fragment buffers it is too big for the 64 KiB stack.
+    iface: Option<Box<Interface>>,
     sockets: SocketSet<'static>,
     socks: Vec<Option<Sock>>,
     chunks: Chunks,
@@ -249,6 +332,11 @@ struct Net {
     ntp: Option<ntp::Ntp>,
     /// `poll::ARM`s not ready yet: client, socket index, events (ADR-30).
     armed: Vec<(u64, usize, u64)>,
+    /// Copies of ICMP and ICMPv6 packets: errors for UDP sockets, RDNSS in routers' adverts.
+    raw4: SocketHandle,
+    raw6: SocketHandle,
+    /// The interface's addresses when `note_ipv6` last looked.
+    addrs: Vec<IpCidr>,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -263,6 +351,18 @@ fn client_of(badge: u64) -> u64 {
 impl Net {
     fn configured(&self) -> bool {
         self.info.ip != 0
+    }
+
+    /// An IPv6 address beyond link-local and loopback (SLAAC or static): the IPv6 Internet.
+    fn ipv6_routable(&self) -> bool {
+        self.iface.as_ref().is_some_and(|i| {
+            i.ip_addrs().iter().any(|a| match a {
+                IpCidr::Ipv6(c) => {
+                    !c.address().is_unicast_link_local() && !c.address().is_loopback()
+                }
+                IpCidr::Ipv4(_) => false,
+            })
+        })
     }
 
     fn sock(&mut self, badge: u64, h: u64) -> Result<&mut Sock, Status> {
@@ -394,7 +494,11 @@ impl Net {
             }
             &Kind::Udp(handle) => {
                 let s = self.sockets.get::<udp::Socket>(handle);
-                (if s.can_recv() { READ } else { 0 }) | (if s.can_send() { WRITE } else { 0 })
+                (if s.can_recv() || sock.refused {
+                    READ
+                } else {
+                    0
+                }) | (if s.can_send() { WRITE } else { 0 })
             }
         }
     }
@@ -418,7 +522,12 @@ impl Net {
         let now = Ok::<Reply, Status>;
         match req.handle {
             abi::net::TCP_CONNECT => {
-                let (addr, port) = read_addr(shm)?;
+                // `offset` = how many addresses (0: one), tried in turn (happy eyeballs).
+                let size = core::mem::size_of::<abi::SockAddr>();
+                let n = (req.offset as usize).clamp(1, 8);
+                let remotes = (0..n)
+                    .map(|i| read_addr_at(shm, i * size))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let (handle, chunk) = self.new_tcp()?;
                 let h = match self.add_sock(Sock::new(client_of(badge), Kind::Tcp(handle, chunk))) {
                     Ok(h) => h,
@@ -430,8 +539,10 @@ impl Net {
                 let ms = if req.len == 0 { CONNECT_MS } else { req.len };
                 let wait = Wait::Connect {
                     h: h as usize - 1,
-                    remote: (addr, port),
-                    started: false,
+                    remotes,
+                    next: 0,
+                    last: 0,
+                    more: Vec::new(),
                 };
                 Ok(self.defer(ctx, badge, wait, Some(ms * 1000)))
             }
@@ -499,11 +610,15 @@ impl Net {
                 if n > shm.len() - abi::net::DATA {
                     return Err(Status::TooLarge);
                 }
-                let Kind::Udp(handle) = self.sock(badge, h)?.kind else {
+                let to = read_addr(shm)?;
+                if matches!(to.addr, IpAddress::Ipv6(_)) && n > UDP_MAX_V6 {
+                    return Err(Status::TooLarge);
+                }
+                let sock = self.sock(badge, h)?;
+                let Kind::Udp(handle) = sock.kind else {
                     return Err(Status::BadHandle);
                 };
-                let (addr, port) = read_addr(shm)?;
-                let to = IpEndpoint::new(ip(addr), port);
+                sock.peer = Some(to);
                 self.sockets
                     .get_mut::<udp::Socket>(handle)
                     .send_slice(&shm[abi::net::DATA..abi::net::DATA + n], to)
@@ -534,17 +649,37 @@ impl Net {
                     write_addr(shm, 0, IpEndpoint::new(IpAddress::Ipv4(a), 0));
                     return now(Reply::Now(Response::ok(1)));
                 }
+                if let Ok(a) = name
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .parse::<Ipv6Addr>()
+                {
+                    write_addr(shm, 0, IpEndpoint::new(IpAddress::Ipv6(a), 0));
+                    return now(Reply::Now(Response::ok(1)));
+                }
                 let wait = Wait::Resolve {
                     name: name.into(),
                     query: None,
                     tries: 0,
+                    aaaa: self.ipv6_routable(),
+                    found: Vec::new(),
                 };
                 Ok(self.defer(ctx, badge, wait, Some(CONNECT_MS * 1000)))
             }
             abi::net::PING => {
+                let size = ((req.len >> 16) & 0xffff) as usize;
+                let addr = read_addr(shm)?.addr;
+                let max = match addr {
+                    IpAddress::Ipv4(_) => PING_MAX,
+                    IpAddress::Ipv6(_) => PING_MAX_V6,
+                };
+                if size > max {
+                    return Err(Status::TooLarge);
+                }
                 let wait = Wait::Ping {
-                    addr: req.offset as u32,
+                    addr,
                     seq: req.len as u16,
+                    size,
+                    ttl: ((req.len >> 32) as u8 != 0).then_some((req.len >> 32) as u8),
                     sent: None,
                 };
                 Ok(self.defer(ctx, badge, wait, Some(PING_MS * 1000)))
@@ -732,40 +867,96 @@ impl Net {
     fn progress(&mut self, badge: u64, wait: &mut Wait) -> Option<Response> {
         let shm = session(badge);
         let configured = self.configured();
-        let iface = self.iface.as_mut().unwrap();
         match wait {
-            Wait::Connect { h, remote, started } => {
+            Wait::Connect {
+                h,
+                remotes,
+                next,
+                last,
+                more,
+            } => {
                 let Some(Sock {
-                    kind: Kind::Tcp(handle, _),
+                    kind: Kind::Tcp(first, first_chunk),
                     ..
                 }) = self.socks[*h]
                 else {
                     return Some(Response::err(Status::Closed));
                 };
-                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-                if !*started {
-                    if !configured && !LOOPBACK.contains_addr(&Ipv4Addr::from_bits(remote.0)) {
-                        return None;
-                    }
-                    let port = {
-                        let p = self.next_port.get();
-                        self.next_port
-                            .set(if p == u16::MAX { EPHEMERAL } else { p + 1 });
-                        p
+                let at = now_us();
+                // Start the next attempt: the first at once, later ones 250 ms after the last, or
+                // at once when every attempt so far failed.
+                let all_failed = (0..*next)
+                    .all(|i| attempt_state(&self.sockets, first, more, i) == tcp::State::Closed);
+                if *next < remotes.len()
+                    && (*next == 0 || all_failed || at >= *last + ATTEMPT_DELAY_US)
+                {
+                    let remote = remotes[*next];
+                    let usable = match remote.addr {
+                        IpAddress::Ipv4(_) => configured || is_loopback(remote.addr),
+                        IpAddress::Ipv6(a) => {
+                            a.is_loopback() || a.is_unicast_link_local() || self.ipv6_routable()
+                        }
                     };
-                    if socket
-                        .connect(iface.context(), (ip(remote.0), remote.1), port)
-                        .is_err()
+                    if !usable
+                        && *next == 0
+                        && remotes.len() == 1
+                        && matches!(remote.addr, IpAddress::Ipv4(_))
                     {
-                        return Some(Response::err(Status::BadRequest));
+                        return None; // no IPv4 address yet (DHCP): wait for it
                     }
-                    *started = true;
+                    let socket = if *next == 0 {
+                        Some(first)
+                    } else {
+                        self.new_tcp().ok().map(|(s, c)| {
+                            more.push((s, c));
+                            s
+                        })
+                    };
+                    if let Some(socket) = socket {
+                        let port = self.port();
+                        let iface = self.iface.as_mut().unwrap();
+                        let started = usable
+                            && self
+                                .sockets
+                                .get_mut::<tcp::Socket>(socket)
+                                .connect(iface.context(), remote, port)
+                                .is_ok();
+                        if !started {
+                            self.sockets.get_mut::<tcp::Socket>(socket).abort();
+                        }
+                        *next += 1;
+                        *last = at;
+                    }
                 }
-                match socket.state() {
-                    tcp::State::Established => Some(Response::ok(*h as u64 + 1)),
-                    tcp::State::Closed => Some(Response::err(Status::Refused)),
-                    _ => None,
+                let winner = (0..*next).find(|&i| {
+                    attempt_state(&self.sockets, first, more, i) == tcp::State::Established
+                });
+                if let Some(w) = winner {
+                    // The winner becomes the socket's own; every other attempt goes.
+                    let losers: Vec<(SocketHandle, usize)> = core::iter::once((first, first_chunk))
+                        .chain(more.iter().copied())
+                        .enumerate()
+                        .filter(|&(i, _)| i != w)
+                        .map(|(_, a)| a)
+                        .collect();
+                    let won = if w == 0 {
+                        (first, first_chunk)
+                    } else {
+                        more[w - 1]
+                    };
+                    more.clear();
+                    for (s, c) in losers {
+                        self.sockets.get_mut::<tcp::Socket>(s).abort();
+                        self.drop_tcp(s, c);
+                    }
+                    if let Some(sock) = self.socks[*h].as_mut() {
+                        sock.kind = Kind::Tcp(won.0, won.1);
+                    }
+                    return Some(Response::ok(*h as u64 + 1));
                 }
+                let failed = (0..*next)
+                    .all(|i| attempt_state(&self.sockets, first, more, i) == tcp::State::Closed);
+                (*next == remotes.len() && failed).then_some(Response::err(Status::Refused))
             }
             Wait::Read { h, off, len } => {
                 let Some(Sock {
@@ -845,70 +1036,109 @@ impl Net {
                 }
             }
             Wait::Recv { h, room } => {
-                let Some(Sock {
-                    kind: Kind::Udp(handle),
-                    ..
-                }) = self.socks[*h]
-                else {
+                let Some(sock) = self.socks[*h].as_mut() else {
                     return Some(Response::err(Status::Closed));
                 };
+                let Kind::Udp(handle) = sock.kind else {
+                    return Some(Response::err(Status::Closed));
+                };
+                if core::mem::take(&mut sock.refused) {
+                    return Some(Response::err(Status::Refused));
+                }
                 let socket = self.sockets.get_mut::<udp::Socket>(handle);
                 let d = abi::net::DATA;
                 let (n, meta) = socket.recv_slice(&mut shm[d..d + *room]).ok()?;
                 write_addr(shm, 0, meta.endpoint);
                 Some(Response::ok(n as u64))
             }
-            Wait::Resolve { name, query, tries } => {
-                if self.info.dns == 0 {
+            Wait::Resolve {
+                name,
+                query,
+                tries,
+                aaaa,
+                found,
+            } => {
+                if self.info.dns == 0 && self.info.dns6 == [0; 16] {
                     return None;
                 }
-                let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
-                let q = match *query {
-                    Some(q) => q,
-                    None => {
-                        match socket.start_query(iface.context(), name.as_str(), DnsQueryType::A) {
+                loop {
+                    let iface = self.iface.as_mut().unwrap();
+                    let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
+                    let kind = if *aaaa {
+                        DnsQueryType::Aaaa
+                    } else {
+                        DnsQueryType::A
+                    };
+                    let q = match *query {
+                        Some(q) => q,
+                        None => match socket.start_query(iface.context(), name.as_str(), kind) {
                             Ok(q) => {
                                 *query = Some(q);
                                 q
                             }
                             Err(_) => return Some(Response::err(Status::BadRequest)),
+                        },
+                    };
+                    let done = match socket.get_query_result(q) {
+                        Ok(addrs) => {
+                            found.extend(addrs.iter().copied());
+                            true
                         }
-                    }
-                };
-                match socket.get_query_result(q) {
-                    Ok(addrs) if addrs.is_empty() => Some(Response::err(Status::NotFound)),
-                    Ok(addrs) => {
-                        let size = core::mem::size_of::<abi::SockAddr>();
-                        let n = addrs.len().min(shm.len() / size);
-                        for (i, a) in addrs.iter().take(n).enumerate() {
-                            write_addr(shm, i * size, IpEndpoint::new(*a, 0));
+                        Err(dns::GetQueryResultError::Pending) => return None,
+                        // No AAAA record is common: go on with A at once.
+                        Err(_) if *aaaa => true,
+                        Err(_) => {
+                            // The slot is free again. The NAT's resolver fails now and then: ask
+                            // again, three times in all.
+                            *query = None;
+                            *tries += 1;
+                            *tries >= 3
                         }
-                        Some(Response::ok(n as u64))
+                    };
+                    if !done {
+                        return None;
                     }
-                    Err(dns::GetQueryResultError::Pending) => None,
-                    Err(_) => {
-                        // The slot is free again. The NAT's resolver fails now and then: ask
-                        // again, three times in all.
-                        *query = None;
-                        *tries += 1;
-                        (*tries >= 3).then_some(Response::err(Status::NotFound))
+                    *query = None;
+                    if *aaaa {
+                        *aaaa = false; // then A, at once
+                        continue;
                     }
+                    if found.is_empty() {
+                        return Some(Response::err(Status::NotFound));
+                    }
+                    let size = core::mem::size_of::<abi::SockAddr>();
+                    let n = found.len().min(shm.len() / size);
+                    for (i, a) in found.iter().take(n).enumerate() {
+                        write_addr(shm, i * size, IpEndpoint::new(*a, 0));
+                    }
+                    return Some(Response::ok(n as u64));
                 }
             }
-            Wait::Ping { addr, seq, sent } => {
-                if sent.is_none() && configured {
+            Wait::Ping {
+                addr,
+                seq,
+                size,
+                ttl,
+                sent,
+            } => {
+                let ready = match addr {
+                    IpAddress::Ipv4(_) => configured || is_loopback(*addr),
+                    IpAddress::Ipv6(_) => true,
+                };
+                if sent.is_none() && ready {
                     let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp);
-                    let payload = [0x5au8; 32];
-                    let repr = Icmpv4Repr::EchoRequest {
-                        ident: self.ident,
-                        seq_no: *seq,
-                        data: &payload,
+                    socket.set_hop_limit(*ttl);
+                    // An echo request: type, code, checksum (smoltcp fills it in), ident, seq.
+                    let kind = if matches!(addr, IpAddress::Ipv4(_)) {
+                        8
+                    } else {
+                        128
                     };
-                    if let Ok(buf) = socket.send(repr.buffer_len(), ip(*addr)) {
-                        repr.emit(
-                            &mut Icmpv4Packet::new_unchecked(buf),
-                            &ChecksumCapabilities::default(),
-                        );
+                    if let Ok(buf) = socket.send(8 + *size, *addr) {
+                        buf[..8].copy_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
+                        buf[4..6].copy_from_slice(&self.ident.to_be_bytes());
+                        buf[6..8].copy_from_slice(&seq.to_be_bytes());
+                        buf[8..].fill(0x5a);
                         *sent = Some(now_us());
                     }
                 }
@@ -921,16 +1151,23 @@ impl Net {
     fn echo_replies(&mut self, ctx: &mut Ctx) {
         loop {
             let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp);
-            let Ok((data, _from)) = socket.recv() else {
+            let Ok((data, from)) = socket.recv() else {
                 return;
             };
             let at = now_us();
-            let reply = Icmpv4Packet::new_checked(data)
-                .ok()
-                .and_then(|p| Icmpv4Repr::parse(&p, &ChecksumCapabilities::default()).ok());
-            let Some(Icmpv4Repr::EchoReply { ident, seq_no, .. }) = reply else {
-                continue;
+            // An echo reply (ICMP 0, ICMPv6 129): ident and sequence number.
+            let reply = if matches!(from, IpAddress::Ipv4(_)) {
+                0
+            } else {
+                129
             };
+            // Our own echo requests (pinging this machine) come here too: smoltcp answers them
+            // (`auto-icmp-echo-reply`); skip them.
+            if data.len() < 8 || data[0] != reply {
+                continue;
+            }
+            let ident = u16::from_be_bytes([data[4], data[5]]);
+            let seq_no = u16::from_be_bytes([data[6], data[7]]);
             if ident != self.ident {
                 continue;
             }
@@ -943,6 +1180,134 @@ impl Net {
                 };
                 ctx.respond(p.token, Response::ok(at - t));
             }
+        }
+    }
+
+    /// ICMP and ICMPv6 copies (raw sockets): "port unreachable" for a UDP socket's last peer
+    ///, and the DNS server in a router's advertisement (RDNSS, RFC 8106).
+    fn icmp_copies(&mut self) {
+        let mut packet = [0u8; 1500];
+        while let Ok(n) = self
+            .sockets
+            .get_mut::<raw::Socket>(self.raw4)
+            .recv_slice(&mut packet)
+        {
+            // IPv4 header, then ICMP 3/3 (port unreachable) quoting our IPv4 + UDP headers.
+            let p = &packet[..n];
+            let ihl = (p.first().copied().unwrap_or(0) & 15) as usize * 4;
+            let Some(icmp) = p.get(ihl..).filter(|i| i.len() >= 8 + 20 + 8) else {
+                continue;
+            };
+            if icmp[0] == 3 && icmp[1] == 3 {
+                let inner = &icmp[8..];
+                let ihl2 = (inner[0] & 15) as usize * 4;
+                if let Some(udp) = inner.get(ihl2..ihl2 + 8) {
+                    let to = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
+                    let (from_port, to_port) = (
+                        u16::from_be_bytes([udp[0], udp[1]]),
+                        u16::from_be_bytes([udp[2], udp[3]]),
+                    );
+                    self.udp_refused(from_port, IpEndpoint::new(IpAddress::Ipv4(to), to_port));
+                }
+            }
+        }
+        while let Ok(n) = self
+            .sockets
+            .get_mut::<raw::Socket>(self.raw6)
+            .recv_slice(&mut packet)
+        {
+            let p = &packet[..n];
+            // IPv6 header (40 bytes; no extension headers expected here), then ICMPv6.
+            let Some(icmp) = p.get(40..).filter(|i| i.len() >= 8) else {
+                continue;
+            };
+            match (icmp[0], icmp[1]) {
+                (1, 4) if icmp.len() >= 8 + 40 + 8 => {
+                    // Port unreachable, quoting our IPv6 + UDP headers.
+                    let inner = &icmp[8..];
+                    let to = Ipv6Addr::from(<[u8; 16]>::try_from(&inner[24..40]).unwrap());
+                    let udp = &inner[40..48];
+                    let (from_port, to_port) = (
+                        u16::from_be_bytes([udp[0], udp[1]]),
+                        u16::from_be_bytes([udp[2], udp[3]]),
+                    );
+                    self.udp_refused(from_port, IpEndpoint::new(IpAddress::Ipv6(to), to_port));
+                }
+                (134, 0) => {
+                    // Router advertisement: options from byte 16; RDNSS is type 25.
+                    let mut opts = &icmp[16.min(icmp.len())..];
+                    while opts.len() >= 8 {
+                        let len = opts[1] as usize * 8;
+                        if len == 0 || len > opts.len() {
+                            break;
+                        }
+                        if opts[0] == 25 && len >= 24 {
+                            let dns = <[u8; 16]>::try_from(&opts[8..24]).unwrap();
+                            if dns != self.info.dns6 {
+                                self.info.dns6 = dns;
+                                self.update_dns();
+                            }
+                        }
+                        opts = &opts[len..];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A UDP socket on `port` whose last peer `to` refused: its next receive fails.
+    fn udp_refused(&mut self, port: u16, to: IpEndpoint) {
+        for sock in self.socks.iter_mut().flatten() {
+            if let Kind::Udp(handle) = sock.kind
+                && self.sockets.get::<udp::Socket>(handle).endpoint().port == port
+                && sock.peer == Some(to)
+            {
+                sock.refused = true;
+            }
+        }
+    }
+
+    /// DNS servers: DHCP's (or static) IPv4 one, then the routers' IPv6 one.
+    fn update_dns(&mut self) {
+        let mut servers: Vec<IpAddress> = Vec::new();
+        if self.info.dns != 0 {
+            servers.push(ip(self.info.dns));
+        }
+        if self.info.dns6 != [0; 16] {
+            servers.push(IpAddress::Ipv6(Ipv6Addr::from(self.info.dns6)));
+        }
+        self.sockets
+            .get_mut::<dns::Socket>(self.dns)
+            .update_servers(&servers);
+    }
+
+    /// `NetInfo`'s IPv6 addresses, and the device's list for looping its own NDP back.
+    fn note_ipv6(&mut self) {
+        let Some(iface) = self.iface.as_ref() else {
+            return;
+        };
+        // Only when the addresses changed (SLAAC, DHCP): this runs on every pass of the stack.
+        if self.addrs.as_slice() == iface.ip_addrs() {
+            return;
+        }
+        self.addrs = iface.ip_addrs().to_vec();
+        let mut ip6 = [[0u8; 16]; 4];
+        let mut prefix6 = [0u8; 4];
+        let mut own = Vec::new();
+        for a in iface.ip_addrs() {
+            if let IpCidr::Ipv6(c) = a {
+                own.push(c.address().octets());
+                if !c.address().is_loopback() && own.len() <= 5 {
+                    let i = (0..4).find(|&i| ip6[i] == [0; 16]).unwrap_or(3);
+                    ip6[i] = c.address().octets();
+                    prefix6[i] = c.prefix_len();
+                }
+            }
+        }
+        (self.info.ip6, self.info.prefix6) = (ip6, prefix6);
+        if let Some(nic) = &self.nic {
+            nic.set_ip6(own);
         }
     }
 
@@ -975,7 +1340,7 @@ impl Net {
             }
             Some(None) => {
                 iface.update_ip_addrs(|a| {
-                    a.clear();
+                    a.retain(|a| matches!(a, IpCidr::Ipv6(_)));
                     let _ = a.push(IpCidr::Ipv4(LOOPBACK));
                 });
                 if let Some(nic) = &self.nic {
@@ -996,10 +1361,7 @@ impl Net {
         self.info.prefix = cidr.prefix_len();
         self.info.gateway = gw.map_or(0, Ipv4Addr::to_bits);
         self.info.dns = dns.map_or(0, Ipv4Addr::to_bits);
-        let servers: Vec<IpAddress> = dns.into_iter().map(IpAddress::Ipv4).collect();
-        self.sockets
-            .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&servers);
+        self.update_dns();
     }
 
     /// The clock's SNTP query: resolve the server, send, wait for the answer; each attempt ends
@@ -1042,7 +1404,12 @@ impl Net {
                         .ok()
                 }
                 Some(q) => match socket.get_query_result(q) {
-                    Ok(addrs) => n.addr = addrs.iter().map(|IpAddress::Ipv4(a)| *a).next(),
+                    Ok(addrs) => {
+                        n.addr = addrs.iter().find_map(|a| match a {
+                            IpAddress::Ipv4(a) => Some(*a),
+                            IpAddress::Ipv6(_) => None,
+                        })
+                    }
                     Err(dns::GetQueryResultError::Pending) => {}
                     Err(_) => n.query = None, // asked again at the next pump
                 },
@@ -1135,10 +1502,18 @@ impl Net {
         if self.iface.is_none() || self.nic.is_none() {
             return;
         }
-        // Looped frames (127.0.0.1) are received by running the stack again: no interrupt.
-        for _ in 0..64 {
-            self.pump_once(ctx);
-            if !self.nic.as_ref().is_some_and(|n| n.has_looped()) {
+        // Looped frames (127.0.0.1) are received by running the stack again: no interrupt. So
+        // are fragments (smoltcp sends one per run and asks to run again at once), and data
+        // that the last poll of a run brought in.
+        for _ in 0..256 {
+            let changed = self.pump_once(ctx);
+            let looped = self.nic.as_ref().is_some_and(|n| n.has_looped());
+            let now = self
+                .iface
+                .as_mut()
+                .and_then(|i| i.poll_delay(instant(), &self.sockets))
+                .is_some_and(|d| d.total_micros() == 0);
+            if !looped && !now && !changed {
                 break;
             }
         }
@@ -1146,12 +1521,16 @@ impl Net {
         self.arm();
     }
 
-    fn pump_once(&mut self, ctx: &mut Ctx) {
+    /// One run of the stack and of the waiting calls; `true` if its last poll changed a
+    /// socket (data that arrived then, from loopback, waits for the next run).
+    fn pump_once(&mut self, ctx: &mut Ctx) -> bool {
         let (Some(iface), Some(nic)) = (self.iface.as_mut(), self.nic.as_mut()) else {
-            return;
+            return false;
         };
         iface.poll(instant(), nic, &mut self.sockets);
         self.dhcp_events();
+        self.icmp_copies();
+        self.note_ipv6();
         self.sntp();
         self.echo_replies(ctx);
         let at = now_us();
@@ -1175,7 +1554,8 @@ impl Net {
         self.pending = pending;
         let (iface, nic) = (self.iface.as_mut().unwrap(), self.nic.as_mut().unwrap());
         // Data just written to sockets goes out now.
-        iface.poll(instant(), nic, &mut self.sockets);
+        let changed =
+            iface.poll(instant(), nic, &mut self.sockets) == PollResult::SocketStateChanged;
         let mut closing = core::mem::take(&mut self.closing);
         closing.retain(|&(handle, chunk, until)| {
             let st = self.sockets.get::<tcp::Socket>(handle).state();
@@ -1186,10 +1566,17 @@ impl Net {
             !done
         });
         self.closing = closing;
+        changed
     }
 
     /// A connect that failed or timed out frees its socket.
     fn finish(&mut self, p: &Pending, r: &Response) {
+        if let Wait::Connect { more, .. } = &p.wait {
+            for &(s, c) in more {
+                self.sockets.get_mut::<tcp::Socket>(s).abort();
+                self.drop_tcp(s, c);
+            }
+        }
         if let Wait::Connect { h, .. } = p.wait
             && r.status != Status::Ok
             && let Some(Sock {
@@ -1216,6 +1603,15 @@ impl Net {
         let next = [stack, looped]
             .into_iter()
             .chain(self.pending.iter().map(|p| p.deadline))
+            .chain(self.pending.iter().map(|p| match &p.wait {
+                Wait::Connect {
+                    remotes,
+                    next,
+                    last,
+                    ..
+                } if *next < remotes.len() => Some(*last + ATTEMPT_DELAY_US),
+                _ => None,
+            }))
             .chain(self.closing.iter().map(|c| Some(c.2)))
             .chain(
                 self.ntp
@@ -1243,7 +1639,7 @@ impl Net {
 /// networks, so the real one must come first.
 fn apply(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>) {
     iface.update_ip_addrs(|addrs| {
-        addrs.clear();
+        addrs.retain(|a| matches!(a, IpCidr::Ipv6(_)));
         let _ = addrs.push(IpCidr::Ipv4(cidr));
         let _ = addrs.push(IpCidr::Ipv4(LOOPBACK));
     });
@@ -1375,15 +1771,36 @@ fn start_card() -> Result<(nic::Card, u8, u16), String> {
 }
 
 fn main(_args: libos::Args) -> i64 {
+    let mut net = setup();
+    server::run_owing(&mut *net, Some(&net_page().waiting))
+}
+
+/// Everything before the event loop, in its own frame: building the interface and the card
+/// takes tens of KiB of stack, which the loop must not keep (net has 64 KiB).
+#[inline(never)]
+fn setup() -> Box<Net> {
     let dns = dns::Socket::new(&[], Vec::<Option<dns::DnsQuery>>::new());
     let icmp_buffer =
-        || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0; 2048]);
+        || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0; 2 * PING_MAX]);
     let mut sockets = SocketSet::new(vec![]);
     let dns = sockets.add(dns);
     let ident = (now_us() as u16) | 1;
     let mut icmp_socket = icmp::Socket::new(icmp_buffer(), icmp_buffer());
     let _ = icmp_socket.bind(icmp::Endpoint::Ident(ident));
     let icmp = sockets.add(icmp_socket);
+    let raw_buffer = || raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+    let raw4 = sockets.add(raw::Socket::new(
+        Some(IpVersion::Ipv4),
+        Some(IpProtocol::Icmp),
+        raw_buffer(),
+        raw_buffer(),
+    ));
+    let raw6 = sockets.add(raw::Socket::new(
+        Some(IpVersion::Ipv6),
+        Some(IpProtocol::Icmpv6),
+        raw_buffer(),
+        raw_buffer(),
+    ));
     let chunks = (abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF);
     let mut net = Net {
         nic: None,
@@ -1405,6 +1822,9 @@ fn main(_args: libos::Args) -> i64 {
         next_port: Cell::new(EPHEMERAL + (now_us() % 1000) as u16),
         ntp: None,
         armed: Vec::new(),
+        raw4,
+        raw6,
+        addrs: Vec::new(),
     };
     // Read before taking the interrupt line: from then on net must never wait for fs, which may
     // be waiting for the disk's interrupt on the same line, that net would have to acknowledge.
@@ -1419,9 +1839,12 @@ fn main(_args: libos::Args) -> i64 {
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);
             config.random_seed = u64::from_le_bytes(seed);
-            let mut iface = Interface::new(config, &mut nic, instant());
+            config.slaac = true;
+            let mut iface = Box::new(Interface::new(config, &mut nic, instant()));
             iface.update_ip_addrs(|a| {
                 let _ = a.push(IpCidr::Ipv4(LOOPBACK));
+                let _ = a.push(IpCidr::Ipv6(link_local(mac)));
+                let _ = a.push(IpCidr::Ipv6(LOOPBACK6));
             });
             net.info.mac = mac;
             net.info.link = link;
@@ -1447,5 +1870,5 @@ fn main(_args: libos::Args) -> i64 {
         }
         Err(e) => eprintln!("net: {e}; sockets will fail"),
     }
-    server::run_owing(&mut net, Some(&net_page().waiting))
+    Box::new(net)
 }

@@ -195,6 +195,11 @@ impl TlsStream {
         }
     }
 
+    /// The server's address (which of its addresses answered).
+    pub fn peer_addr(&self) -> Result<core::net::SocketAddr> {
+        Ok(self.tcp.peer_addr()?)
+    }
+
     /// Reads decrypted data, waiting for at least one byte; 0 once the server closed.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         loop {

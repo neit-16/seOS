@@ -457,7 +457,7 @@ pub mod net {
     /// `SockAddr`s (port 0) from session offset 0 (DNS, or an address as is).
     pub const RESOLVE: u64 = 7;
     /// `offset` = IPv4 address, `len` = sequence number. Reply when the echo reply arrives:
-    /// the round trip in µs; `TimedOut` after 2 s.
+    /// the round trip in µs; `TimedOut` after 5 s.
     pub const PING: u64 = 8;
     /// A `NetInfo` at session offset 0.
     pub const INFO: u64 = 9;
@@ -539,6 +539,11 @@ pub struct NetInfo {
     pub dns: u32,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    /// IPv6 addresses (link-local, SLAAC; unused ones are zero) and their prefix
+    /// lengths, and the IPv6 DNS server from the routers' advertisements (RDNSS).
+    pub ip6: [[u8; 16]; 4],
+    pub prefix6: [u8; 4],
+    pub dns6: [u8; 16],
 }
 
 /// `init`'s system log: a fixed 64 KiB ring that `init` appends its log records to

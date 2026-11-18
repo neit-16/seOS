@@ -5,7 +5,7 @@ seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU
 | Command | Does |
 |---|---|
 | `ifconfig` | Link, MAC address, IP address and how it was set (DHCP or static), gateway, DNS, packet counts |
-| `ping [-c N] <host>` | One echo request a second, with the round trip; Ctrl+C (or `-c N`) stops and prints the statistics |
+| `ping [-4] [-6] [-c N] [-s bytes] [-t ttl] <host>` | One echo request a second, with the round trip; Ctrl+C (or `-c N`) stops and prints the statistics. `-6`/`-4`: the host's IPv6 or IPv4 address; `-s`: payload bytes (at most 1472, IPv6 1452); `-t`: hop limit |
 | `fetch [-v] [--cacert ca.pem] [-o file] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
 | `nc [-l] [-u] [-v] [-w seconds] [host] port` | Sends what you type (or stdin) over TCP (`-u`: UDP) and prints what comes back, both at once. `-l` waits for one connection on `port`. Ctrl+D on an empty line (or the end of stdin) ends your side |
 | `ss [-t] [-u] [-l] [-a]` | Open sockets: protocol, state, local and remote address, process. Default: connections; `-l` listening; `-a` all |
@@ -23,7 +23,14 @@ Examples:
 /root> ss -a
 ```
 
-`127.0.0.1` and `localhost` are this machine (loopback), as is its own address.
+`127.0.0.1`, `::1` and `localhost` are this machine (loopback), as are its own addresses.
+
+## IPv6
+
+seOS has IPv6 beside IPv4: a link-local address (`fe80::…`), and an address from the network's router (SLAAC) when there is one; `ifconfig` shows them as `inet6`. Names get IPv6 addresses too, and programs connect over IPv6 first, falling back to IPv4 after 250 ms. URLs take IPv6 addresses in brackets: `fetch http://[fec0::2]:18081/`.
+
+- **QEMU** (`cargo xtask run`): its network has IPv6 (`fec0::/64`) and reaches the Mac's IPv6 Internet.
+- **VirtualBox:** the default NAT has no IPv6: only the link-local address; everything else goes over IPv4. A "NAT Network" with IPv6, or "Bridged" on an IPv6 network, gives IPv6.
 
 ## Seeing seOS's web server from the host
 

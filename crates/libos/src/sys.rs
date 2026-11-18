@@ -127,7 +127,17 @@ pub fn net_info() -> Result<abi::NetInfo> {
     crate::net::info()
 }
 
-/// One ICMP echo request to `addr` with sequence number `seq`: the round trip.
-pub fn ping(addr: core::net::Ipv4Addr, seq: u16) -> Result<core::time::Duration> {
-    crate::net::ping(addr, seq)
+/// One ICMP (or ICMPv6) echo request to `addr` with sequence number `seq`: the round trip.
+pub fn ping(addr: core::net::IpAddr, seq: u16) -> Result<core::time::Duration> {
+    crate::net::ping(addr, seq, 32, None)
+}
+
+/// [`ping`] with `size` payload bytes (at most 1472, IPv6 1452) and a hop limit (`ping -s`, `-t`).
+pub fn ping_with(
+    addr: core::net::IpAddr,
+    seq: u16,
+    size: usize,
+    ttl: Option<u8>,
+) -> Result<core::time::Duration> {
+    crate::net::ping(addr, seq, size, ttl)
 }

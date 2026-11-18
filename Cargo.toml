@@ -19,7 +19,10 @@ rand_chacha = { version = "0.10.0", default-features = false }
 virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
 # Named only for virtio-drivers' `Transport` trait bounds; already in its dependency tree.
 zerocopy = { version = "0.8.40", default-features = false }
-smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns"] }
+# IPv6 (SLAAC), fragmentation (8 KiB buffers: they live inside `Interface`, which is
+# built on net's 64 KiB stack), raw sockets (ICMP errors, RDNSS); room for both
+# stacks' addresses, routes and DNS answers.
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "proto-ipv6", "proto-ipv6-slaac", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "socket-raw", "iface-max-addr-count-8", "iface-max-route-count-4", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-1", "dns-max-result-count-4", "dns-max-server-count-4", "auto-icmp-echo-reply"] }
 # TLS for applications (ADR-29). rustls's no_std build has only the unbuffered API.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
 # Named for its feature: on targets without an OS, ring takes random bytes from getrandom's custom hook.

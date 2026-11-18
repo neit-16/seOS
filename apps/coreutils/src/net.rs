@@ -45,28 +45,57 @@ fn ifconfig() -> i64 {
         Ipv4Addr::from_bits(i.gateway),
         Ipv4Addr::from_bits(i.dns)
     );
+    for (a, p) in i.ip6.iter().zip(i.prefix6) {
+        if *a != [0; 16] {
+            let a = core::net::Ipv6Addr::from(*a);
+            let scope = if a.is_unicast_link_local() {
+                "link"
+            } else {
+                "global"
+            };
+            println!("  inet6 {a}/{p} ({scope})");
+        }
+    }
+    if i.dns6 != [0; 16] {
+        println!("  DNS6 {}", core::net::Ipv6Addr::from(i.dns6));
+    }
     println!("  RX {} packets  TX {} packets", i.rx_packets, i.tx_packets);
     0
 }
 
-/// `ping [-c N] <host>`: one echo a second until Ctrl+C (or N), then the statistics. The
-/// console is put in raw mode so that Ctrl+C reaches ping instead of ending it.
+const PING_USAGE: &str = "ping [-4] [-6] [-c count] [-s bytes] [-t ttl] <host>";
+
+/// `ping [-4] [-6] [-c N] [-s bytes] [-t ttl] <host>`: one echo a second until Ctrl+C (or N),
+/// then the statistics. `-4`/`-6` choose the host's IPv4 or IPv6 address (default: the first
+/// one). The console is put in raw mode so that Ctrl+C reaches ping instead of ending it.
 fn ping(args: &[&str]) -> i64 {
-    let (_, values, rest) = crate::options(args, "c");
-    let count: Option<u32> = values
-        .iter()
-        .find(|v| v.0 == 'c')
-        .and_then(|v| v.1.parse().ok());
-    let [host] = rest[..] else {
-        return usage("ping [-c count] <host>");
+    use core::net::IpAddr;
+    let (flags, values, rest) = crate::options(args, "cst");
+    let value = |c: char| values.iter().find(|v| v.0 == c).map(|v| v.1);
+    let count: Option<u32> = value('c').and_then(|v| v.parse().ok());
+    // At most what fits in one packet (no fragments; see docs/user-guide/network.md).
+    let size: usize = match value('s').map(str::parse) {
+        None => 32,
+        Some(Ok(s)) if s <= 1472 => s,
+        _ => return usage(PING_USAGE),
     };
-    let addr = match libos::net::resolve(host) {
-        Ok(core::net::IpAddr::V4(a)) => a,
-        Ok(_) => {
-            eprintln!("ping: {host}: IPv6 is not supported yet");
-            return 1;
-        }
+    let ttl: Option<u8> = match value('t').map(str::parse) {
+        None => None,
+        Some(Ok(t)) if t > 0 => Some(t),
+        _ => return usage(PING_USAGE),
+    };
+    let [host] = rest[..] else {
+        return usage(PING_USAGE);
+    };
+    let addrs = match libos::net::resolve_all(host) {
+        Ok(a) => a,
         Err(e) => return fail("ping", host, e),
+    };
+    let want =
+        |a: &IpAddr| (!flags.contains('4') || a.is_ipv4()) && (!flags.contains('6') || a.is_ipv6());
+    let Some(addr) = addrs.into_iter().find(want) else {
+        eprintln!("ping: {host}: no address of that kind");
+        return 1;
     };
     println!("PING {host} ({addr})");
     let raw = libos::set_raw(true).is_ok();
@@ -82,7 +111,7 @@ fn ping(args: &[&str]) -> i64 {
     let mut interrupted = false;
     for seq in 1.. {
         sent += 1;
-        match libos::sys::ping(addr, seq as u16) {
+        match libos::sys::ping_with(addr, seq as u16, size, ttl) {
             Ok(t) => {
                 got += 1;
                 times.push(t.as_micros() as u64);

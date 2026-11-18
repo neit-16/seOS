@@ -30,7 +30,11 @@ pub struct Nic {
     pub mac: [u8; 6],
     /// Our IPv4 address (0: none yet), besides 127.0.0.0/8.
     pub ip: Cell<u32>,
+    /// Our IPv6 addresses (`::1` included), for neighbour solicitations to loop back.
+    ip6: RefCell<Vec<[u8; 16]>>,
     looped: RefCell<VecDeque<Vec<u8>>>,
+    /// When our own addresses were last put in smoltcp's neighbour cache (µs; `announce`).
+    announced: Cell<u64>,
 }
 
 impl Nic {
@@ -41,7 +45,15 @@ impl Nic {
             tx: Cell::new(0),
             mac,
             ip: Cell::new(0),
+            ip6: RefCell::new(Vec::new()),
             looped: RefCell::new(VecDeque::new()),
+            announced: Cell::new(0),
+        }
+    }
+
+    pub fn set_ip6(&self, own: Vec<[u8; 16]>) {
+        if *self.ip6.borrow() != own {
+            *self.ip6.borrow_mut() = own;
         }
     }
 
@@ -64,6 +76,89 @@ impl Nic {
             return target >> 24 == 127 || (target != 0 && target == self.ip.get());
         }
         false
+    }
+
+    /// A neighbour solicitation (IPv6 NDP) for one of our addresses: the advertisement that
+    /// answers it, as a received frame. smoltcp never answers one for ::1 itself (it skips
+    /// the loopback address's solicited-node group), so the device does, for all of ours.
+    fn advert_for(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        // IPv6 (0x86dd), ICMPv6 (58), type 135, the target at bytes 62..78.
+        if frame.len() < 78 || frame[12..14] != [0x86, 0xdd] || frame[20] != 58 || frame[54] != 135
+        {
+            return None;
+        }
+        let target: [u8; 16] = frame[62..78].try_into().unwrap();
+        if !self.ip6.borrow().contains(&target) {
+            return None;
+        }
+        let asker: [u8; 16] = frame[22..38].try_into().unwrap();
+        Some(self.advert(target, asker, 0x60))
+    }
+
+    /// A neighbour advertisement from our `target` to `to` (`flags`: 0x60 solicited + override,
+    /// 0x20 override only), as a frame to our own MAC address.
+    fn advert(&self, target: [u8; 16], to: [u8; 16], flags: u8) -> Vec<u8> {
+        let mut na = alloc::vec![0u8; 14 + 40 + 32];
+        na[..6].copy_from_slice(&self.mac);
+        na[6..12].copy_from_slice(&self.mac);
+        na[12..14].copy_from_slice(&[0x86, 0xdd]);
+        // IPv6: version 6, payload 32 bytes, ICMPv6, hop limit 255.
+        na[14] = 0x60;
+        na[18..20].copy_from_slice(&32u16.to_be_bytes());
+        na[20] = 58;
+        na[21] = 255;
+        na[22..38].copy_from_slice(&target);
+        na[38..54].copy_from_slice(&to);
+        // ICMPv6 136: the flags, the target, its link-layer address (option 2).
+        let icmp = 54;
+        na[icmp] = 136;
+        na[icmp + 4] = flags;
+        na[icmp + 8..icmp + 24].copy_from_slice(&target);
+        na[icmp + 24] = 2;
+        na[icmp + 25] = 1;
+        na[icmp + 26..icmp + 32].copy_from_slice(&self.mac);
+        // The checksum over the pseudo-header (addresses, length, next header) and the message.
+        let mut sum: u32 = 32 + 58;
+        for pair in na[22..54].chunks(2).chain(na[icmp..].chunks(2)) {
+            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        na[icmp + 2..icmp + 4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        na
+    }
+
+    /// While frames go out, at most every 20 s: gratuitous ARP and neighbour advertisements for
+    /// our own addresses, received at once, so they stay in smoltcp's neighbour cache. Its
+    /// discovery is limited to one address a second for the whole cache, which would delay
+    /// the first packet to 127.0.0.1 or ::1 by a second after any other discovery.
+    fn announce(&self, looped: &mut VecDeque<Vec<u8>>) {
+        let now = libos::now().as_micros() as u64;
+        if self.announced.get() != 0 && now < self.announced.get() + 20_000_000 {
+            return;
+        }
+        self.announced.set(now.max(1));
+        let mut v4 = alloc::vec![0x7f00_0001u32];
+        if self.ip.get() != 0 {
+            v4.push(self.ip.get());
+        }
+        for a in v4 {
+            // Ethernet to us; ARP request (1) from `a` at our MAC, for `a`.
+            let mut f = alloc::vec![0u8; 42];
+            f[..6].copy_from_slice(&self.mac);
+            f[6..12].copy_from_slice(&self.mac);
+            f[12..14].copy_from_slice(&[0x08, 0x06]);
+            f[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+            f[22..28].copy_from_slice(&self.mac);
+            f[28..32].copy_from_slice(&a.to_be_bytes());
+            f[38..42].copy_from_slice(&a.to_be_bytes());
+            looped.push_back(f);
+        }
+        let all_nodes = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for &a in self.ip6.borrow().iter() {
+            looped.push_back(self.advert(a, all_nodes, 0x20));
+        }
     }
 }
 
@@ -122,7 +217,13 @@ impl TxToken for Tx<'_> {
         let mut card = self.nic.card.borrow_mut();
         let mut buf = card.new_tx_buffer(len);
         let r = f(buf.packet_mut());
-        if self.nic.is_local(buf.packet()) {
+        self.nic.announce(&mut self.nic.looped.borrow_mut());
+        if let Some(advert) = self.nic.advert_for(buf.packet()) {
+            let mut looped = self.nic.looped.borrow_mut();
+            if looped.len() < LOOPED {
+                looped.push_back(advert);
+            }
+        } else if self.nic.is_local(buf.packet()) {
             let mut looped = self.nic.looped.borrow_mut();
             if looped.len() < LOOPED {
                 looped.push_back(buf.packet().to_vec());

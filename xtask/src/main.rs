@@ -212,7 +212,14 @@ fn main() {
         Some("run") if platform == Platform::Vbox => vbox_run(release, None, false),
         Some("run") if platform == Platform::QemuEfi => image(platform, release, false)
             .and_then(|disk| sh(window(qemu_efi(&disk)).args(["-serial", "mon:stdio"]))),
-        Some("run") => build(platform, release, false).and_then(|loader| sh(&mut qemu(&loader))),
+        // `--fresh`: a new disk first (the old one may hold a /sbin/net from an older build).
+        Some("run") => build(platform, release, false).and_then(|loader| {
+            if flag("--fresh") {
+                tls_server()?;
+                disk_image(&qemu_disk(), None)?;
+            }
+            sh(&mut qemu(&loader))
+        }),
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
         Some("budget") => budget(flag("--save")),
@@ -919,7 +926,9 @@ fn host_server() -> Result {
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:18081")
         .map_err(|e| format!("test HTTP server on port 18081: {e}"))?;
-    std::thread::spawn(move || {
+    // QEMU's user networking takes the guest's fec0::2 to the host's ::1.
+    let listener6 = std::net::TcpListener::bind("[::1]:18081").ok();
+    let serve = move |listener: std::net::TcpListener| {
         // A thread per connection, and a read limit: one client that never sends its request
         // must not stall the others.
         for mut conn in listener.incoming().flatten() {
@@ -963,7 +972,11 @@ fn host_server() -> Result {
                 }
             });
         }
-    });
+    };
+    if let Some(l6) = listener6 {
+        std::thread::spawn(move || serve(l6));
+    }
+    std::thread::spawn(move || serve(listener));
     // `nc` from the guest: read until the end of data, answer, close.
     let nc = std::net::TcpListener::bind("127.0.0.1:18090")
         .map_err(|e| format!("test nc server on port 18090: {e}"))?;
@@ -1933,7 +1946,12 @@ fn typed_input() -> String {
 
 /// The boot test and the demo, driven through the shell with console input (the same
 /// on QEMU and VirtualBox). Ends by powering the machine off from the shell.
-fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step<'a>> {
+fn demo_steps<'a>(
+    typed: &'a str,
+    junk: &'a str,
+    usb: Vec<Step<'a>>,
+    ipv6: Vec<Step<'a>>,
+) -> Vec<Step<'a>> {
     let mut steps = vec![
         Step::Expect("Hello from Rust root task"),
         Step::Expect("RESOURCE SELFTEST: PASS"),
@@ -2197,6 +2215,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         // The status goes to stderr, the page through the pipe: either may come first.
         Step::Send("fetch http://localhost:8000/ | grep Hello\r"),
         Step::Expect("Hello from seOS"),
+        Step::Send("IPV6_STEPS"),
         Step::Send("echo hello-from-seos | nc 10.0.2.2 18090\r"),
         Step::Expect("hello-from-host: hello-from-seos"),
         Step::Send("nc -l 80\r"),
@@ -2250,11 +2269,45 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         .position(|s| matches!(s, Step::Send("HTTPS_STEPS")))
         .unwrap();
     steps.splice(at..=at, https_steps());
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("IPV6_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, ipv6);
     steps
 }
 
+/// earlier, on QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
+/// VirtualBox's NAT has none): addresses, ping over IPv6, fragments, a fetch through fec0::2,
+/// example.com over IPv6, and UDP's "port unreachable".
+fn ipv6_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send("ifconfig\r"),
+        Step::Expect("inet6 fe80::"),
+        Step::Expect("inet6 fec0::"),
+        Step::Expect("> "),
+        Step::Send("ping -6 -c 2 fec0::2\r"),
+        Step::Expect("reply from fec0::2: seq=1"),
+        Step::Expect("> "),
+        Step::Send("ping -c 1 -s 1400 127.0.0.1\r"),
+        Step::Expect("reply from 127.0.0.1: seq=1"),
+        Step::Expect("> "),
+        Step::Send("ping -c 1 -t 64 ::1\r"),
+        Step::Expect("reply from ::1: seq=1"),
+        Step::Expect("> "),
+        Step::Send("fetch -o /tmp/v6 http://[fec0::2]:18081/bytes/100\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK (100 bytes)"),
+        Step::Send("fetch -v -o /tmp/ex https://example.com\r"),
+        Step::Expect("fetch: connected to example.com:443 (["),
+        Step::Expect("fetch: HTTP/1.1 200 OK"),
+        Step::Send("echo x | nc -u -w 2 127.0.0.1 9\r"),
+        Step::Expect("nc: read: connection refused"),
+    ]
+}
+
 /// earlier, as root: the clock set by SNTP, then `fetch https://` against the test host's
-/// servers (`tls_server`) and the real Internet. Leaves the clock wrong (the next boot sets it).
+/// servers (`tls_server`) and the real Internet. The clock, set wrong on purpose, is set again
+/// by restarting `net`.
 fn https_steps() -> Vec<Step<'static>> {
     let mut steps = vec![
         Step::Send("date\r"),
@@ -2298,6 +2351,9 @@ fn https_steps() -> Vec<Step<'static>> {
         Step::Send("date -s 1000000000\r"),
         Step::Send("fetch --cacert /tmp/ca.pem https://10.0.2.2:18443/bytes/10\r"),
         Step::Expect("the system clock is wrong"),
+        // A restarted net sets the clock again (SNTP).
+        Step::Send("svc restart net\r"),
+        Step::Expect("net: time from"),
     ]);
     steps
 }
@@ -2375,7 +2431,7 @@ fn test(verbose: bool) -> Result {
     let out = boot(
         "demo",
         &loader,
-        &demo_steps(&typed, &junk, qemu_usb_steps()),
+        &demo_steps(&typed, &junk, qemu_usb_steps(), ipv6_steps()),
     )?;
     if verbose {
         print!("{out}");
@@ -3648,7 +3704,7 @@ fn vbox_test() -> Result {
     let log = vbox_session(
         "vbox-demo",
         Some(true),
-        &demo_steps(&typed, &junk, vbox_usb_steps()),
+        &demo_steps(&typed, &junk, vbox_usb_steps(), Vec::new()),
     )?;
     check_desktop_ram(&log)?;
     check_window_moves(&log)?;
