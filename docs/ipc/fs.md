@@ -31,6 +31,7 @@ Request words: label (operation), word 1, `offset`, `len`. Paths are UTF-8 bytes
 | `control` `REDEEM` 12 | | `offset` = token | the caller's own handle to the shared file or pipe end |
 | `control` `DROP_TOKEN` 13 | | `offset` = token | 0; forgets a token nobody will redeem |
 | `control` `CHMOD` 14 | | path; `offset` = permission bits | 0; owner or root |
+| `control` `poll::ARM` 32 | | `offset` = events, `len` = handle | what is ready now: files always `READ` \| `WRITE`; a pipe's read end when data waits (`HUP` too once no writer is left), its write end when there is room (`HUP` once no reader is left). If nothing, `fs` signals the caller's `CAP_READY` once when something is (ADR-30) |
 | `control` `CHOWN` 15 | | path; `offset` = uid \| gid << 32 (`u32::MAX`: unchanged) | 0; root only |
 
 `FileStat`: `size: u64`, `mtime: u64` (seconds since the Unix epoch), `kind: u8` (1 file, 2 directory), `perm: u16` (mode bits, `0o7777`), `uid: u32`, `gid: u32`.

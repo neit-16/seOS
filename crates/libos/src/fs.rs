@@ -121,6 +121,11 @@ impl File {
         read_handle(self.handle, buf)
     }
 
+    /// For `crate::poll`.
+    pub fn source(&self) -> crate::Source {
+        crate::Source::Fs(self.handle)
+    }
+
     /// The handle number, to pass to a started program (`Stdio::Handle`).
     pub fn handle(&self) -> u64 {
         self.handle
@@ -160,6 +165,11 @@ impl Drop for File {
     fn drop(&mut self) {
         let _ = server().call(ipc::Op::Close, self.handle, 0, 0);
     }
+}
+
+/// `poll::ARM` on handle `h`.
+pub(crate) fn arm(h: u64, events: u64) -> Result<u64> {
+    server().call(ipc::Op::Control, abi::poll::ARM, events, h)
 }
 
 pub(crate) fn read_handle(handle: u64, buf: &mut [u8]) -> Result<usize> {

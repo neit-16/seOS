@@ -1,9 +1,17 @@
 # Changelog
 
-## Unreleased — HTTPS
+## Unreleased — the socket API, `poll`, loopback
+
+- `libos::poll`: wait for several sockets, pipes and stdin at once, with a timeout, without polling (ADR-30). Non-blocking sockets.
+- Loopback: `127.0.0.1` and `localhost` (and the machine's own address) reach this machine.
+- Sockets take `SocketAddr` (IPv6-ready); `local_addr`, `peer_addr`, `shutdown`, `set_nodelay`, `set_keepalive`.
+- New commands: `nc` (TCP/UDP client and server), `ss` (open sockets).
+- Ctrl+D on an empty console line ends input.
+
+## HTTPS
 
 - `fetch https://…`: TLS 1.3 and 1.2 (rustls with ring), with the server's certificate checked against Mozilla's trusted authorities; `--cacert` adds a CA, nothing skips the check. `fetch` is now its own program, `/bin/fetch` (ADR-29).
-- The clock: `net` sets it once by SNTP after the network is up (`pool.ntp.org`; `ntp =` in `/etc/network`). `date` shows its source; root sets it with `date -s`.
+- The clock: `net` sets it once by SNTP after the network is up (`time.cloudflare.com`, `pool.ntp.org`, `time.google.com` in turn; `ntp =` in `/etc/network`). `date` shows its source; root sets it with `date -s`.
 - `crates/tls`: TLS for programs.
 - Fixed: `fs` gave file times from its own start, not the clock's; a restart of `devices` lost a clock set since boot.
 

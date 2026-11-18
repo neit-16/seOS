@@ -19,6 +19,8 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `free` | Memory: total, used, free (KiB) |
 | `grep [-i] [-n] <text> [file]...` | Lines containing `text` (`-i`: ignore ASCII case, `-n`: line numbers). Exit 1 when nothing matched |
 | `head [-n N] [file]...`, `tail [-n N] [file]...` | First / last N lines (10 by default) |
+| `nc [-l] [-u] [-v] [-w seconds] [host] port` | TCP/UDP client or server (see `network.md`) |
+| `ss [-t] [-u] [-l] [-a]` | Open sockets |
 | `httpd [port] [dir]` | Web server for a directory (see `network.md`) |
 | `id` | Your user id, group id and groups |
 | `ifconfig` | Network address, gateway, DNS (see `network.md`) |

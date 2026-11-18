@@ -10,20 +10,27 @@ A socket is a number in a table `net` keeps, at most 64 for all clients together
 
 ## Control codes
 
-Endpoints are packed as `ip << 16 | port`, IPv4 addresses in host order.
+Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `scope`, 16 bytes of address (IPv4 in the first 4). IPv6 answers `NotFound`.
 
 | Code | Arguments | Reply |
 |---|---|---|
-| `TCP_CONNECT` 1 | `offset` = endpoint, `len` = timeout in ms (0: 10 s) | the handle once connected; `Refused`, `TimedOut` |
+| `TCP_CONNECT` 1 | a `SockAddr` at offset 0; `len` = timeout in ms (0: 10 s) | the handle once connected; `Refused`, `TimedOut` |
 | `TCP_LISTEN` 2 | `offset` = port (below 1024: uid 0 only) | a listening handle; `Exists` if the port is taken |
-| `ACCEPT` 3 | `len` = listening handle | the new connection's handle when a client connects; its endpoint (u64) at session offset 0 |
+| `ACCEPT` 3 | `len` = listening handle | the new connection's handle when a client connects; its `SockAddr` at offset 0 |
 | `UDP_BIND` 4 | `offset` = port (0: any free; below 1024: uid 0) | a UDP handle |
-| `SEND_TO` 5 | `offset` = endpoint, `len` = handle << 32 \| bytes at offset 0 | bytes sent |
-| `RECV_FROM` 6 | `len` = handle << 32 \| room | the datagram's length; sender at offset 0, data from offset 8 |
-| `RESOLVE` 7 | host name at offset 0, `len` bytes | its IPv4 address (DNS, three tries; a dotted address as is); `NotFound` |
-| `PING` 8 | `offset` = address, `len` = sequence number | the round trip in µs; `TimedOut` after 2 s |
+| `SEND_TO` 5 | the destination `SockAddr` at offset 0, the data from `DATA` (24); `len` = handle << 32 \| bytes | bytes sent |
+| `RECV_FROM` 6 | `len` = handle << 32 \| room | the datagram's length; the sender's `SockAddr` at offset 0, the data from `DATA` |
+| `RESOLVE` 7 | host name at offset 0, `len` bytes | how many addresses: `SockAddr`s from offset 0 (DNS, three tries; an address as is); `NotFound` |
+| `PING` 8 | `offset` = IPv4 address, `len` = sequence number | the round trip in µs; `TimedOut` after 2 s |
 | `INFO` 9 | — | an `abi::NetInfo` at offset 0: MAC, link, address, prefix, gateway, DNS, how it was set, packet counts |
 | `SET_TIMEOUT` 10 | `offset` = ms (0: none), `len` = handle | later `read`s, `accept`s, `recv_from`s on it fail with `TimedOut` after that long |
+| `SET_OPTION` 11 | `offset` = value, `len` = option << 32 \| handle | 0. Options: `NODELAY` 1 (TCP, 1 = no Nagle), `KEEPALIVE` 2 (TCP, interval in ms, 0 = off), `NONBLOCK` 3 (1: calls that would wait answer `WouldBlock`) |
+| `SHUTDOWN` 12 | `offset` = `READ` 1 \| `WRITE` 2, `len` = TCP handle | 0. `WRITE` sends the FIN, reading goes on; `READ`: later reads return 0 |
+| `LOCAL_ADDR` 13, `PEER_ADDR` 14 | `len` = handle | 0; the `SockAddr` at offset 0 (`NotFound` if it has none) |
+| `SOCKETS` 15 | — | how many: `abi::SockInfo` records from offset 0 (kind, TCP state 0 closed .. 4 established .. 10 time-wait, owner's process index, local and remote address); for `ss` |
+| `poll::ARM` 32 | `offset` = events (`READ` 1, `WRITE` 2), `len` = handle | what is ready now (`HUP` 4 too); if nothing, `net` signals the caller's `CAP_READY` once when something is (ADR-30) |
+
+Reusing a port that was just closed is always allowed (`SO_REUSEADDR` is always on). A TCP socket is readable when data arrived or the peer closed its side, writable when its send buffer has room; a listening socket is readable when a connection is ready to `ACCEPT`; a UDP socket when a datagram waits.
 
 Calls that wait use deferred replies (`crates/server`): at most 32 at a time for all clients (`WouldBlock` beyond). Calls made before the address is known (DHCP still running) wait for it within their timeout.
 
@@ -46,4 +53,5 @@ Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket 
 - **TLS** is not in `net`: programs carry it (`crates/tls`, ADR-29) over ordinary TCP sockets.
 
 - **Timers:** after every event, `net` asks `devices` for one alarm (`ALARM`, `len` = 1) at smoltcp's next deadline or the next call timeout, if that is sooner than the alarm already asked. An idle network has no deadline and no wake-up.
+- **Loopback:** the interface also has `127.0.0.1/8`, after its real address (smoltcp takes the first address as the source for other networks). Frames to its own MAC address, and ARP requests for its own addresses, never reach the card: the device puts them back in its receive queue, and `net` runs the stack again until none are left. So `127.0.0.1`, `localhost` and the machine's own address reach this machine, with all of TCP's behaviour. Measured: 569 MB/s on QEMU.
 - **Restart:** if `net` ends, the service manager starts it again from `/sbin/net` (which `fs` sends); calls it owed end with `Closed`, and old handles fail (`libos` reports `Closed`).

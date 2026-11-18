@@ -52,6 +52,8 @@ struct Tty {
     reader: Option<(u64, Token, usize, usize)>,
     /// The window was closed: reads and writes fail with `Closed`.
     open: bool,
+    /// A program that armed this stdin (`poll::ARM`, ADR-30) and waits for input.
+    armed: Option<u64>,
 }
 
 impl Tty {
@@ -63,6 +65,7 @@ impl Tty {
             lines: 0,
             reader: None,
             open: true,
+            armed: None,
         }
     }
 }
@@ -323,6 +326,15 @@ impl Ui {
                 t.lines += 1;
                 self.put(tty, b'\n');
             }
+            // Ctrl+D on an empty line: a line of just 0x04, which programs take as the end of
+            // input (`nc`; on a Linux tty it ends the input too).
+            0x04 if !editing && t.input.len() + 2 < INPUT => {
+                t.input.extend_from_slice(&[0x04, b'\n']);
+                t.lines += 1;
+                for c in b"^D\n" {
+                    self.put(tty, *c);
+                }
+            }
             0x08 | 0x7f if editing => {
                 t.input.pop();
                 for c in [0x08, b' ', 0x08] {
@@ -384,7 +396,37 @@ impl Ui {
     fn deliver_all(&mut self, ctx: &mut Ctx) {
         for tty in 0..abi::TTYS {
             self.deliver(ctx, tty);
+            let armed = self.ttys[tty].as_ref().and_then(|t| t.armed);
+            if let Some(client) = armed
+                && self.stdin_ready(tty, client) != 0
+            {
+                server::ready(client);
+                self.ttys[tty].as_mut().unwrap().armed = None;
+            }
         }
+    }
+
+    /// What terminal `tty`'s stdin is ready for, for `client` (`poll::*`): a line (a key in raw
+    /// mode) for its foreground program; `HUP` once the window closed. Writes never wait.
+    fn stdin_ready(&self, tty: usize, client: u64) -> u64 {
+        use abi::poll::{HUP, READ, WRITE};
+        let Some(t) = self.ttys.get(tty).and_then(Option::as_ref) else {
+            return HUP;
+        };
+        if !t.open {
+            return READ | HUP;
+        }
+        let input = if self.raw(client) {
+            !t.input.is_empty()
+        } else {
+            t.lines > 0
+        };
+        WRITE
+            | if input && self.foreground(tty) == client {
+                READ
+            } else {
+                0
+            }
     }
 
     /// Processes that ended (`UiPage::ended`, set by `init`): their raw mode, pending reads,
@@ -1479,6 +1521,13 @@ impl Handler for Ui {
                     return Reply::Now(Response::err(Status::NotPermitted));
                 }
                 Reply::Now(self.set_mode(req.offset))
+            }
+            Op::Control if stdin && req.handle == abi::poll::ARM => {
+                let ready = self.stdin_ready(tty, client) & (req.offset | abi::poll::HUP);
+                if let Some(t) = self.ttys[tty].as_mut() {
+                    t.armed = (ready == 0).then_some(client);
+                }
+                Reply::Now(Response::ok(ready))
             }
             Op::Control if stdin && req.handle == abi::ui::PENDING => {
                 let raw = self.raw(client) && client == self.foreground(tty);

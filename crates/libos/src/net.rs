@@ -1,9 +1,12 @@
-//! Sockets: TCP and UDP over the `net` service, which keeps them as handles (ADR-9,
-//! `docs/ipc/net.md`). Data moves through the 8 KiB session region with `net`; a socket closes
-//! when its value is dropped, and all of a program's sockets close when it ends.
+//! Sockets: TCP and UDP over the `net` service, which keeps them as handles
+//! (ADR-9, `docs/ipc/net.md`). Data and addresses move through the 8 KiB session region with
+//! `net`; a socket closes when its value is dropped, and all of a program's sockets close when
+//! it ends. Sockets can be waited on together with other handles (`crate::poll`).
 
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
+
+use abi::SockAddr;
 
 use crate::{Error, Handle, Result};
 
@@ -16,12 +19,47 @@ fn shm() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(abi::SHM_NET as *mut u8, abi::SHM_NET_SIZE) }
 }
 
-fn pack(addr: SocketAddrV4) -> u64 {
-    (addr.ip().to_bits() as u64) << 16 | addr.port() as u64
+pub(crate) fn to_raw(a: SocketAddr) -> SockAddr {
+    let mut raw = SockAddr {
+        port: a.port(),
+        ..SockAddr::default()
+    };
+    match a.ip() {
+        IpAddr::V4(v4) => {
+            raw.family = 4;
+            raw.addr[..4].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            raw.family = 6;
+            raw.addr = v6.octets();
+        }
+    }
+    raw
 }
 
-fn unpack(v: u64) -> SocketAddrV4 {
-    SocketAddrV4::new(Ipv4Addr::from_bits((v >> 16) as u32), v as u16)
+pub(crate) fn from_raw(raw: SockAddr) -> SocketAddr {
+    let ip = if raw.family == 6 {
+        IpAddr::V6(Ipv6Addr::from(raw.addr))
+    } else {
+        IpAddr::V4(Ipv4Addr::new(
+            raw.addr[0],
+            raw.addr[1],
+            raw.addr[2],
+            raw.addr[3],
+        ))
+    };
+    SocketAddr::new(ip, raw.port)
+}
+
+fn put_addr(a: SocketAddr) {
+    let raw = to_raw(a);
+    // SAFETY: SockAddr is plain repr(C) data; the region is larger.
+    unsafe { shm().as_mut_ptr().cast::<SockAddr>().write_unaligned(raw) }
+}
+
+fn get_addr(at: usize) -> SocketAddr {
+    // SAFETY: as above; `net` wrote a SockAddr there.
+    from_raw(unsafe { shm().as_ptr().add(at).cast::<SockAddr>().read_unaligned() })
 }
 
 /// A socket's calls after `net` started again: the new instance does not know its handle.
@@ -41,18 +79,80 @@ fn millis(t: Option<Duration>) -> u64 {
     t.map_or(0, |t| (t.as_millis() as u64).max(1))
 }
 
-fn set_timeout(h: u64, t: Option<Duration>) -> Result<()> {
-    control(abi::net::SET_TIMEOUT, millis(t), h).map(drop)
+fn set_option(h: u64, option: u64, value: u64) -> Result<()> {
+    control(abi::net::SET_OPTION, value, option << 32 | h).map(drop)
 }
 
-/// The IPv4 address of `host`: a dotted address as is, otherwise through DNS.
-pub fn resolve(host: &str) -> Result<Ipv4Addr> {
+/// The IP addresses of `host`: an address as is, `localhost`, otherwise through DNS.
+pub fn resolve_all(host: &str) -> Result<alloc::vec::Vec<IpAddr>> {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
+        return Ok(alloc::vec![ip]);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(alloc::vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    }
     let shm = shm();
     if host.len() > shm.len() {
         return Err(Error::TooLarge);
     }
     shm[..host.len()].copy_from_slice(host.as_bytes());
-    control(abi::net::RESOLVE, 0, host.len() as u64).map(|v| Ipv4Addr::from_bits(v as u32))
+    let n = control(abi::net::RESOLVE, 0, host.len() as u64)? as usize;
+    let size = core::mem::size_of::<SockAddr>();
+    Ok((0..n.min(shm.len() / size))
+        .map(|i| get_addr(i * size).ip())
+        .collect())
+}
+
+/// The first IP address of `host` (see [`resolve_all`]).
+pub fn resolve(host: &str) -> Result<IpAddr> {
+    resolve_all(host)?.first().copied().ok_or(Error::NotFound)
+}
+
+/// What a socket is in `ss` (`net::SOCKETS`).
+pub fn sockets(out: &mut [abi::SockInfo]) -> Result<usize> {
+    let n = control(abi::net::SOCKETS, 0, 0)? as usize;
+    let records = shm().as_ptr().cast::<abi::SockInfo>();
+    for (i, slot) in out.iter_mut().take(n).enumerate() {
+        // SAFETY: net wrote `n` records; read unaligned, they are plain data.
+        *slot = unsafe { records.add(i).read_unaligned() };
+    }
+    Ok(n.min(out.len()))
+}
+
+/// The address in a `SockInfo` (`ss`).
+pub fn sock_addr(raw: SockAddr) -> SocketAddr {
+    from_raw(raw)
+}
+
+/// How to end one side of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+/// Calls shared by all kinds of socket.
+macro_rules! common {
+    () => {
+        /// `true`: calls that would wait fail with `WouldBlock` instead (use with `poll`).
+        pub fn set_nonblocking(&self, on: bool) -> Result<()> {
+            set_option(self.h, abi::net::opt::NONBLOCK, on as u64)
+        }
+
+        pub fn local_addr(&self) -> Result<SocketAddr> {
+            control(abi::net::LOCAL_ADDR, 0, self.h)?;
+            Ok(get_addr(0))
+        }
+
+        /// For `crate::poll`.
+        pub fn source(&self) -> crate::Source {
+            crate::Source::Net(self.h)
+        }
+    };
 }
 
 /// A TCP connection.
@@ -62,9 +162,22 @@ pub struct TcpStream {
 
 impl TcpStream {
     /// Connects to `addr`, giving up after `timeout` (`None`: 10 s).
-    pub fn connect(addr: SocketAddrV4, timeout: Option<Duration>) -> Result<TcpStream> {
-        let h = control(abi::net::TCP_CONNECT, pack(addr), millis(timeout))?;
+    pub fn connect(addr: SocketAddr, timeout: Option<Duration>) -> Result<TcpStream> {
+        put_addr(addr);
+        let h = control(abi::net::TCP_CONNECT, 0, millis(timeout))?;
         Ok(TcpStream { h })
+    }
+
+    /// Connects to `host:port`, trying its addresses in turn.
+    pub fn connect_host(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
+        let mut last = Error::NotFound;
+        for ip in resolve_all(host)? {
+            match TcpStream::connect(SocketAddr::new(ip, port), timeout) {
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Reads what has arrived, waiting for at least one byte; 0 once the peer closed its side.
@@ -97,8 +210,35 @@ impl TcpStream {
 
     /// Later reads fail with `TimedOut` after `timeout` without data (`None`: wait forever).
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        set_timeout(self.h, timeout)
+        control(abi::net::SET_TIMEOUT, millis(timeout), self.h).map(drop)
     }
+
+    pub fn peer_addr(&self) -> Result<SocketAddr> {
+        control(abi::net::PEER_ADDR, 0, self.h)?;
+        Ok(get_addr(0))
+    }
+
+    /// `Write`: sends the end of data (FIN), reading goes on; `Read`: later reads return 0.
+    pub fn shutdown(&self, how: Shutdown) -> Result<()> {
+        let how = match how {
+            Shutdown::Read => abi::net::shut::READ,
+            Shutdown::Write => abi::net::shut::WRITE,
+            Shutdown::Both => abi::net::shut::BOTH,
+        };
+        control(abi::net::SHUTDOWN, how, self.h).map(drop)
+    }
+
+    /// `true`: small writes go out at once (no Nagle).
+    pub fn set_nodelay(&self, on: bool) -> Result<()> {
+        set_option(self.h, abi::net::opt::NODELAY, on as u64)
+    }
+
+    /// Probes an idle connection every `interval` (`None`: never).
+    pub fn set_keepalive(&self, interval: Option<Duration>) -> Result<()> {
+        set_option(self.h, abi::net::opt::KEEPALIVE, millis(interval))
+    }
+
+    common!();
 }
 
 impl Drop for TcpStream {
@@ -113,18 +253,24 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
-    /// Listens on `port` (below 1024: root only).
+    /// Listens on `port` (below 1024: root only), on every address.
     pub fn bind(port: u16) -> Result<TcpListener> {
         let h = control(abi::net::TCP_LISTEN, port as u64, 0)?;
         Ok(TcpListener { h })
     }
 
     /// Waits for the next connection; returns it and who connected.
-    pub fn accept(&self) -> Result<(TcpStream, SocketAddrV4)> {
+    pub fn accept(&self) -> Result<(TcpStream, SocketAddr)> {
         let h = control(abi::net::ACCEPT, 0, self.h)?;
-        let peer = u64::from_le_bytes(shm()[..8].try_into().unwrap());
-        Ok((TcpStream { h }, unpack(peer)))
+        Ok((TcpStream { h }, get_addr(0)))
     }
+
+    /// Later accepts fail with `TimedOut` after `timeout` (`None`: wait forever).
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        control(abi::net::SET_TIMEOUT, millis(timeout), self.h).map(drop)
+    }
+
+    common!();
 }
 
 impl Drop for TcpListener {
@@ -145,27 +291,28 @@ impl UdpSocket {
         Ok(UdpSocket { h })
     }
 
-    pub fn send_to(&self, buf: &[u8], to: SocketAddrV4) -> Result<usize> {
-        if buf.len() > abi::SHM_NET_SIZE {
+    pub fn send_to(&self, buf: &[u8], to: SocketAddr) -> Result<usize> {
+        if buf.len() > abi::SHM_NET_SIZE - abi::net::DATA {
             return Err(Error::TooLarge);
         }
-        shm()[..buf.len()].copy_from_slice(buf);
-        control(abi::net::SEND_TO, pack(to), self.h << 32 | buf.len() as u64).map(|n| n as usize)
+        put_addr(to);
+        shm()[abi::net::DATA..abi::net::DATA + buf.len()].copy_from_slice(buf);
+        control(abi::net::SEND_TO, 0, self.h << 32 | buf.len() as u64).map(|n| n as usize)
     }
 
     /// Waits for a datagram; its length (cut to `buf`) and sender.
-    pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddrV4)> {
-        let room = buf.len().min(abi::SHM_NET_SIZE - 8);
+    pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let room = buf.len().min(abi::SHM_NET_SIZE - abi::net::DATA);
         let n = control(abi::net::RECV_FROM, 0, self.h << 32 | room as u64)? as usize;
-        let shm = shm();
-        buf[..n].copy_from_slice(&shm[8..8 + n]);
-        let from = u64::from_le_bytes(shm[..8].try_into().unwrap());
-        Ok((n, unpack(from)))
+        buf[..n].copy_from_slice(&shm()[abi::net::DATA..abi::net::DATA + n]);
+        Ok((n, get_addr(0)))
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        set_timeout(self.h, timeout)
+        control(abi::net::SET_TIMEOUT, millis(timeout), self.h).map(drop)
     }
+
+    common!();
 }
 
 impl Drop for UdpSocket {
@@ -184,4 +331,9 @@ pub(crate) fn info() -> Result<abi::NetInfo> {
 /// One ICMP echo to `addr`: the round trip (`TimedOut` after 2 s).
 pub(crate) fn ping(addr: Ipv4Addr, seq: u16) -> Result<Duration> {
     control(abi::net::PING, addr.to_bits() as u64, seq as u64).map(Duration::from_micros)
+}
+
+/// `poll::ARM` on socket `h`.
+pub(crate) fn arm(h: u64, events: u64) -> Result<u64> {
+    control(abi::poll::ARM, events, h)
 }

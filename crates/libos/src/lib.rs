@@ -11,14 +11,16 @@ pub mod fs;
 pub mod gfx;
 mod heap;
 pub mod net;
+pub mod poll;
 mod process;
 pub mod stdio;
 pub mod sys;
 
+pub use poll::{PollFd, Source, poll};
 pub use process::{
     Args, Command, Ids, Stdio, absolute, cwd, ids, set_cwd, spawn, var, vars, which,
 };
-pub use stdio::{read_line, read_stdin, set_raw, terminal_size, write_stdout};
+pub use stdio::{read_line, read_stdin, set_raw, stdin, terminal_size, write_stdout};
 
 use core::time::Duration;
 

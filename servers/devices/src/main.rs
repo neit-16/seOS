@@ -17,7 +17,8 @@ use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 
 libos::entry!(main);
 
-const SLEEPERS: usize = abi::CAP_REPLY_COUNT;
+/// `SLEEP` callers (at most one per reply slot), alarms, and programs' `READY_AT` deadlines.
+const SLEEPERS: usize = abi::CAP_REPLY_COUNT + 96;
 
 struct Devices {
     /// The power button's GPIO pin, if the DTB names one.
@@ -42,6 +43,8 @@ enum Wake {
     Ui,
     /// `init`'s restart timer (`DevPage::init_deadline`).
     Init,
+    /// A program's `poll` timeout (`READY_AT`, ADR-30): signal its ready notification.
+    Ready(u64),
 }
 
 fn dev_page() -> &'static abi::DevPage {
@@ -175,6 +178,22 @@ impl Handler for Devices {
                 self.rearm();
                 Reply::Now(Response::ok(0))
             }
+            (Op::Control, abi::devices::READY_AT) => {
+                let client = ipc::badge_client(badge);
+                let mine = |s: &Option<(u64, Wake)>| matches!(s, Some((_, Wake::Ready(c))) if *c == client);
+                if let Some(s) = self.sleepers.iter_mut().find(|s| mine(s)) {
+                    *s = None;
+                }
+                if req.offset != 0 {
+                    let delta = (req.offset as u128 * self.hz as u128 / 1_000_000) as u64;
+                    let Some(free) = self.sleepers.iter().position(Option::is_none) else {
+                        return Reply::Now(Response::err(Status::WouldBlock));
+                    };
+                    self.sleepers[free] = Some((ticks() + delta.max(1), Wake::Ready(client)));
+                }
+                self.rearm();
+                Reply::Now(Response::ok(0))
+            }
             (Op::Control, abi::devices::SHUTDOWN) => {
                 psci(PSCI_SYSTEM_OFF);
                 Reply::Now(Response::err(Status::NotPermitted))
@@ -260,6 +279,7 @@ impl Handler for Devices {
                     Wake::Net => ipc().seL4_Signal(abi::CAP_NET_ALARM as seL4_Word),
                     Wake::Ui => ipc().seL4_Signal(abi::CAP_UI_ALARM as seL4_Word),
                     Wake::Init => ipc().seL4_Signal(abi::CAP_INIT_ALARM as seL4_Word),
+                    Wake::Ready(client) => server::ready(client),
                 }
                 *s = None;
             }

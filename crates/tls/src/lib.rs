@@ -10,7 +10,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::net::SocketAddrV4;
 use core::time::Duration;
 
 use libos::net::TcpStream;
@@ -174,8 +173,7 @@ impl TlsStream {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let conn = UnbufferedClientConnection::new(Arc::new(config), name)?;
-        let addr = libos::net::resolve(host)?;
-        let tcp = TcpStream::connect(SocketAddrV4::new(addr, port), timeout)?;
+        let tcp = TcpStream::connect_host(host, port, timeout)?;
         tcp.set_read_timeout(Some(timeout.unwrap_or(Duration::from_secs(30))))?;
         let mut stream = TlsStream {
             conn,

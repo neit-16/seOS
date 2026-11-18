@@ -45,7 +45,7 @@ impl Ctx {
         }
         let slot = (abi::CAP_REPLY_FIRST + i) as seL4_Word;
         let cnode = abi::CAP_CNODE as seL4_Word;
-        let err = ipc_buffer().seL4_CNode_SaveCaller(cnode, slot, abi::CNODE_BITS as u8);
+        let err = ipc_buffer().seL4_CNode_SaveCaller(cnode, slot, abi::SERVER_CNODE_BITS as u8);
         (err == 0).then(|| {
             self.used |= 1 << i;
             self.clients[i] = self.client;
@@ -88,6 +88,14 @@ pub trait Handler {
 
     /// Signals on the bound notification (`abi::NOTIFY_*` bits).
     fn notified(&mut self, _ctx: &mut Ctx, _bits: u64) {}
+}
+
+/// Wakes `client`'s `libos::poll` (ADR-30): a handle it armed is ready. Harmless if the client
+/// is gone (its cap was revoked with it) or never polls.
+pub fn ready(client: u64) {
+    if let Some(slot) = (client as usize).checked_add(abi::READY_FIRST) {
+        ipc_buffer().seL4_Signal(slot as seL4_Word);
+    }
 }
 
 /// The session region shared with the client whose badge is `badge`.

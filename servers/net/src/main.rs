@@ -14,7 +14,7 @@ mod ntp;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::net::Ipv4Addr;
 use core::sync::atomic::Ordering;
 
@@ -62,9 +62,58 @@ fn ip(v: u32) -> IpAddress {
     IpAddress::Ipv4(Ipv4Addr::from_bits(v))
 }
 
-fn endpoint(e: IpEndpoint) -> u64 {
-    match e.addr {
-        IpAddress::Ipv4(a) => (a.to_bits() as u64) << 16 | e.port as u64,
+/// The address `net` keeps for its loopback interface.
+const LOOPBACK: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 8);
+
+fn sock_addr(e: IpEndpoint) -> abi::SockAddr {
+    let IpAddress::Ipv4(a) = e.addr;
+    let mut raw = abi::SockAddr {
+        family: 4,
+        port: e.port,
+        ..abi::SockAddr::default()
+    };
+    raw.addr[..4].copy_from_slice(&a.octets());
+    raw
+}
+
+/// The `SockAddr` at session offset 0 (IPv4 only).
+fn read_addr(shm: &[u8]) -> Result<(u32, u16), Status> {
+    // SAFETY: SockAddr is plain repr(C) data; the session region is larger.
+    let raw = unsafe { shm.as_ptr().cast::<abi::SockAddr>().read_unaligned() };
+    match raw.family {
+        4 => Ok((
+            u32::from_be_bytes(raw.addr[..4].try_into().unwrap()),
+            raw.port,
+        )),
+        6 => Err(Status::NotFound),
+        _ => Err(Status::BadRequest),
+    }
+}
+
+fn write_addr(shm: &mut [u8], at: usize, e: IpEndpoint) {
+    // SAFETY: as above; callers leave room for one.
+    unsafe {
+        shm.as_mut_ptr()
+            .add(at)
+            .cast::<abi::SockAddr>()
+            .write_unaligned(sock_addr(e))
+    }
+}
+
+fn tcp_state(s: tcp::State) -> u8 {
+    use tcp::State::*;
+    match s {
+        Closed => 0,
+        Listen => 1,
+        SynSent => 2,
+        SynReceived => 3,
+        Established => 4,
+        FinWait1 => 5,
+        FinWait2 => 6,
+        CloseWait => 7,
+        Closing => 8,
+        LastAck => 9,
+        TimeWait => 10,
     }
 }
 
@@ -118,6 +167,22 @@ struct Sock {
     kind: Kind,
     /// `SET_TIMEOUT`, in µs.
     timeout: Option<u64>,
+    /// `opt::NONBLOCK`: calls that would wait answer `WouldBlock`.
+    nonblocking: bool,
+    /// `shutdown(Read)`: reads return 0.
+    read_shut: bool,
+}
+
+impl Sock {
+    fn new(client: u64, kind: Kind) -> Sock {
+        Sock {
+            client,
+            kind,
+            timeout: None,
+            nonblocking: false,
+            read_shut: false,
+        }
+    }
 }
 
 enum Wait {
@@ -182,6 +247,8 @@ struct Net {
     next_port: Cell<u16>,
     /// The clock's SNTP query, until it is answered or given up.
     ntp: Option<ntp::Ntp>,
+    /// `poll::ARM`s not ready yet: client, socket index, events (ADR-30).
+    armed: Vec<(u64, usize, u64)>,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -249,6 +316,7 @@ impl Net {
         let Some(sock) = self.socks.get_mut(h).and_then(Option::take) else {
             return;
         };
+        self.armed.retain(|&(_, j, _)| j != h);
         match sock.kind {
             Kind::Tcp(handle, chunk) => {
                 self.sockets.get_mut::<tcp::Socket>(handle).close();
@@ -265,6 +333,22 @@ impl Net {
     }
 
     fn defer(&mut self, ctx: &mut Ctx, badge: u64, wait: Wait, timeout_us: Option<u64>) -> Reply {
+        let h = match &wait {
+            Wait::Read { h, .. }
+            | Wait::Write { h, .. }
+            | Wait::Accept { h }
+            | Wait::Recv { h, .. } => Some(*h),
+            _ => None,
+        };
+        if let Some(h) = h
+            && self.socks[h].as_ref().is_some_and(|s| s.nonblocking)
+        {
+            let mut wait = wait;
+            return Reply::Now(
+                self.progress(badge, &mut wait)
+                    .unwrap_or(Response::err(Status::WouldBlock)),
+            );
+        }
         match ctx.defer() {
             Some(token) => {
                 self.pending.push(Pending {
@@ -279,19 +363,64 @@ impl Net {
         }
     }
 
+    /// What socket `h` is ready for now (`poll::*`).
+    fn ready(&self, h: usize) -> u64 {
+        use abi::poll::{HUP, READ, WRITE};
+        let Some(sock) = self.socks.get(h).and_then(Option::as_ref) else {
+            return HUP;
+        };
+        match &sock.kind {
+            &Kind::Tcp(handle, _) => {
+                let s = self.sockets.get::<tcp::Socket>(handle);
+                let mut r = 0;
+                // The end of data is readable too: the read returns 0.
+                if s.can_recv() || !s.may_recv() || sock.read_shut {
+                    r |= READ;
+                }
+                if s.can_send() {
+                    r |= WRITE;
+                }
+                if s.state() == tcp::State::Closed {
+                    r |= HUP;
+                }
+                r
+            }
+            Kind::Listen(_, ready) => {
+                let any = ready.iter().any(|&(s, _)| {
+                    let st = self.sockets.get::<tcp::Socket>(s).state();
+                    matches!(st, tcp::State::Established | tcp::State::CloseWait)
+                });
+                if any { READ } else { 0 }
+            }
+            &Kind::Udp(handle) => {
+                let s = self.sockets.get::<udp::Socket>(handle);
+                (if s.can_recv() { READ } else { 0 }) | (if s.can_send() { WRITE } else { 0 })
+            }
+        }
+    }
+
+    /// Wakes the clients whose armed sockets became ready (ADR-30).
+    fn wake_armed(&mut self) {
+        let mut armed = core::mem::take(&mut self.armed);
+        armed.retain(|&(client, h, events)| {
+            let ready = self.ready(h) & (events | abi::poll::HUP) != 0;
+            if ready {
+                server::ready(client);
+            }
+            !ready
+        });
+        self.armed = armed;
+    }
+
     fn control(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Result<Reply, Status> {
         let shm = session(badge);
         let root = ipc::badge_uid(badge) == 0;
         let now = Ok::<Reply, Status>;
         match req.handle {
             abi::net::TCP_CONNECT => {
-                let (addr, port) = ((req.offset >> 16) as u32, req.offset as u16);
+                let (addr, port) = read_addr(shm)?;
                 let (handle, chunk) = self.new_tcp()?;
-                let h = match self.add_sock(Sock {
-                    client: client_of(badge),
-                    kind: Kind::Tcp(handle, chunk),
-                    timeout: None,
-                }) {
+                let h = match self.add_sock(Sock::new(client_of(badge), Kind::Tcp(handle, chunk))) {
                     Ok(h) => h,
                     Err(e) => {
                         self.drop_tcp(handle, chunk);
@@ -328,11 +457,7 @@ impl Net {
                 if ready.is_empty() {
                     return Err(Status::NoMemory);
                 }
-                let h = self.add_sock(Sock {
-                    client: client_of(badge),
-                    kind: Kind::Listen(port, ready),
-                    timeout: None,
-                })?;
+                let h = self.add_sock(Sock::new(client_of(badge), Kind::Listen(port, ready)))?;
                 now(Reply::Now(Response::ok(h)))
             }
             abi::net::ACCEPT => {
@@ -363,11 +488,7 @@ impl Net {
                 let mut socket = udp::Socket::new(buffer(), buffer());
                 socket.bind(port).map_err(|_| Status::BadRequest)?;
                 let handle = self.sockets.add(socket);
-                let h = self.add_sock(Sock {
-                    client: client_of(badge),
-                    kind: Kind::Udp(handle),
-                    timeout: None,
-                });
+                let h = self.add_sock(Sock::new(client_of(badge), Kind::Udp(handle)));
                 if h.is_err() {
                     drop(self.sockets.remove(handle));
                 }
@@ -375,22 +496,23 @@ impl Net {
             }
             abi::net::SEND_TO => {
                 let (h, n) = (req.len >> 32, (req.len & 0xffff_ffff) as usize);
-                if n > shm.len() {
+                if n > shm.len() - abi::net::DATA {
                     return Err(Status::TooLarge);
                 }
                 let Kind::Udp(handle) = self.sock(badge, h)?.kind else {
                     return Err(Status::BadHandle);
                 };
-                let to = IpEndpoint::new(ip((req.offset >> 16) as u32), req.offset as u16);
+                let (addr, port) = read_addr(shm)?;
+                let to = IpEndpoint::new(ip(addr), port);
                 self.sockets
                     .get_mut::<udp::Socket>(handle)
-                    .send_slice(&shm[..n], to)
+                    .send_slice(&shm[abi::net::DATA..abi::net::DATA + n], to)
                     .map_err(|_| Status::WouldBlock)?;
                 now(Reply::Now(Response::ok(n as u64)))
             }
             abi::net::RECV_FROM => {
                 let (h, room) = (req.len >> 32, (req.len & 0xffff_ffff) as usize);
-                if room + 8 > shm.len() {
+                if room + abi::net::DATA > shm.len() {
                     return Err(Status::TooLarge);
                 }
                 let sock = self.sock(badge, h)?;
@@ -409,7 +531,8 @@ impl Net {
                 let name = core::str::from_utf8(shm.get(..len).ok_or(Status::TooLarge)?)
                     .map_err(|_| Status::BadRequest)?;
                 if let Ok(a) = name.parse::<Ipv4Addr>() {
-                    return now(Reply::Now(Response::ok(a.to_bits() as u64)));
+                    write_addr(shm, 0, IpEndpoint::new(IpAddress::Ipv4(a), 0));
+                    return now(Reply::Now(Response::ok(1)));
                 }
                 let wait = Wait::Resolve {
                     name: name.into(),
@@ -439,6 +562,118 @@ impl Net {
                 shm[..n].copy_from_slice(bytes);
                 now(Reply::Now(Response::ok(0)))
             }
+            abi::net::SET_OPTION => {
+                let (option, h) = (req.len >> 32, req.len & 0xffff_ffff);
+                let sock = self.sock(badge, h)?;
+                match (option, &sock.kind) {
+                    (abi::net::opt::NONBLOCK, _) => sock.nonblocking = req.offset != 0,
+                    (abi::net::opt::NODELAY, &Kind::Tcp(handle, _)) => self
+                        .sockets
+                        .get_mut::<tcp::Socket>(handle)
+                        .set_nagle_enabled(req.offset == 0),
+                    (abi::net::opt::KEEPALIVE, &Kind::Tcp(handle, _)) => {
+                        self.sockets.get_mut::<tcp::Socket>(handle).set_keep_alive(
+                            (req.offset != 0)
+                                .then(|| smoltcp::time::Duration::from_millis(req.offset)),
+                        )
+                    }
+                    _ => return Err(Status::BadRequest),
+                }
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::SHUTDOWN => {
+                let sock = self.sock(badge, req.len)?;
+                let &Kind::Tcp(handle, _) = &sock.kind else {
+                    return Err(Status::BadHandle);
+                };
+                if req.offset & !abi::net::shut::BOTH != 0 || req.offset == 0 {
+                    return Err(Status::BadRequest);
+                }
+                if req.offset & abi::net::shut::READ != 0 {
+                    sock.read_shut = true;
+                }
+                if req.offset & abi::net::shut::WRITE != 0 {
+                    self.sockets.get_mut::<tcp::Socket>(handle).close();
+                }
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::LOCAL_ADDR | abi::net::PEER_ADDR => {
+                let local = req.handle == abi::net::LOCAL_ADDR;
+                let sock = self.sock(badge, req.len)?;
+                let e = match &sock.kind {
+                    &Kind::Tcp(handle, _) => {
+                        let s = self.sockets.get::<tcp::Socket>(handle);
+                        if local {
+                            s.local_endpoint()
+                        } else {
+                            s.remote_endpoint()
+                        }
+                    }
+                    Kind::Listen(port, _) if local => Some(IpEndpoint::new(ip(0), *port)),
+                    &Kind::Udp(handle) if local => {
+                        let l = self.sockets.get::<udp::Socket>(handle).endpoint();
+                        Some(IpEndpoint::new(l.addr.unwrap_or(ip(0)), l.port))
+                    }
+                    _ => None,
+                };
+                let e = e.ok_or(Status::NotFound)?;
+                write_addr(shm, 0, e);
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::SOCKETS => {
+                let size = core::mem::size_of::<abi::SockInfo>();
+                let mut n = 0;
+                for sock in self.socks.iter().flatten() {
+                    if (n + 1) * size > shm.len() {
+                        break;
+                    }
+                    let mut info = abi::SockInfo {
+                        client: sock.client as u16,
+                        ..abi::SockInfo::default()
+                    };
+                    let (local, remote) = match &sock.kind {
+                        &Kind::Tcp(handle, _) => {
+                            let s = self.sockets.get::<tcp::Socket>(handle);
+                            info.kind = abi::sock::TCP;
+                            info.state = tcp_state(s.state());
+                            (s.local_endpoint(), s.remote_endpoint())
+                        }
+                        Kind::Listen(port, _) => {
+                            info.kind = abi::sock::LISTEN;
+                            info.state = tcp_state(tcp::State::Listen);
+                            (Some(IpEndpoint::new(ip(0), *port)), None)
+                        }
+                        &Kind::Udp(handle) => {
+                            let l = self.sockets.get::<udp::Socket>(handle).endpoint();
+                            info.kind = abi::sock::UDP;
+                            (Some(IpEndpoint::new(l.addr.unwrap_or(ip(0)), l.port)), None)
+                        }
+                    };
+                    info.local = local.map(sock_addr).unwrap_or_default();
+                    info.remote = remote.map(sock_addr).unwrap_or_default();
+                    // SAFETY: SockInfo is plain repr(C) data; `n` records fit (checked above).
+                    unsafe {
+                        shm.as_mut_ptr()
+                            .cast::<abi::SockInfo>()
+                            .add(n)
+                            .write_unaligned(info)
+                    };
+                    n += 1;
+                }
+                now(Reply::Now(Response::ok(n as u64)))
+            }
+            abi::poll::ARM => {
+                let h = req.len;
+                self.sock(badge, h)?;
+                let i = h as usize - 1;
+                let ready = self.ready(i) & (req.offset | abi::poll::HUP);
+                let client = client_of(badge);
+                self.armed.retain(|&(c, j, _)| !(c == client && j == i));
+                if ready == 0 {
+                    self.armed.push((client, i, req.offset));
+                }
+                now(Reply::Now(Response::ok(ready)))
+            }
             abi::net::SET_TIMEOUT => {
                 let sock = self.sock(badge, req.len)?;
                 sock.timeout = (req.offset != 0).then_some(req.offset * 1000);
@@ -463,6 +698,9 @@ impl Net {
                 let sock = self.sock(badge, req.handle)?;
                 if !matches!(sock.kind, Kind::Tcp(..)) {
                     return Err(Status::BadHandle);
+                }
+                if req.op == Op::Read && sock.read_shut {
+                    return Ok(Reply::Now(Response::ok(0)));
                 }
                 let timeout = if req.op == Op::Read {
                     sock.timeout
@@ -491,11 +729,11 @@ impl Net {
     }
 
     /// Moves a waiting call forward. `Some(response)`: it is done.
-    fn progress(&mut self, p: &mut Pending) -> Option<Response> {
-        let shm = session(p.badge);
+    fn progress(&mut self, badge: u64, wait: &mut Wait) -> Option<Response> {
+        let shm = session(badge);
         let configured = self.configured();
         let iface = self.iface.as_mut().unwrap();
-        match &mut p.wait {
+        match wait {
             Wait::Connect { h, remote, started } => {
                 let Some(Sock {
                     kind: Kind::Tcp(handle, _),
@@ -506,7 +744,7 @@ impl Net {
                 };
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                 if !*started {
-                    if !configured {
+                    if !configured && !LOOPBACK.contains_addr(&Ipv4Addr::from_bits(remote.0)) {
                         return None;
                     }
                     let port = {
@@ -567,7 +805,7 @@ impl Net {
                 }
             }
             Wait::Accept { h } => {
-                let client = client_of(p.badge);
+                let client = client_of(badge);
                 let Some(Sock {
                     kind: Kind::Listen(port, ready),
                     ..
@@ -581,11 +819,7 @@ impl Net {
                     matches!(st, tcp::State::Established | tcp::State::CloseWait)
                 })?;
                 let (handle, chunk) = ready.remove(i);
-                let peer = self
-                    .sockets
-                    .get::<tcp::Socket>(handle)
-                    .remote_endpoint()
-                    .map_or(0, endpoint);
+                let peer = self.sockets.get::<tcp::Socket>(handle).remote_endpoint();
                 // A fresh listening socket takes its place, when memory allows.
                 if let Ok((s, c)) = self.new_tcp() {
                     let _ = self.sockets.get_mut::<tcp::Socket>(s).listen(port);
@@ -597,13 +831,11 @@ impl Net {
                         ready.push((s, c));
                     }
                 }
-                match self.add_sock(Sock {
-                    client,
-                    kind: Kind::Tcp(handle, chunk),
-                    timeout: None,
-                }) {
+                match self.add_sock(Sock::new(client, Kind::Tcp(handle, chunk))) {
                     Ok(new) => {
-                        shm[..8].copy_from_slice(&peer.to_le_bytes());
+                        if let Some(peer) = peer {
+                            write_addr(shm, 0, peer);
+                        }
                         Some(Response::ok(new))
                     }
                     Err(e) => {
@@ -621,8 +853,9 @@ impl Net {
                     return Some(Response::err(Status::Closed));
                 };
                 let socket = self.sockets.get_mut::<udp::Socket>(handle);
-                let (n, meta) = socket.recv_slice(&mut shm[8..8 + *room]).ok()?;
-                shm[..8].copy_from_slice(&endpoint(meta.endpoint).to_le_bytes());
+                let d = abi::net::DATA;
+                let (n, meta) = socket.recv_slice(&mut shm[d..d + *room]).ok()?;
+                write_addr(shm, 0, meta.endpoint);
                 Some(Response::ok(n as u64))
             }
             Wait::Resolve { name, query, tries } => {
@@ -643,10 +876,15 @@ impl Net {
                     }
                 };
                 match socket.get_query_result(q) {
-                    Ok(addrs) => Some(match addrs.first() {
-                        Some(IpAddress::Ipv4(a)) => Response::ok(a.to_bits() as u64),
-                        None => Response::err(Status::NotFound),
-                    }),
+                    Ok(addrs) if addrs.is_empty() => Some(Response::err(Status::NotFound)),
+                    Ok(addrs) => {
+                        let size = core::mem::size_of::<abi::SockAddr>();
+                        let n = addrs.len().min(shm.len() / size);
+                        for (i, a) in addrs.iter().take(n).enumerate() {
+                            write_addr(shm, i * size, IpEndpoint::new(*a, 0));
+                        }
+                        Some(Response::ok(n as u64))
+                    }
                     Err(dns::GetQueryResultError::Pending) => None,
                     Err(_) => {
                         // The slot is free again. The NAT's resolver fails now and then: ask
@@ -736,7 +974,13 @@ impl Net {
                 );
             }
             Some(None) => {
-                iface.update_ip_addrs(|a| a.clear());
+                iface.update_ip_addrs(|a| {
+                    a.clear();
+                    let _ = a.push(IpCidr::Ipv4(LOOPBACK));
+                });
+                if let Some(nic) = &self.nic {
+                    nic.ip.set(0);
+                }
                 iface.routes_mut().remove_default_ipv4_route();
                 (self.info.ip, self.info.config) = (0, 0);
             }
@@ -746,6 +990,9 @@ impl Net {
 
     fn set_addresses(&mut self, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>, dns: Option<Ipv4Addr>) {
         self.info.ip = cidr.address().to_bits();
+        if let Some(nic) = &self.nic {
+            nic.ip.set(self.info.ip);
+        }
         self.info.prefix = cidr.prefix_len();
         self.info.gateway = gw.map_or(0, Ipv4Addr::to_bits);
         self.info.dns = dns.map_or(0, Ipv4Addr::to_bits);
@@ -885,6 +1132,21 @@ impl Net {
     /// Runs the stack: frames in and out, waiting calls, timers. Then asks `devices` for an
     /// alarm at the next thing to do, if it is sooner than the one already asked.
     fn pump(&mut self, ctx: &mut Ctx) {
+        if self.iface.is_none() || self.nic.is_none() {
+            return;
+        }
+        // Looped frames (127.0.0.1) are received by running the stack again: no interrupt.
+        for _ in 0..64 {
+            self.pump_once(ctx);
+            if !self.nic.as_ref().is_some_and(|n| n.has_looped()) {
+                break;
+            }
+        }
+        self.wake_armed();
+        self.arm();
+    }
+
+    fn pump_once(&mut self, ctx: &mut Ctx) {
         let (Some(iface), Some(nic)) = (self.iface.as_mut(), self.nic.as_mut()) else {
             return;
         };
@@ -895,7 +1157,7 @@ impl Net {
         let at = now_us();
         let mut pending = core::mem::take(&mut self.pending);
         pending.retain_mut(|p| {
-            let done = self.progress(p).or_else(|| {
+            let done = self.progress(p.badge, &mut p.wait).or_else(|| {
                 p.deadline
                     .is_some_and(|d| d <= at)
                     .then(|| Response::err(Status::TimedOut))
@@ -924,7 +1186,6 @@ impl Net {
             !done
         });
         self.closing = closing;
-        self.arm();
     }
 
     /// A connect that failed or timed out frees its socket.
@@ -946,7 +1207,13 @@ impl Net {
         let stack = iface
             .poll_delay(instant(), &self.sockets)
             .map(|d| at + d.total_micros());
-        let next = [stack]
+        // Looped frames left after `pump`'s rounds: run again at once.
+        let looped = self
+            .nic
+            .as_ref()
+            .is_some_and(|n| n.has_looped())
+            .then_some(at + 1);
+        let next = [stack, looped]
             .into_iter()
             .chain(self.pending.iter().map(|p| p.deadline))
             .chain(self.closing.iter().map(|c| Some(c.2)))
@@ -972,10 +1239,13 @@ impl Net {
     }
 }
 
+/// Our address, then 127.0.0.1/8: smoltcp takes the first address as the source for other
+/// networks, so the real one must come first.
 fn apply(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>) {
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
         let _ = addrs.push(IpCidr::Ipv4(cidr));
+        let _ = addrs.push(IpCidr::Ipv4(LOOPBACK));
     });
     match gw {
         Some(gw) => {
@@ -1134,6 +1404,7 @@ fn main(_args: libos::Args) -> i64 {
         alarm: None,
         next_port: Cell::new(EPHEMERAL + (now_us() % 1000) as u16),
         ntp: None,
+        armed: Vec::new(),
     };
     // Read before taking the interrupt line: from then on net must never wait for fs, which may
     // be waiting for the disk's interrupt on the same line, that net would have to acknowledge.
@@ -1143,16 +1414,15 @@ fn main(_args: libos::Args) -> i64 {
         Ok((mut card, link, irq)) => {
             let mac = card.mac_address();
             card.enable_interrupts();
-            let mut nic = Nic {
-                card: RefCell::new(card),
-                rx: Cell::new(0),
-                tx: Cell::new(0),
-            };
+            let mut nic = Nic::new(card, mac);
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);
             config.random_seed = u64::from_le_bytes(seed);
-            let iface = Interface::new(config, &mut nic, instant());
+            let mut iface = Interface::new(config, &mut nic, instant());
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::Ipv4(LOOPBACK));
+            });
             net.info.mac = mac;
             net.info.link = link;
             println!(

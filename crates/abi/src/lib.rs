@@ -67,6 +67,33 @@ pub const CAP_FS: usize = 9;
 pub const CAP_NET: usize = 10;
 /// The program's surface on `ui`, once `ui::SURFACE` made one.
 pub const CAP_SURFACE: usize = 11;
+/// Programs: their "ready" notification (ADR-30), which servers signal when a handle
+/// armed with `poll::ARM` is ready and `devices` at a `READY_AT` deadline (`libos::poll`).
+pub const CAP_READY: usize = 12;
+/// Servers: send caps to each program's ready notification, at `READY_FIRST + client index`,
+/// badged with the server's `poll::FROM_*` bit. Servers have `SERVER_CNODE_BITS` CNodes.
+pub const READY_FIRST: usize = 256;
+pub const SERVER_CNODE_BITS: usize = 9;
+
+/// Waiting for several handles at once (ADR-30).
+pub mod poll {
+    /// `control` code on a handle of `net`, `fs` or `ui` (stdin): `offset` = the events wanted;
+    /// `len` = the handle where the server names handles in `len` (`net`, `fs`). Reply: the
+    /// events ready now; if none, the server signals the caller's `CAP_READY` once when one is.
+    pub const ARM: u64 = 32;
+    /// Events.
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    /// The other end closed, or the handle failed: a read returns at once.
+    pub const HUP: u64 = 4;
+    /// Badge bits of the signals, by who sent them.
+    pub const FROM_UI: u64 = 1;
+    pub const FROM_DEVICES: u64 = 2;
+    pub const FROM_FS: u64 = 4;
+    pub const FROM_NET: u64 = 8;
+    /// `init`: a server started again; arm everything again.
+    pub const FROM_INIT: u64 = 128;
+}
 /// Server extras: the IRQ handler, `IRQControl` (for `devices`' timer), and a send cap to the
 /// process's bound notification (for registering wake-ups).
 pub const CAP_IRQ: usize = 16;
@@ -285,6 +312,9 @@ pub mod devices {
     pub const SET_WALL_CLOCK: u64 = 10;
     /// Reply: where the wall clock was last set from (`clock::*`).
     pub const CLOCK_SOURCE: u64 = 11;
+    /// `offset` = microseconds from now (0: cancel): then the caller's `CAP_READY` is signalled
+    /// (`poll::FROM_DEVICES`). One per program; a new one replaces the old (ADR-30).
+    pub const READY_AT: u64 = 12;
     /// Sources of the wall clock.
     pub mod clock {
         /// The PL031 real-time clock, read at boot.
@@ -406,31 +436,92 @@ pub const NET_PAGE: usize = 0x40_0006_0000;
 /// `ip << 16 | port` packs an endpoint. Sockets are handles: `read`, `write`, `close` as for
 /// files.
 pub mod net {
-    /// `offset` = endpoint, `len` = timeout in ms (0: 10 s). Reply when connected: the handle.
+    /// Addresses are `SockAddr`s in the session region (IPv6).
+    /// A `SockAddr` at session offset 0, `len` = timeout in ms (0: 10 s). Reply when
+    /// connected: the handle.
     pub const TCP_CONNECT: u64 = 1;
     /// `offset` = port (below 1024: root only). Reply: a listening handle.
     pub const TCP_LISTEN: u64 = 2;
     /// `len` = listening handle. Reply when a client connects: its handle; the client's
-    /// endpoint (u64) at session offset 0.
+    /// `SockAddr` at session offset 0.
     pub const ACCEPT: u64 = 3;
     /// `offset` = port (0: any free port). Reply: a UDP handle.
     pub const UDP_BIND: u64 = 4;
-    /// `offset` = destination endpoint, `len` = handle << 32 | bytes at session offset 0.
+    /// The destination `SockAddr` at session offset 0, the data from `DATA`; `len` = handle
+    /// << 32 | bytes.
     pub const SEND_TO: u64 = 5;
     /// `len` = handle << 32 | room. Reply when a datagram arrives: its length; the sender's
-    /// endpoint (u64) at session offset 0, the data from offset 8.
+    /// `SockAddr` at session offset 0, the data from `DATA`.
     pub const RECV_FROM: u64 = 6;
-    /// Host name at session offset 0, `len` bytes. Reply: its IPv4 address (DNS, or a dotted
-    /// address as is).
+    /// Host name at session offset 0, `len` bytes. Reply: how many addresses; they are
+    /// `SockAddr`s (port 0) from session offset 0 (DNS, or an address as is).
     pub const RESOLVE: u64 = 7;
-    /// `offset` = address, `len` = sequence number. Reply when the echo reply arrives: the
-    /// round trip in µs; `TimedOut` after 2 s.
+    /// `offset` = IPv4 address, `len` = sequence number. Reply when the echo reply arrives:
+    /// the round trip in µs; `TimedOut` after 2 s.
     pub const PING: u64 = 8;
     /// A `NetInfo` at session offset 0.
     pub const INFO: u64 = 9;
     /// `offset` = ms (0: none), `len` = handle: later `read`s and `accept`s fail with
     /// `TimedOut` after that long.
     pub const SET_TIMEOUT: u64 = 10;
+    /// `offset` = value, `len` = option << 32 | handle (`opt::*`).
+    pub const SET_OPTION: u64 = 11;
+    /// `offset` = `shut::*`, `len` = handle.
+    pub const SHUTDOWN: u64 = 12;
+    /// `len` = handle: its local / remote `SockAddr` at session offset 0.
+    pub const LOCAL_ADDR: u64 = 13;
+    pub const PEER_ADDR: u64 = 14;
+    /// Every open socket, as `SockInfo`s from session offset 0. Reply: how many (`ss`).
+    pub const SOCKETS: u64 = 15;
+    /// Where `SEND_TO` and `RECV_FROM` data starts in the session region.
+    pub const DATA: usize = core::mem::size_of::<super::SockAddr>();
+
+    pub mod opt {
+        /// 1: send small writes at once (no Nagle).
+        pub const NODELAY: u64 = 1;
+        /// Keep-alive interval in ms (0: off).
+        pub const KEEPALIVE: u64 = 2;
+        /// 1: calls that would wait fail with `WouldBlock` instead.
+        pub const NONBLOCK: u64 = 3;
+    }
+
+    pub mod shut {
+        pub const READ: u64 = 1;
+        pub const WRITE: u64 = 2;
+        pub const BOTH: u64 = 3;
+    }
+}
+
+/// A socket address in `net`'s requests: IPv4 (`family` 4, the first 4 bytes of
+/// `addr`) or IPv6 (6).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SockAddr {
+    pub family: u16,
+    pub port: u16,
+    /// IPv6 scope (interface) for link-local addresses.
+    pub scope: u32,
+    pub addr: [u8; 16],
+}
+
+/// One socket in `net::SOCKETS`'s answer (`ss`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SockInfo {
+    /// `sock::*`.
+    pub kind: u8,
+    /// TCP: smoltcp's state (0 closed .. 10 time-wait, see `docs/ipc/net.md`); 0 otherwise.
+    pub state: u8,
+    /// The owner's process index (`ProcInfo::index`).
+    pub client: u16,
+    pub local: SockAddr,
+    pub remote: SockAddr,
+}
+
+pub mod sock {
+    pub const TCP: u8 = 1;
+    pub const LISTEN: u8 = 2;
+    pub const UDP: u8 = 3;
 }
 
 /// `net::INFO`'s answer.
@@ -577,6 +668,8 @@ pub struct ProcInfo {
     pub state: u8,
     pub name: [u8; 16],
     pub uid: u32,
+    /// Its process index: the client number in servers' badges (`SockInfo::client`).
+    pub index: u32,
 }
 
 pub mod state {

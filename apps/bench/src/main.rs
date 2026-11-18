@@ -23,6 +23,7 @@ fn main(args: libos::Args) -> i64 {
         "pipebench" => pipebench(),
         "netbench" => netbench(),
         "netcrash" => netcrash(),
+        "nettest" => nettest(),
         "fsbench" => fsbench(),
         "fscrash" => {
             // Test builds only: fs panics on purpose; init starts it again.
@@ -386,7 +387,7 @@ fn netbench() -> i64 {
     let run = || -> libos::Result<(u64, u64)> {
         const BYTES: u64 = 32 << 20;
         let start = libos::now();
-        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081), None)?;
+        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081).into(), None)?;
         let request = alloc::format!("GET /bytes/{BYTES} HTTP/1.1\r\nHost: host\r\n\r\n");
         s.write_all(request.as_bytes())?;
         let mut buf = alloc::vec![0u8; abi::SHM_NET_SIZE];
@@ -421,7 +422,7 @@ fn netcrash() -> i64 {
     use libos::net::TcpStream;
     let gateway = Ipv4Addr::new(10, 0, 2, 2);
     let run = || -> libos::Result<u64> {
-        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081), None)?;
+        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081).into(), None)?;
         s.write_all(b"GET /bytes/4194304 HTTP/1.1\r\nHost: host\r\n\r\n")?;
         let mut buf = [0u8; 4096];
         s.read(&mut buf)?;
@@ -518,7 +519,8 @@ fn stress(scale: u32) -> i64 {
         fs::sync()?;
         println!("stress: disk filled ({} MiB) and emptied", written >> 20);
 
-        let host = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 18081);
+        let host: core::net::SocketAddr =
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 18081).into();
         let mut buf = [0u8; 512];
         let start = libos::now();
         for _ in 0..n(1000) {
@@ -783,8 +785,8 @@ fn soak(seconds: u64, seed: u64) -> i64 {
             }
             3 => {
                 let want = 1 + (r >> 8) % (64 << 10);
-                let got =
-                    TcpStream::connect(SocketAddrV4::new(host, 18081), None).and_then(|mut s| {
+                let got = TcpStream::connect(SocketAddrV4::new(host, 18081).into(), None).and_then(
+                    |mut s| {
                         s.write_all(
                             alloc::format!("GET /bytes/{want} HTTP/1.1\r\nHost: h\r\n\r\n")
                                 .as_bytes(),
@@ -796,7 +798,8 @@ fn soak(seconds: u64, seed: u64) -> i64 {
                                 n => total += n as u64,
                             }
                         }
-                    });
+                    },
+                );
                 match got {
                     Ok(n) if n >= want => {}
                     other => fail("http", &other),
@@ -843,5 +846,136 @@ fn soak(seconds: u64, seed: u64) -> i64 {
     } else {
         println!("SOAK: FAIL");
         1
+    }
+}
+
+/// the socket API over loopback, `poll` on sockets and a pipe, its
+/// timeout, non-blocking calls, `shutdown`, local and peer addresses, options, UDP, and `ss`.
+/// Prints `METRIC poll_wake_us` and `METRIC loopback_mbps`, then `nettest: PASS` or what failed.
+fn nettest() -> i64 {
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::time::Duration;
+    use libos::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+    use libos::poll::{READ, WRITE};
+    use libos::{Error, PollFd, poll};
+
+    let local = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let check = |what: &str, ok: bool| {
+        if !ok {
+            println!("nettest: FAIL: {what}");
+        }
+        ok
+    };
+    let run = || -> libos::Result<bool> {
+        let mut good = true;
+        let l = TcpListener::bind(5555)?;
+        let mut c = TcpStream::connect(local(5555), None)?;
+        let (mut s, peer) = l.accept()?;
+        good &= check("peer address", c.peer_addr()? == local(5555));
+        good &= check("accept's peer", peer == c.local_addr()?);
+        good &= check("local address", s.local_addr()?.port() == 5555);
+        c.set_nodelay(true)?;
+        c.set_keepalive(Some(Duration::from_secs(1)))?;
+
+        // Non-blocking: nothing there yet.
+        s.set_nonblocking(true)?;
+        let mut buf = alloc::vec![0u8; 8192];
+        good &= check("WouldBlock", s.read(&mut buf) == Err(Error::WouldBlock));
+
+        // poll's timeout, then a byte that wakes it.
+        let mut fds = [PollFd::new(s.source(), READ)];
+        let t = libos::now();
+        good &= check(
+            "timeout",
+            poll(&mut fds, Some(Duration::from_millis(50)))? == 0,
+        );
+        good &= check(
+            "timeout length",
+            libos::now() - t >= Duration::from_millis(50),
+        );
+        let t = libos::now();
+        c.write_all(b"x")?;
+        let n = poll(&mut fds, Some(Duration::from_secs(2)))?;
+        println!("METRIC poll_wake_us={}", (libos::now() - t).as_micros());
+        good &= check("poll wakes", n == 1 && fds[0].ready & READ != 0);
+        good &= check("read after poll", s.read(&mut buf)? == 1);
+
+        // A pipe and a socket in one poll: only the pipe is ready.
+        let (mut r, mut w) = libos::fs::pipe()?;
+        w.write_all(b"pipe")?;
+        let mut two = [PollFd::new(s.source(), READ), PollFd::new(r.source(), READ)];
+        let n = poll(&mut two, Some(Duration::from_secs(1)))?;
+        good &= check(
+            "pipe ready",
+            n == 1 && two[1].ready & READ != 0 && two[0].ready == 0,
+        );
+        good &= check("pipe read", r.read(&mut buf)? == 4);
+
+        // shutdown(Write): the other side reads the end of data.
+        c.shutdown(Shutdown::Write)?;
+        let n = poll(&mut fds, Some(Duration::from_secs(2)))?;
+        good &= check("end of data", n == 1 && s.read(&mut buf)? == 0);
+        drop((c, s));
+
+        // UDP over loopback.
+        let (u1, u2) = (UdpSocket::bind(0)?, UdpSocket::bind(0)?);
+        let to = local(u2.local_addr()?.port());
+        u1.send_to(b"datagram", to)?;
+        let mut fu = [PollFd::new(u2.source(), READ)];
+        good &= check(
+            "udp ready",
+            poll(&mut fu, Some(Duration::from_secs(1)))? == 1,
+        );
+        let (k, from) = u2.recv_from(&mut buf)?;
+        good &= check("udp data", k == 8 && from.port() == u1.local_addr()?.port());
+
+        // `ss` sees the listening socket.
+        let pid = libos::Command::new("ss").arg("-l").spawn()?;
+        libos::wait(pid)?;
+
+        // Throughput: 20 MiB through loopback, one program writing and reading by poll.
+        let mut c = TcpStream::connect(local(5555), None)?;
+        let (mut s, _) = l.accept()?;
+        c.set_nonblocking(true)?;
+        s.set_nonblocking(true)?;
+        let total = 20usize << 20;
+        let (mut sent, mut got) = (0usize, 0usize);
+        let chunk = alloc::vec![0x5au8; 8192];
+        let start = libos::now();
+        while got < total {
+            let mut fds = [
+                PollFd::new(c.source(), if sent < total { WRITE } else { 0 }),
+                PollFd::new(s.source(), READ),
+            ];
+            poll(&mut fds, Some(Duration::from_secs(5)))?;
+            if sent < total {
+                match c.write(&chunk[..(total - sent).min(chunk.len())]) {
+                    Ok(n) => sent += n,
+                    Err(Error::WouldBlock) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(Error::WouldBlock) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let us = (libos::now() - start).as_micros().max(1) as usize;
+        println!("METRIC loopback_mbps={}", got / us);
+        good &= check("throughput bytes", got == total);
+        Ok(good)
+    };
+    match run() {
+        Ok(true) => {
+            println!("nettest: PASS");
+            0
+        }
+        Ok(false) => 1,
+        Err(e) => {
+            println!("nettest: FAIL: {e:?}");
+            1
+        }
     }
 }

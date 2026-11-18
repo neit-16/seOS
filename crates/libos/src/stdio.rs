@@ -145,6 +145,16 @@ macro_rules! eprintln {
     ($($arg:tt)*) => {{ let _ = $crate::stdio::_print(2, format_args!("{}\n", format_args!($($arg)*))); }};
 }
 
+/// Bytes already read from stdin and not yet returned (`poll` counts them as ready).
+pub(crate) fn pending() -> bool {
+    !PENDING.get().is_empty()
+}
+
+/// fd 0, for `poll`.
+pub fn stdin() -> crate::Source {
+    crate::Source::Stdin
+}
+
 /// Reads at least one byte of stdin into `buf`, blocking until some is there; 0 at the end of a
 /// file or pipe. On the console, the program must have the focus (and raw mode for single keys).
 pub fn read_stdin(buf: &mut [u8]) -> Result<usize> {

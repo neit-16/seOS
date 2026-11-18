@@ -184,6 +184,9 @@ impl Shell {
     }
 
     fn run(&mut self, line: &str) {
+        if line.trim() == "\x04" {
+            return; // Ctrl+D on an empty line
+        }
         // `time <command line>`: run it and print the elapsed time.
         if let Some(rest) = line.trim_start().strip_prefix("time ") {
             let start = libos::now();

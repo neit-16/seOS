@@ -28,13 +28,17 @@ A request may be answered later (a console read waits for a line, `sleep` for ti
 
 Each server documents only its `open` and its `control` sub-codes. The server loop answers with `seL4_ReplyRecv` (reply and wait in one system call) and allocates nothing per request.
 
+## Waiting for several handles (ADR-30)
+
+`net`, `fs` and `ui` (stdin) take `control` `poll::ARM` (32) on a handle: the reply is what it is ready for now (`READ` 1, `WRITE` 2, `HUP` 4); if nothing, the server signals the caller's ready notification (`CAP_READY`) once when something is. `devices::READY_AT` signals it at a deadline. `libos::poll` arms every handle, waits on the notification, and asks again.
+
 ## Services
 
 | Server | Handle (client cap slot) | Operations |
 |---|---|---|
 | `init` | process services (`CAP_INIT`) | `control`: `SPAWN` (arguments in the session page), `WAIT` (deferred until the process ends), `KILL`, `EXIT`, `GROW` (heap), `GETPID`, `PS`, `MEMINFO`, `PROGRAMS`, `INTERRUPT` |
 | `ui` | stdin (`CAP_STDIN`), stdout, stderr | `write` on stdout/stderr: printed at once (lines never mix); `read` on stdin: one line, only for the foreground program; `control` `RAW` on stdin: every byte as typed, no echo (the shell) |
-| `devices` | time, power, PCI (`CAP_DEVICES`) | `control`: `SLEEP` (microseconds, deferred), `WALL_CLOCK` (seconds since the epoch), `SET_WALL_CLOCK` (µs since the epoch and its source; system processes and root), `CLOCK_SOURCE` (`rtc`, `ntp` or by hand), `SHUTDOWN`, `REBOOT`, `PCI_COUNT`, `PCI_INFO` (bus 0), `ALARM` (signals `fs`) |
+| `devices` | time, power, PCI (`CAP_DEVICES`) | `control`: `SLEEP` (microseconds, deferred), `WALL_CLOCK` (seconds since the epoch), `SET_WALL_CLOCK` (µs since the epoch and its source; system processes and root), `CLOCK_SOURCE` (`rtc`, `ntp` or by hand), `READY_AT` (µs: signals the caller's `CAP_READY`, `poll`'s timeout), `SHUTDOWN`, `REBOOT`, `PCI_COUNT`, `PCI_INFO` (bus 0), `ALARM` (signals `fs`) |
 | `fs` | files (`CAP_FS`) | `open` (path in the session region) returns a handle number in the client's table; `read`, `write`, `stat`, `close` on it; `control`: `SEEK`, `TRUNCATE`, `SYNC`, `MKDIR`, `RMDIR`, `UNLINK`, `RENAME`, `STATFS`, `STAT_PATH`. Details: `docs/ipc/fs.md` |
 
 Sub-code values are in `crates/abi`. The page layout and cap slots are in `docs/architecture/process-layout.md`.

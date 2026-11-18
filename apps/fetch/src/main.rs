@@ -9,7 +9,6 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::net::SocketAddrV4;
 use core::time::Duration;
 
 use libos::net::TcpStream;
@@ -127,8 +126,7 @@ fn connect(https: bool, host: &str, port: u16, roots: &[tls::Certificate]) -> tl
     if https {
         return Ok(Conn::Tls(tls::TlsStream::connect(host, port, roots, None)?));
     }
-    let addr = libos::net::resolve(host)?;
-    let stream = TcpStream::connect(SocketAddrV4::new(addr, port), None)?;
+    let stream = TcpStream::connect_host(host, port, None)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     Ok(Conn::Plain(stream))
 }

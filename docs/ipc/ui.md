@@ -17,6 +17,9 @@ Bytes from the serial port and from USB keyboards go to the same place, so the s
 
 USB keys become the bytes a terminal sends (US layout): letters, digits and symbols with Shift and Caps Lock, Ctrl+letter (Ctrl+C = 0x03), Alt (ESC first), Enter `\r`, Backspace 0x7f, Tab, Esc, arrows `ESC [ A`…`D`, Home/End `ESC [ H`/`ESC [ F`, Insert, Delete, Page Up/Down `ESC [ 2~ 3~ 5~ 6~`, F1-F4 `ESC O P`…`S`, F5-F12 `ESC [ 15~`…`24~`. A held key repeats after 500 ms, 30 times a second.
 
+- **`poll::ARM`** (`control` 32 on stdin, `offset` = events; ADR-30): `READ` when a line (in raw mode, a byte) waits for the caller and the caller is the terminal's foreground program; `WRITE` always; `HUP` once the terminal's window closed. If nothing, `ui` signals the caller's `CAP_READY` once when something is.
+- **Ctrl+D** on an empty line in line mode gives a line holding the single byte 0x04: the end of input for programs that read the console (`nc`); the shell ignores it.
+
 ## Pointer events
 
 `control` `MOUSE` on stdin answers the next pointer event, waiting for one: `x | y << 16 | buttons << 32 | wheel << 40` (wheel as `i8`; buttons bit 0 left, 1 right, 2 middle). Coordinates are pixels of the screen (1920 × 1080 by default; without a screen, as if it were 1920 × 1080). A USB tablet reports absolute positions, so the pointer follows the host's mouse without capture. `ui` keeps the last 64 events; one program at a time may wait.

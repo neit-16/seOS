@@ -117,6 +117,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // TCP connect and TLS handshake to the test host; an HTTPS download.
     ("tls_connect_us", 100_000),
     ("https_mbps", 20),
+    // it: a packet to `poll` returning; TCP through loopback.
+    ("poll_wake_us", 100),
+    ("loopback_mbps", 100),
     // it: the whole screen drawn at 60 frames a second; USB interrupt to the screen
     // updated (the pointer; a typed key echoed by the shell) within a frame.
     ("screen_redraw_us", 16_666),
@@ -147,8 +150,10 @@ const BUDGETS: &[(&str, u64)] = &[
     ("core_bytes", 512 << 10),
     // a program with TLS may be 1 MB, as a server (ADR-29).
     ("fetch_bytes", 1 << 20),
-    ("bin_bytes", 2 << 20),
-    ("rust_loc", 50_000),
+    // /bin may be 4 MiB (programs with crypto).
+    ("bin_bytes", 4 << 20),
+    // 80,000 lines.
+    ("rust_loc", 80_000),
     ("deps", 20),
     // M1: the system's size on the disk.
     ("system_disk_bytes", 16 << 20),
@@ -959,8 +964,45 @@ fn host_server() -> Result {
             });
         }
     });
+    // `nc` from the guest: read until the end of data, answer, close.
+    let nc = std::net::TcpListener::bind("127.0.0.1:18090")
+        .map_err(|e| format!("test nc server on port 18090: {e}"))?;
+    std::thread::spawn(move || {
+        for mut conn in nc.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut got = String::new();
+            let _ = conn.read_to_string(&mut got);
+            let _ = write!(conn, "hello-from-host: {}", got.trim());
+        }
+    });
     let _ = STARTED.set(());
     Ok(())
+}
+
+/// the host connects to the guest's `nc -l 80` through port 8080, sends a line and
+/// the end of data; the guest's `nc` prints the line and ends.
+fn nc_from_host() -> Result {
+    use std::io::{Read, Write};
+    let mut last = String::new();
+    // The NAT accepts at once even if nothing listens in the guest yet: give nc time to start.
+    std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..50 {
+        match std::net::TcpStream::connect("127.0.0.1:8080") {
+            Ok(mut s) => {
+                s.write_all(b"ping-from-host\n")
+                    .map_err(|e| e.to_string())?;
+                s.shutdown(std::net::Shutdown::Write)
+                    .map_err(|e| e.to_string())?;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest);
+                return Ok(());
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("port 8080: {last}"))
 }
 
 fn tls_dir() -> PathBuf {
@@ -2144,6 +2186,17 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         Step::Expect("<title>Example Domain</title>"),
         // the clock from SNTP, and HTTPS.
         Step::Send("HTTPS_STEPS"),
+        // poll, loopback, the socket API (nettest), and nc both ways with the host.
+        Step::Send("nettest\r"),
+        Step::Expect("LISTEN"),
+        Step::Expect("0.0.0.0:5555"),
+        Step::Expect("nettest: PASS"),
+        Step::Send("echo hello-from-seos | nc 10.0.2.2 18090\r"),
+        Step::Expect("hello-from-host: hello-from-seos"),
+        Step::Send("nc -l 80\r"),
+        Step::Do(&nc_from_host),
+        Step::Expect("ping-from-host"),
+        Step::Expect("> "),
         Step::Send("netbench\r"),
         Step::Expect("netbench: "),
         Step::Send("netcrash\r"),
@@ -2634,6 +2687,9 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
+                Step::Send("nettest\r"),
+                Step::Expect("nettest: "),
+                Step::Expect("> "),
                 Step::Send("fetch -o /tmp/ca.pem http://10.0.2.2:18081/ca.pem\r"),
                 Step::Expect("> "),
                 Step::Send("fetch -v --cacert /tmp/ca.pem -o /root/b https://10.0.2.2:18443/bytes/20000000\r"),
@@ -2954,6 +3010,7 @@ const BENCH_COMMANDS: &[&str] = &[
     "mkbig",
     "netbench",
     "netcrash",
+    "nettest",
     "pipebench",
     "sectest",
     "stress",

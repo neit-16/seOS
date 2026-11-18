@@ -7,6 +7,8 @@ seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU
 | `ifconfig` | Link, MAC address, IP address and how it was set (DHCP or static), gateway, DNS, packet counts |
 | `ping [-c N] <host>` | One echo request a second, with the round trip; Ctrl+C (or `-c N`) stops and prints the statistics |
 | `fetch [-v] [--cacert ca.pem] [-o file] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
+| `nc [-l] [-u] [-v] [-w seconds] [host] port` | Sends what you type (or stdin) over TCP (`-u`: UDP) and prints what comes back, both at once. `-l` waits for one connection on `port`. Ctrl+D on an empty line (or the end of stdin) ends your side |
+| `ss [-t] [-u] [-l] [-a]` | Open sockets: protocol, state, local and remote address, process. Default: connections; `-l` listening; `-a` all |
 | `httpd [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, root only below 1024). One line per request; Ctrl+C stops it |
 
 Examples:
@@ -17,7 +19,11 @@ Examples:
 /root> fetch -o page.html http://example.com
 /root> fetch https://example.com | grep title
 /root> httpd 80
+/root> nc 10.0.2.2 9000          # with `nc -l 9000` running on the Mac
+/root> ss -a
 ```
+
+`127.0.0.1` and `localhost` are this machine (loopback), as is its own address.
 
 ## Seeing seOS's web server from the host
 
@@ -51,4 +57,4 @@ dns = 192.168.56.1
 
 ## Programs
 
-Programs use `libos::net`: `TcpStream::connect`, `TcpListener::bind` and `accept`, `UdpSocket`, `resolve(host)`, with timeouts (`docs/app-dev/getting-started.md`, `docs/ipc/net.md`). Their sockets close when they end. TLS: the `tls` crate (`TlsStream::connect(host, port, &[], None)`, then `read`/`write_all`), which adds about 750 KB to a program (ADR-29).
+Programs use `libos::net`: `TcpStream::connect` (a `SocketAddr`) or `connect_host(host, port)`, `TcpListener::bind` and `accept`, `UdpSocket`, `resolve(host)`, `local_addr`/`peer_addr`, `shutdown`, `set_nodelay`, `set_keepalive`, `set_nonblocking`, with timeouts; `libos::poll` waits for several sockets, pipes and stdin at once (`docs/app-dev/getting-started.md`, `docs/ipc/net.md`). Their sockets close when they end. TLS: the `tls` crate (`TlsStream::connect(host, port, &[], None)`, then `read`/`write_all`), which adds about 750 KB to a program (ADR-29).

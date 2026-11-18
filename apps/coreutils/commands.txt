@@ -23,6 +23,7 @@ ls	list a directory: ls [-l] [path]
 lspci	list PCI devices
 mkdir	create directories: mkdir <dir>...
 mv	move or rename: mv <from> <to>
+nc	send and receive over TCP or UDP: nc [-l] [-u] [-v] [-w seconds] [host] port
 ping	send ICMP echo requests: ping [-c count] <host>
 ps	list processes: PID, state, memory, name
 reboot	restart the machine
@@ -30,6 +31,7 @@ rm	remove files, or directories with -r: rm [-r] <path>...
 shutdown	power the machine off
 sleep	wait N seconds: sleep <N>
 sort	sort lines
+ss	open sockets: ss [-t] [-u] [-l] [-a]
 svc	system services: svc list | svc restart <name>
 sync	write cached file data to the disk
 tail	last lines: tail [-n N] [file]...

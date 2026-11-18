@@ -155,6 +155,11 @@ struct Process {
     /// The process's own endpoint (`CAP_SERVE`): where its clients send.
     ep: Slot,
     cnode: Slot,
+    /// Its CNode has `2^cnode_bits` slots.
+    cnode_bits: usize,
+    /// Programs: their ready notification (`CAP_READY`, ADR-30), and `init`'s badged send cap
+    /// to it (`poll::FROM_INIT`).
+    ready: Option<(Slot, Slot)>,
     /// Servers: the notification bound to the thread.
     ntfn: Option<Slot>,
     /// Servers: where the next `MAP_PCI` BAR goes.
@@ -641,6 +646,7 @@ impl Processes {
         self.service_started(crate::services::Which::Ui, ui);
         if restart {
             self.reconnect_ui()?;
+            self.ready_restarted(ui);
         }
         self.give_ui_devices()
     }
@@ -656,7 +662,7 @@ impl Processes {
         let d = self.procs[devices].as_ref().unwrap();
         let (ui_cnode, ui_ntfn) = (u.cnode, u.ntfn.ok_or(SpawnError::NoSuchProgram)?);
         let (dev_ep, dev_cnode) = (d.ep, d.cnode);
-        let slot = slot_in(ui_cnode, abi::CAP_DEVICES);
+        let slot = slot_in(ui_cnode, S, abi::CAP_DEVICES);
         let _ = slot.delete();
         slot.mint(
             &abs(dev_ep),
@@ -664,7 +670,7 @@ impl Processes {
             ipc::badge(ui as u64, 0),
         )
         .map_err(kernel)?;
-        let alarm = slot_in(dev_cnode, abi::CAP_UI_ALARM);
+        let alarm = slot_in(dev_cnode, S, abi::CAP_UI_ALARM);
         let _ = alarm.delete();
         alarm
             .mint(
@@ -806,6 +812,7 @@ impl Processes {
         self.service_started(crate::services::Which::Devices, devices);
         if restart {
             self.reconnect_devices()?;
+            self.ready_restarted(devices);
         }
         Ok(())
     }
@@ -814,7 +821,7 @@ impl Processes {
     /// kernel's shared timer is cancelled (it must never signal a deleted notification).
     fn take_back_controls(&mut self, p: &Process) {
         let cnode = p.cnode;
-        let back = |slot: usize, to: Slot| abs(to).move_(&slot_in(cnode, slot));
+        let back = |slot: usize, to: Slot| abs(to).move_(&slot_in(cnode, S, slot));
         if back(abi::CAP_IRQ_CONTROL, IRQ_CONTROL.cptr().bits() as Slot).is_err()
             || back(abi::CAP_SMC, SMC.cptr().bits() as Slot).is_err()
         {
@@ -928,7 +935,7 @@ impl Processes {
                         .map_err(kernel)?;
                     vspace::map(r, owner, p.vspace, copy, abi::LOG + k * PAGE, Rights::RW)?;
                 }
-                let alarm = slot_in(devices_cnode, abi::CAP_ALARM);
+                let alarm = slot_in(devices_cnode, S, abi::CAP_ALARM);
                 let _ = alarm.delete();
                 alarm
                     .mint(
@@ -1027,7 +1034,7 @@ impl Processes {
                     )
                     .map_err(kernel)?;
                 signal = Some(send);
-                let alarm = slot_in(devices_cnode, abi::CAP_NET_ALARM);
+                let alarm = slot_in(devices_cnode, S, abi::CAP_NET_ALARM);
                 let _ = alarm.delete();
                 alarm
                     .mint(
@@ -1053,7 +1060,9 @@ impl Processes {
             log::warn!("net started again ({} restarts)", s.restarts);
         }
         self.service_started(crate::services::Which::Net, net);
-        self.reconnect_net()
+        self.reconnect_net()?;
+        self.ready_restarted(net);
+        Ok(())
     }
 
     /// Every program gets a handle to the (new) `net` and a session with it: the frames it had
@@ -1070,7 +1079,7 @@ impl Processes {
             .collect();
         for j in programs {
             let p = self.procs[j].as_ref().unwrap();
-            let slot = slot_in(p.cnode, abi::CAP_NET);
+            let slot = slot_in(p.cnode, p.cnode_bits, abi::CAP_NET);
             let _ = slot.delete();
             slot.mint(
                 &abs(net_ep),
@@ -1203,7 +1212,13 @@ impl Processes {
         let result = match which {
             Which::Ui => self.start_ui(),
             Which::Devices => self.start_devices(),
-            Which::Fs => self.start_fs().and_then(|()| self.reconnect_fs()),
+            Which::Fs => self.start_fs().and_then(|()| {
+                self.reconnect_fs()?;
+                if let Some(fs) = self.fs {
+                    self.ready_restarted(fs);
+                }
+                Ok(())
+            }),
             Which::Login => self.start_leader(self.leader_args).map(drop),
             Which::Net => {
                 // Its image is on the disk: fs sends it (NET_IMAGE), which starts it.
@@ -1301,7 +1316,7 @@ impl Processes {
                 (abi::CAP_STDOUT, 1),
                 (abi::CAP_STDERR, 2),
             ] {
-                let s = slot_in(p.cnode, slot);
+                let s = slot_in(p.cnode, p.cnode_bits, slot);
                 let _ = s.delete();
                 s.mint(
                     &abs(ui_ep),
@@ -1346,7 +1361,7 @@ impl Processes {
             else {
                 continue;
             };
-            let s = slot_in(p.cnode, abi::CAP_DEVICES);
+            let s = slot_in(p.cnode, p.cnode_bits, abi::CAP_DEVICES);
             let _ = s.delete();
             s.mint(
                 &abs(ep),
@@ -1370,7 +1385,7 @@ impl Processes {
             else {
                 continue;
             };
-            let slot = slot_in(p.cnode, abi::CAP_FS);
+            let slot = slot_in(p.cnode, p.cnode_bits, abi::CAP_FS);
             let _ = slot.delete();
             // The uid goes with it, as at spawn (ADR-23).
             slot.mint(
@@ -1419,6 +1434,63 @@ impl Processes {
         *regs.gpr_mut(2) = 0;
         if tcb.tcb_write_all_registers(true, &mut regs).is_err() {
             log::warn!("pid {}: cannot end its call to a dead server", p.pid);
+        }
+    }
+
+    /// The servers that signal programs' ready notifications, with their badge bits (ADR-30).
+    fn ready_servers(&self) -> Vec<(usize, u64)> {
+        use abi::poll::*;
+        [
+            (self.ui, FROM_UI),
+            (self.devices, FROM_DEVICES),
+            (self.fs, FROM_FS),
+            (self.net, FROM_NET),
+        ]
+        .into_iter()
+        .filter_map(|(s, bit)| Some((s?, bit)))
+        .filter(|&(s, _)| self.procs[s].is_some())
+        .collect()
+    }
+
+    /// Gives server `server` a send cap to program `client`'s ready notification, at
+    /// `READY_FIRST + client` in its CNode, badged `bit`.
+    fn mint_ready(&self, server: usize, bit: u64, client: usize) {
+        let (Some(s), Some(Some((ready, _)))) = (
+            self.procs[server].as_ref(),
+            self.procs[client].as_ref().map(|p| p.ready),
+        ) else {
+            return;
+        };
+        let slot = slot_in(s.cnode, S, abi::READY_FIRST + client);
+        let _ = slot.delete();
+        if slot
+            .mint(&abs(ready), CapRights::new(false, false, false, true), bit)
+            .is_err()
+        {
+            log::warn!(
+                "pid {}: no ready cap in a server",
+                self.procs[client].as_ref().unwrap().pid
+            );
+        }
+    }
+
+    /// Server `server` started again: it gets every program's ready cap, and every program is
+    /// woken (`FROM_INIT`) to arm its handles again, since the old server forgot them.
+    fn ready_restarted(&self, server: usize) {
+        let Some(bit) = self
+            .ready_servers()
+            .into_iter()
+            .find(|&(s, _)| s == server)
+            .map(|(_, b)| b)
+        else {
+            return;
+        };
+        for j in 0..self.procs.len() {
+            let Some(Some((_, mine))) = self.procs[j].as_ref().map(|p| p.ready) else {
+                continue;
+            };
+            self.mint_ready(server, bit, j);
+            cap::<sel4::cap_type::Notification>(mine).signal();
         }
     }
 
@@ -1516,6 +1588,18 @@ impl Processes {
             |r, p| {
                 let owner = owner_of(p.index);
                 let me = p.index as u64;
+                // Its ready notification (ADR-30), and init's badged send cap to it.
+                let ready = r.alloc(owner, ObjectBlueprint::Notification)?;
+                p.copy(abi::CAP_READY, ready)?;
+                let mine = r.alloc_copy(owner)?;
+                abs(mine)
+                    .mint(
+                        &abs(ready),
+                        CapRights::new(false, false, false, true),
+                        abi::poll::FROM_INIT,
+                    )
+                    .map_err(kernel)?;
+                p.ready = Some((ready, mine));
                 if let Some((ui, ep, vspace)) = servers[0] {
                     ui_frames = console(r, p, ui, ep, vspace, (uid, tty, session))?;
                 }
@@ -1568,6 +1652,9 @@ impl Processes {
                 Ok(())
             },
         )?;
+        for (server, bit) in self.ready_servers() {
+            self.mint_ready(server, bit, index);
+        }
         self.procs[index].as_mut().unwrap().net_frames = net_frames;
         self.procs[index].as_mut().unwrap().fs_frames = fs_frames;
         self.procs[index].as_mut().unwrap().ui_frames = ui_frames;
@@ -1603,7 +1690,12 @@ impl Processes {
         let pid = self.next_pid;
         res::with(|r| r.set_limit(owner, limit));
         let init_ep = self.ep;
-        let built = build(owner, index, image, strings, priority).and_then(|mut b| {
+        let bits = if kind == Kind::Program {
+            abi::CNODE_BITS
+        } else {
+            abi::SERVER_CNODE_BITS
+        };
+        let built = build(owner, index, image, strings, priority, bits).and_then(|mut b| {
             res::with(|r| -> Result<Built, SpawnError> {
                 b.mint(abi::CAP_INIT, init_ep, ipc::badge(index as u64, 0))?;
                 b.mint(abi::CAP_FAULT, init_ep, abi::FAULT_BADGE | index as u64)?;
@@ -1652,6 +1744,8 @@ impl Processes {
             vspace: b.vspace_slot,
             ep: b.ep,
             cnode: b.cnode,
+            cnode_bits: b.cnode_bits,
+            ready: b.ready,
             ntfn: b.ntfn,
             mmio_next: abi::MMIO,
             fs_frames: Vec::new(),
@@ -2414,7 +2508,7 @@ impl Processes {
             .collect();
         // A driver's IRQ cap on a shared line: its "acknowledge" signals init instead.
         let ack_cap = |(cnode, irq_cap): (Slot, usize), k: usize| -> Result<(), SpawnError> {
-            let slot = slot_in(cnode, irq_cap);
+            let slot = slot_in(cnode, S, irq_cap);
             let _ = slot.delete();
             slot.mint(
                 &abs(init_ntfn),
@@ -2436,7 +2530,7 @@ impl Processes {
                 cap::<sel4::cap_type::IrqHandler>(irq)
                     .irq_handler_set_notification(cap(send))
                     .map_err(kernel)?;
-                let slot = slot_in(cnode, my_slot);
+                let slot = slot_in(cnode, S, my_slot);
                 let _ = slot.delete();
                 slot.copy(&abs(irq), CapRights::all()).map_err(kernel)?;
                 return Ok((send, None));
@@ -2641,7 +2735,7 @@ impl Processes {
         p.display = slots;
         result?;
         // The surface's handle: ui, handle 3 of the client.
-        let slot = slot_in(p.cnode, abi::CAP_SURFACE);
+        let slot = slot_in(p.cnode, p.cnode_bits, abi::CAP_SURFACE);
         let _ = slot.delete();
         slot.mint(
             &abs(ui_ep),
@@ -2754,6 +2848,7 @@ impl Processes {
                 state,
                 name: p.name,
                 uid: p.uid,
+                index: i as u32,
             };
             // SAFETY: the caller's session page; records fit in PAGE (`max`).
             unsafe {
@@ -2849,15 +2944,19 @@ struct Built {
     vspace_slot: Slot,
     vspace: sel4::cap::VSpace,
     cnode: Slot,
+    cnode_bits: usize,
     ep: Slot,
     ntfn: Option<Slot>,
+    ready: Option<(Slot, Slot)>,
 }
 
-/// Slot `slot` of a process's CNode (`cnode` is its slot in init).
-fn slot_in(cnode: Slot, slot: usize) -> sel4::AbsoluteCPtr {
-    cap::<sel4::cap_type::CNode>(cnode)
-        .absolute_cptr_from_bits_with_depth(slot as u64, abi::CNODE_BITS)
+/// Slot `slot` of a process's CNode (`cnode` is its slot in init) of `2^bits` slots: programs
+/// have `abi::CNODE_BITS`, servers `abi::SERVER_CNODE_BITS` (ADR-30).
+fn slot_in(cnode: Slot, bits: usize, slot: usize) -> sel4::AbsoluteCPtr {
+    cap::<sel4::cap_type::CNode>(cnode).absolute_cptr_from_bits_with_depth(slot as u64, bits)
 }
+
+const S: usize = abi::SERVER_CNODE_BITS;
 
 /// A console badge: who runs (`uid`), on which terminal, and whether it is the desktop session.
 fn console_badge(client: u64, handle: u64, (uid, tty, session): (u32, u8, bool)) -> u64 {
@@ -2921,7 +3020,7 @@ fn bind_irq(
 
 impl Built {
     fn slot(&self, slot: usize) -> sel4::AbsoluteCPtr {
-        slot_in(self.cnode, slot)
+        slot_in(self.cnode, self.cnode_bits, slot)
     }
 
     /// Puts a badged copy of endpoint/notification `src` into the process's CNode at `slot`;
@@ -3052,6 +3151,7 @@ fn build(
     image: &[u8],
     strings: &[&str],
     priority: u8,
+    cnode_bits: usize,
 ) -> Result<Built, SpawnError> {
     let elf = elf::Elf::parse(image).map_err(SpawnError::BadElf)?;
     let segments: Vec<elf::Segment> = elf
@@ -3117,7 +3217,7 @@ fn build(
         let cnode = r.alloc(
             owner,
             ObjectBlueprint::CNode {
-                size_bits: abi::CNODE_BITS,
+                size_bits: cnode_bits,
             },
         )?;
         let ep = r.alloc(owner, ObjectBlueprint::Endpoint)?;
@@ -3128,8 +3228,10 @@ fn build(
             vspace_slot,
             vspace,
             cnode,
+            cnode_bits,
             ep,
             ntfn: None,
+            ready: None,
         };
         built.copy(abi::CAP_SERVE, ep)?;
         let thread = cap::<sel4::cap_type::Tcb>(tcb);
@@ -3137,7 +3239,7 @@ fn build(
             .tcb_configure(
                 sel4::CPtr::from_bits(abi::CAP_FAULT as u64),
                 cap(cnode),
-                sel4::CNodeCapData::new(0, sel4::WORD_SIZE - abi::CNODE_BITS),
+                sel4::CNodeCapData::new(0, sel4::WORD_SIZE - cnode_bits),
                 vspace,
                 abi::IPC_BUFFER as sel4::Word,
                 cap(ipc),

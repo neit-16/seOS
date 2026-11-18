@@ -180,6 +180,8 @@ struct Fs {
     tmp: RamFs,
     opens: Vec<Option<Open>>,
     pipes: Vec<Option<Pipe>>,
+    /// `poll::ARM`s not ready yet: client, handle slot, events (ADR-30).
+    armed: Vec<(u64, usize, u64)>,
     shared: Vec<Shared>,
     users: Users,
     /// (uptime, wall clock) in seconds when last read from `devices`.
@@ -448,8 +450,53 @@ impl Fs {
         Ok(slot as u64 + 1)
     }
 
+    /// What handle slot `i` is ready for now (`poll::*`): files always; pipe ends when there
+    /// is data or room, or the other end is gone.
+    fn ready(&self, i: usize) -> u64 {
+        use abi::poll::{HUP, READ, WRITE};
+        let Some(open) = self.opens.get(i).and_then(Option::as_ref) else {
+            return HUP;
+        };
+        let Some(pipe) = open.pipe.and_then(|p| self.pipes[p].as_ref()) else {
+            return if open.pipe.is_some() {
+                HUP
+            } else {
+                READ | WRITE
+            };
+        };
+        if open.write {
+            if pipe.readers == 0 {
+                HUP
+            } else if pipe.buf.len() < api::PIPE_SIZE {
+                WRITE
+            } else {
+                0
+            }
+        } else if !pipe.buf.is_empty() {
+            READ
+        } else if pipe.writers == 0 {
+            READ | HUP
+        } else {
+            0
+        }
+    }
+
+    /// Wakes the clients whose armed handles became ready (ADR-30).
+    fn wake_armed(&mut self) {
+        let mut armed = core::mem::take(&mut self.armed);
+        armed.retain(|&(client, i, events)| {
+            let ready = self.ready(i) & (events | abi::poll::HUP) != 0;
+            if ready {
+                server::ready(client);
+            }
+            !ready
+        });
+        self.armed = armed;
+    }
+
     /// Closes handle slot `i` (pipe ends wake whoever waits on the other end).
     fn close(&mut self, ctx: &mut Ctx, i: usize) {
+        self.armed.retain(|&(_, j, _)| j != i);
         if let Some(open) = self.opens[i].take()
             && let Some(p) = open.pipe
         {
@@ -685,6 +732,15 @@ impl Fs {
     ) -> Result<u64, Status> {
         let (off, len) = (req.offset as usize, req.len as usize);
         match req.handle {
+            abi::poll::ARM => {
+                let i = self.handle(client, req.len)?;
+                let ready = self.ready(i) & (req.offset | abi::poll::HUP);
+                self.armed.retain(|&(c, j, _)| !(c == client && j == i));
+                if ready == 0 {
+                    self.armed.push((client, i, req.offset));
+                }
+                Ok(ready)
+            }
             api::PIPE => {
                 let p = match self.pipes.iter().position(Option::is_none) {
                     Some(p) => p,
@@ -1006,6 +1062,9 @@ impl Fs {
                 k += 1;
             }
         }
+        // Pipe ends closed with their owners: the other ends' pollers learn it.
+        self.armed.retain(|&(c, _, _)| !gone(c));
+        self.wake_armed();
     }
 }
 
@@ -1060,6 +1119,7 @@ impl Handler for Fs {
             }),
         };
         self.after(ctx);
+        self.wake_armed();
         reply
     }
 
@@ -1333,6 +1393,7 @@ fn main(args: libos::Args) -> i64 {
         tmp: RamFs::new(TMP_LIMIT),
         opens: (0..MAX_OPEN).map(|_| None).collect(),
         pipes: Vec::new(),
+        armed: Vec::new(),
         shared: Vec::new(),
         users: Users::default(),
         wall: Cell::new((libos::now().as_secs(), libos::wall_clock().unwrap_or(0))),

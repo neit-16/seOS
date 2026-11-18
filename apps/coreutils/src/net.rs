@@ -1,12 +1,13 @@
-//! Network commands: ifconfig, ping, httpd (`fetch` is its own program).
+//! Network commands: ifconfig, ping, httpd, nc, ss (`fetch` is its own
+//! program).
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
-use libos::net::{TcpListener, TcpStream};
+use libos::net::{TcpListener, TcpStream, UdpSocket};
 use libos::{Error, eprintln, fs, println};
 
 use crate::{fail, usage};
@@ -16,6 +17,8 @@ pub fn run(name: &str, args: &[&str]) -> i64 {
         "ifconfig" => ifconfig(),
         "ping" => ping(args),
         "httpd" => httpd(args),
+        "nc" => nc(args),
+        "ss" => ss(args),
         _ => 127,
     }
 }
@@ -58,7 +61,11 @@ fn ping(args: &[&str]) -> i64 {
         return usage("ping [-c count] <host>");
     };
     let addr = match libos::net::resolve(host) {
-        Ok(a) => a,
+        Ok(core::net::IpAddr::V4(a)) => a,
+        Ok(_) => {
+            eprintln!("ping: {host}: IPv6 is not supported yet");
+            return 1;
+        }
         Err(e) => return fail("ping", host, e),
     };
     println!("PING {host} ({addr})");
@@ -215,4 +222,227 @@ fn content_type(path: &str) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         _ => "application/octet-stream",
     }
+}
+
+/// The connection `nc` moves bytes over.
+enum NcSock {
+    Tcp(TcpStream),
+    /// UDP, and the peer (for `-l`: the first sender).
+    Udp(UdpSocket, Option<core::net::SocketAddr>),
+}
+
+const NC_USAGE: &str = "nc [-l] [-u] [-v] [-w seconds] [host] port";
+
+/// `nc [-l] [-u] [-v] [-w seconds] [host] port`: stdin to the socket and the socket
+/// to stdout, both at once (`poll`). `-l` waits for one connection (or datagram) on `port`;
+/// `-u` is UDP; `-w` ends after that long with nothing to move. End of stdin (Ctrl+D on an
+/// empty console line) sends the end of data; the peer's end of data ends `nc`.
+fn nc(args: &[&str]) -> i64 {
+    use libos::poll::{HUP, READ};
+    use libos::{PollFd, Source};
+    let (flags, values, rest) = crate::options(args, "w");
+    let (listen, udp, verbose) = (
+        flags.contains('l'),
+        flags.contains('u'),
+        flags.contains('v'),
+    );
+    let idle = values
+        .iter()
+        .find(|v| v.0 == 'w')
+        .and_then(|v| v.1.parse().ok())
+        .map(Duration::from_secs);
+    let (host, port) = match (listen, &rest[..]) {
+        (true, [port]) | (true, [_, port]) => (None, *port),
+        (false, [host, port]) => (Some(*host), *port),
+        _ => return usage(NC_USAGE),
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return usage(NC_USAGE);
+    };
+    let mut sock = match (listen, udp, host) {
+        (true, false, _) => {
+            let l = match TcpListener::bind(port) {
+                Ok(l) => l,
+                Err(e) => return fail("nc", &format!("port {port}"), e),
+            };
+            match l.accept() {
+                Ok((s, peer)) => {
+                    if verbose {
+                        eprintln!("nc: connection from {peer}");
+                    }
+                    NcSock::Tcp(s)
+                }
+                Err(e) => return fail("nc", "accept", e),
+            }
+        }
+        (true, true, _) => match UdpSocket::bind(port) {
+            Ok(u) => NcSock::Udp(u, None),
+            Err(e) => return fail("nc", &format!("port {port}"), e),
+        },
+        (false, false, Some(h)) => match TcpStream::connect_host(h, port, None) {
+            Ok(s) => {
+                if verbose {
+                    eprintln!("nc: connected to {h} port {port}");
+                }
+                NcSock::Tcp(s)
+            }
+            Err(e) => return fail("nc", h, e),
+        },
+        (false, true, Some(h)) => {
+            let peer = match libos::net::resolve(h) {
+                Ok(ip) => core::net::SocketAddr::new(ip, port),
+                Err(e) => return fail("nc", h, e),
+            };
+            match UdpSocket::bind(0) {
+                Ok(u) => NcSock::Udp(u, Some(peer)),
+                Err(e) => return fail("nc", "udp", e),
+            }
+        }
+        _ => return usage(NC_USAGE),
+    };
+    let console = matches!(libos::stdio::fd(0), libos::stdio::Fd::Console);
+    let source = match &sock {
+        NcSock::Tcp(s) => s.source(),
+        NcSock::Udp(u, _) => u.source(),
+    };
+    let mut stdin_open = true;
+    let mut buf = alloc::vec![0u8; 4096];
+    loop {
+        let mut fds = [
+            PollFd::new(source, READ),
+            PollFd::new(Source::Stdin, if stdin_open { READ } else { 0 }),
+        ];
+        let n = if stdin_open { 2 } else { 1 };
+        match libos::poll(&mut fds[..n], idle) {
+            Ok(0) => return 0, // -w: nothing for that long
+            Ok(_) => {}
+            Err(e) => return fail("nc", "poll", e),
+        }
+        if fds[0].ready & (READ | HUP) != 0 {
+            let got = match &mut sock {
+                NcSock::Tcp(s) => s.read(&mut buf),
+                NcSock::Udp(u, peer) => u.recv_from(&mut buf).map(|(k, from)| {
+                    peer.get_or_insert(from);
+                    k
+                }),
+            };
+            match got {
+                Ok(0) if matches!(sock, NcSock::Tcp(_)) => return 0,
+                Ok(k) => {
+                    if libos::write_stdout(&buf[..k]).is_err() {
+                        return 0;
+                    }
+                }
+                Err(Error::Closed) => return 0,
+                Err(e) => return fail("nc", "read", e),
+            }
+        }
+        if n == 2 && fds[1].ready & (READ | HUP) != 0 {
+            let mut k = match libos::read_stdin(&mut buf[..4095]) {
+                Ok(k) => k,
+                Err(e) => return fail("nc", "stdin", e),
+            };
+            // The console gives a line without its newline, and Ctrl+D as a line of 0x04.
+            let eof = if console { buf[..k] == [0x04] } else { k == 0 };
+            if eof {
+                stdin_open = false;
+                if let NcSock::Tcp(s) = &sock {
+                    let _ = s.shutdown(libos::net::Shutdown::Write);
+                }
+                continue;
+            }
+            if console {
+                buf[k] = b'\n';
+                k += 1;
+            }
+            let sent = match &mut sock {
+                NcSock::Tcp(s) => s.write_all(&buf[..k]),
+                NcSock::Udp(u, Some(peer)) => u.send_to(&buf[..k], *peer).map(drop),
+                NcSock::Udp(_, None) => Ok(()), // -l -u: nobody to send to yet
+            };
+            if let Err(e) = sent {
+                return fail("nc", "write", e);
+            }
+        }
+    }
+}
+
+/// `ss [-t] [-u] [-l] [-a]`: the open sockets: connections by default, `-l`
+/// listening ones only, `-a` all; `-t`/`-u` only TCP/UDP.
+fn ss(args: &[&str]) -> i64 {
+    let (flags, _, _) = crate::options(args, "");
+    let mut socks = [abi::SockInfo::default(); 64];
+    let n = match libos::net::sockets(&mut socks) {
+        Ok(n) => n,
+        Err(e) => return fail("ss", "net", e),
+    };
+    let mut procs = [abi::ProcInfo::default(); 64];
+    let np = libos::sys::ps(&mut procs).unwrap_or(0);
+    let owner = |client: u16| {
+        procs[..np]
+            .iter()
+            .find(|p| p.index == client as u32)
+            .map(|p| {
+                let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
+                format!(
+                    "{}/{}",
+                    p.pid,
+                    core::str::from_utf8(&p.name[..len]).unwrap_or("?")
+                )
+            })
+            .unwrap_or_default()
+    };
+    const STATES: [&str; 11] = [
+        "CLOSED",
+        "LISTEN",
+        "SYN-SENT",
+        "SYN-RECV",
+        "ESTAB",
+        "FIN-WAIT-1",
+        "FIN-WAIT-2",
+        "CLOSE-WAIT",
+        "CLOSING",
+        "LAST-ACK",
+        "TIME-WAIT",
+    ];
+    let (tcp_only, udp_only) = (flags.contains('t'), flags.contains('u'));
+    println!(
+        "{:<6} {:<11} {:<22} {:<22} PROCESS",
+        "PROTO", "STATE", "LOCAL", "PEER"
+    );
+    for s in &socks[..n] {
+        let listening = s.kind == abi::sock::LISTEN;
+        let shown = if flags.contains('a') {
+            true
+        } else if flags.contains('l') {
+            listening || s.kind == abi::sock::UDP
+        } else {
+            !listening
+        };
+        let is_udp = s.kind == abi::sock::UDP;
+        if !shown || (tcp_only && is_udp) || (udp_only && !is_udp) {
+            continue;
+        }
+        let addr = |a: abi::SockAddr| {
+            if a.family == 0 {
+                String::from("*")
+            } else {
+                libos::net::sock_addr(a).to_string()
+            }
+        };
+        let state = if is_udp {
+            "UNCONN"
+        } else {
+            STATES.get(s.state as usize).copied().unwrap_or("?")
+        };
+        println!(
+            "{:<6} {:<11} {:<22} {:<22} {}",
+            if is_udp { "udp" } else { "tcp" },
+            state,
+            addr(s.local),
+            addr(s.remote),
+            owner(s.client)
+        );
+    }
+    0
 }
