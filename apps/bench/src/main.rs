@@ -31,6 +31,17 @@ fn main(args: libos::Args) -> i64 {
             0
         }
         "sectest" => sectest(args.get(1)),
+        "stress" => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
+        "soak" => soak(
+            args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
+            args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1),
+        ),
+        "fuzz" => fuzz(
+            args.get(1).unwrap_or(""),
+            args.get(2).and_then(|n| n.parse().ok()).unwrap_or(60),
+            args.get(3).and_then(|n| n.parse().ok()).unwrap_or(1),
+            args.get(4).and_then(|n| n.parse().ok()),
+        ),
         name => {
             eprintln!("bench: unknown program {name}");
             127
@@ -275,6 +286,14 @@ fn sectest(mode: Option<&str>) -> i64 {
         libos::net::TcpListener::bind(80).err() == Some(Error::NotPermitted),
     );
     check(
+        "change the screen size",
+        libos::gfx::set_mode(800, 600) == Err(Error::NotPermitted),
+    );
+    check(
+        "take the desktop (only the session login started may)",
+        libos::gfx::desktop("bob", &[]) == Err(Error::NotPermitted),
+    );
+    check(
         "restart a system service",
         libos::sys::restart_service(2) == Err(Error::NotPermitted),
     );
@@ -435,5 +454,394 @@ fn netcrash() -> i64 {
             eprintln!("netcrash: {e:?}");
             1
         }
+    }
+}
+
+/// it stress, `scale` = 1 for its measurements (100 for a quick warm-up run):
+/// 10,000 programs started and ended, 100 files open at once, the disk filled and emptied,
+/// 1,000 TCP connections one after another to the test host (`xtask` serves port 18081).
+/// `xtask stress` compares `free` before and after.
+fn stress(scale: u32) -> i64 {
+    use core::net::{Ipv4Addr, SocketAddrV4};
+    use libos::{Command, fs, net::TcpStream};
+    let n = |full: u32| (full / scale).max(1);
+    let run = || -> libos::Result<()> {
+        let start = libos::now();
+        for _ in 0..n(10_000) {
+            let pid = Command::new("true").focus(false).spawn()?;
+            if libos::wait(pid)? != 0 {
+                eprintln!("stress: true failed");
+            }
+        }
+        println!(
+            "stress: {} programs in {} ms",
+            n(10_000),
+            (libos::now() - start).as_millis()
+        );
+
+        let _ = fs::create_dir("/tmp/stress");
+        let mut open = alloc::vec::Vec::new();
+        for i in 0..100 {
+            open.push(fs::File::create(&alloc::format!("/tmp/stress/f{i}"))?);
+        }
+        for (i, f) in open.iter_mut().enumerate() {
+            f.write_all(alloc::format!("file {i}\n").as_bytes())?;
+        }
+        drop(open);
+        for i in 0..100 {
+            let want = alloc::format!("file {i}\n");
+            if fs::read(&alloc::format!("/tmp/stress/f{i}"))? != want.as_bytes() {
+                eprintln!("stress: /tmp/stress/f{i} lost its data");
+                return Err(libos::Error::BadRequest);
+            }
+            fs::remove_file(&alloc::format!("/tmp/stress/f{i}"))?;
+        }
+        fs::remove_dir("/tmp/stress")?;
+        println!("stress: 100 files open at once");
+
+        // The disk, filled with 1 MiB writes until it says NoSpace, then emptied.
+        let chunk = alloc::vec![0x5au8; 1 << 20];
+        let mut written = 0u64;
+        let mut f = fs::File::create("/home/stress.fill")?;
+        loop {
+            match f.write_all(&chunk) {
+                Ok(()) => written += chunk.len() as u64,
+                Err(libos::Error::NoSpace) => break,
+                Err(e) => return Err(e),
+            }
+            if scale > 1 && written >= 4 << 20 {
+                break;
+            }
+        }
+        drop(f);
+        fs::remove_file("/home/stress.fill")?;
+        fs::sync()?;
+        println!("stress: disk filled ({} MiB) and emptied", written >> 20);
+
+        let host = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 18081);
+        let mut buf = [0u8; 512];
+        let start = libos::now();
+        for _ in 0..n(1000) {
+            let mut s = TcpStream::connect(host, None)?;
+            s.write_all(b"GET /bytes/100 HTTP/1.1\r\nHost: host\r\n\r\n")?;
+            while s.read(&mut buf)? > 0 {}
+        }
+        println!(
+            "stress: {} TCP connections in {} ms",
+            n(1000),
+            (libos::now() - start).as_millis()
+        );
+        Ok(())
+    };
+    match run() {
+        Ok(()) => {
+            println!("stress: done");
+            0
+        }
+        Err(e) => {
+            eprintln!("stress: {e:?}");
+            1
+        }
+    }
+}
+
+/// it fuzz: `seconds` of random requests (any label, any words, random bytes in the
+/// shared page) to one server, as the user running it; then the server must still answer and
+/// no system service may have restarted. Requests that block by design (reading the terminal,
+/// sleeping, connecting) and ones that end this program are left out.
+/// "FUZZLAST" in memory, then the request `fuzz` is making (see there).
+const FUZZ_MAGIC: u64 = u64::from_le_bytes(*b"FUZZLAST");
+static mut FUZZ_LAST: [u64; 8] = [0; 8];
+
+/// `trace`: print a count every 65,536 requests, and each request from number `trace` on
+/// (to find the one a run stops at: the requests depend only on the seed).
+fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
+    use abi::{CAP_DEVICES, CAP_FS, CAP_INIT, CAP_NET, CAP_STDIN, init, net};
+    let (slot, shm, shm_len, skip): (usize, usize, usize, &[(u64, u64)]) = match server {
+        "init" => (
+            CAP_INIT,
+            abi::SHM_INIT,
+            abi::SHM_INIT_SIZE,
+            &[
+                (4, init::WAIT),
+                (4, init::KILL),
+                (4, init::EXIT),
+                (4, init::INTERRUPT),
+                (4, init::END),
+            ],
+        ),
+        "devices" => (CAP_DEVICES, abi::SHM_INIT, 0, &[(4, abi::devices::SLEEP)]),
+        // No pipes: reading one whose write end this program holds waits forever, by design.
+        "fs" => (
+            CAP_FS,
+            abi::SHM_FS,
+            abi::SHM_FS_SIZE,
+            &[(4, abi::fs::CRASH), (4, abi::fs::PIPE)],
+        ),
+        "net" => (
+            CAP_NET,
+            abi::SHM_NET,
+            abi::SHM_NET_SIZE,
+            &[
+                (1, u64::MAX),
+                (4, net::TCP_CONNECT),
+                (4, net::ACCEPT),
+                (4, net::RECV_FROM),
+                (4, net::RESOLVE),
+                (4, net::PING),
+            ],
+        ),
+        "ui" => (
+            CAP_STDIN,
+            abi::SHM_UI,
+            abi::SHM_UI_SIZE,
+            &[
+                (1, u64::MAX),
+                (4, abi::ui::RAW),
+                (4, abi::ui::NEXT_REQUEST),
+                (4, abi::ui::MOUSE),
+            ],
+        ),
+        _ => {
+            eprintln!("usage: fuzz init|devices|fs|net|ui [seconds] [seed]");
+            return 2;
+        }
+    };
+    let restarts = || {
+        let mut s = [abi::ServiceInfo::default(); 8];
+        let n = libos::sys::services(&mut s).unwrap_or(0);
+        s[..n].iter().map(|s| s.restarts).sum::<u32>()
+    };
+    let before = restarts();
+    let mut x = seed.max(1);
+    let mut rand = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let edge = [
+        0,
+        1,
+        7,
+        4095,
+        4096,
+        65535,
+        65536,
+        u32::MAX as u64,
+        1 << 63,
+        u64::MAX,
+    ];
+    let (mut sent, mut ok) = (0u64, 0u64);
+    let end = libos::now() + core::time::Duration::from_secs(seconds);
+    while libos::now() < end {
+        let word = |r: u64| match r % 4 {
+            0 => edge[(r >> 8) as usize % edge.len()],
+            1 => (r >> 8) % 32,
+            2 => (r >> 8) % (shm_len as u64 + 64),
+            _ => r,
+        };
+        let label = rand() % 9;
+        let mut w = [word(rand()), word(rand()), word(rand())];
+        if server == "ui" && label == 2 {
+            // Writes to the terminal: short ones, so the console is not flooded with megabytes.
+            w[2] %= 256;
+        }
+        // A skipped (label, code): code u64::MAX means every request with that label.
+        if skip
+            .iter()
+            .any(|&(l, c)| l == label && (c == u64::MAX || c == w[0]))
+        {
+            continue;
+        }
+        if shm_len > 0 && rand() % 4 == 0 {
+            // SAFETY: the page is this program's shared region with the server, mapped at start.
+            let page = unsafe { core::slice::from_raw_parts_mut(shm as *mut u8, shm_len) };
+            for b in page.iter_mut().take(256) {
+                *b = rand() as u8;
+            }
+        }
+        let (mut m0, mut m1, mut m2, mut m3) = (w[0], w[1], w[2], rand());
+        let words = rand() % 5;
+        if let Some(from) = trace {
+            if sent >= from {
+                println!(
+                    "fuzz: #{sent} label {label} words {words} {:#x} {:#x} {:#x} {m3:#x}",
+                    w[0], w[1], w[2]
+                );
+            } else if sent % 65536 == 0 {
+                println!("fuzz: #{sent}");
+            }
+        }
+        // The request in flight, for a host reading the guest's RAM after a hang.
+        let now = [FUZZ_MAGIC, sent, label, words, w[0], w[1], w[2], m3];
+        // SAFETY: this program's own static, written by this thread only.
+        unsafe { core::ptr::write_volatile(&raw mut FUZZ_LAST, now) };
+        let info = libos::sel4::seL4_CallWithMRsWithoutIPCBuffer(
+            slot as u64,
+            libos::sel4::seL4_MessageInfo::new(label, 0, 0, words),
+            Some(&mut m0),
+            Some(&mut m1),
+            Some(&mut m2),
+            Some(&mut m3),
+        );
+        sent += 1;
+        if info.get_label() == 0 {
+            ok += 1;
+        }
+    }
+    // Still answering, and nothing restarted.
+    let alive = match server {
+        "init" => libos::sys::meminfo().is_ok(),
+        "devices" => libos::Handle::from_slot(CAP_DEVICES)
+            .control(abi::devices::WALL_CLOCK, 0)
+            .is_ok(),
+        "fs" => libos::fs::metadata("/").is_ok(),
+        "net" => libos::sys::net_info().is_ok(),
+        _ => libos::Handle::from_slot(CAP_STDIN)
+            .control(abi::ui::PENDING, 0)
+            .is_ok(),
+    };
+    let restarted = restarts() - before;
+    println!("fuzz {server}: {sent} requests ({ok} accepted) in {seconds} s, seed {seed}");
+    if alive && restarted == 0 {
+        println!("FUZZ {server}: PASS");
+        0
+    } else {
+        println!("FUZZ {server}: FAIL (answers: {alive}, service restarts: {restarted})");
+        1
+    }
+}
+
+/// it soak: random work for `seconds` (programs through pipes, files written and read
+/// back, HTTP downloads from the test host, pings, a crashing and a memory-eating program),
+/// with a line a minute. Passes when every check held and no system service restarted.
+fn soak(seconds: u64, seed: u64) -> i64 {
+    use core::net::{Ipv4Addr, SocketAddrV4};
+    use libos::{Command, Stdio, fs, net::TcpStream};
+    let host = Ipv4Addr::new(10, 0, 2, 2);
+    let restarts = || {
+        let mut s = [abi::ServiceInfo::default(); 8];
+        let n = libos::sys::services(&mut s).unwrap_or(0);
+        s[..n].iter().map(|s| s.restarts).sum::<u32>()
+    };
+    // A program's output through a pipe, and its exit code.
+    let run = |prog: &str, args: &[&str]| -> libos::Result<(i64, usize)> {
+        let (mut r, w) = fs::pipe()?;
+        let pid = Command::new(prog)
+            .args(args)
+            .stdout(Stdio::Handle(w.handle()))
+            .stderr(Stdio::Handle(w.handle()))
+            .focus(false)
+            .spawn()?;
+        drop(w);
+        let (mut buf, mut total) = ([0u8; 1024], 0);
+        loop {
+            match r.read(&mut buf)? {
+                0 => break,
+                n => total += n,
+            }
+        }
+        Ok((libos::wait(pid)?, total))
+    };
+    let before = restarts();
+    let mut x = seed.max(1);
+    let mut rand = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let _ = fs::create_dir("/tmp/soak");
+    let (start, mut minute, mut ops) = (libos::now(), 0, 0u64);
+    let errors = core::cell::Cell::new(0u64);
+    let fail = |what: &str, e: &dyn core::fmt::Debug| {
+        eprintln!("soak: {what}: {e:?}");
+        errors.set(errors.get() + 1);
+    };
+    while (libos::now() - start).as_secs() < seconds {
+        let r = rand();
+        match r % 8 {
+            0 => match run("ls", &["-l", "/bin"]) {
+                Ok((0, n)) if n > 0 => {}
+                other => fail("ls", &other),
+            },
+            1 => match run("ps", &[]) {
+                Ok((0, _)) => {}
+                other => fail("ps", &other),
+            },
+            2 => {
+                let len = 1 + (r >> 8) as usize % (256 << 10);
+                let path = alloc::format!("/tmp/soak/f{}", (r >> 32) % 8);
+                let data: alloc::vec::Vec<u8> = (0..len).map(|i| (i as u64 ^ r) as u8).collect();
+                match fs::write(&path, &data).and_then(|()| fs::read(&path)) {
+                    Ok(back) if back == data => {}
+                    Ok(_) => fail("file read back differs", &path),
+                    Err(e) => fail("file", &e),
+                }
+                let _ = fs::remove_file(&path);
+            }
+            3 => {
+                let want = 1 + (r >> 8) % (64 << 10);
+                let got =
+                    TcpStream::connect(SocketAddrV4::new(host, 18081), None).and_then(|mut s| {
+                        s.write_all(
+                            alloc::format!("GET /bytes/{want} HTTP/1.1\r\nHost: h\r\n\r\n")
+                                .as_bytes(),
+                        )?;
+                        let (mut buf, mut total) = ([0u8; 2048], 0u64);
+                        loop {
+                            match s.read(&mut buf)? {
+                                0 => break Ok(total),
+                                n => total += n as u64,
+                            }
+                        }
+                    });
+                match got {
+                    Ok(n) if n >= want => {}
+                    other => fail("http", &other),
+                }
+            }
+            4 => {
+                if let Err(e) = libos::sys::ping(host, (r >> 8) as u16) {
+                    fail("ping", &e);
+                }
+            }
+            5 => match run("crash", &[]) {
+                Ok((code, _)) if code == abi::init::KILLED => {}
+                other => fail("crash", &other),
+            },
+            6 => match run("hog", &[]) {
+                Ok(_) => {}
+                Err(e) => fail("hog", &e),
+            },
+            _ => match run("true", &[]) {
+                Ok((0, _)) => {}
+                other => fail("true", &other),
+            },
+        }
+        ops += 1;
+        let m = (libos::now() - start).as_secs() / 60;
+        if m > minute {
+            minute = m;
+            let free = libos::sys::meminfo().map_or(0, |m| m.free >> 10);
+            println!(
+                "soak: {minute} min, {ops} ops, {} errors, free {free} KiB, service restarts {}",
+                errors.get(),
+                restarts() - before
+            );
+        }
+    }
+    let _ = fs::remove_dir("/tmp/soak");
+    let (restarted, errors) = (restarts() - before, errors.get());
+    println!(
+        "soak: {ops} operations in {seconds} s, {errors} errors, {restarted} service restarts"
+    );
+    if errors == 0 && restarted == 0 {
+        println!("SOAK: PASS");
+        0
+    } else {
+        println!("SOAK: FAIL");
+        1
     }
 }

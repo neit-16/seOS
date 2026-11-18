@@ -11,6 +11,8 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use libos::{Command, eprintln, print, println};
@@ -150,10 +152,50 @@ fn verify(stored: &str, password: &str) -> bool {
     want.len() == got.len() && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// The login screen asks the questions: set by `login` when there is a screen;
+/// `sudo` and `passwd` ask on their terminal.
+static GREETER: AtomicBool = AtomicBool::new(false);
+
+/// The last message, shown on the login screen above the next question.
+struct Message(RefCell<String>);
+// SAFETY: login is single-threaded.
+unsafe impl Sync for Message {}
+static MESSAGE: Message = Message(RefCell::new(String::new()));
+
+/// A message: `text` on the terminal, `screen` (Vietnamese) on the login screen.
+fn say(text: &str, screen: &str) {
+    eprintln!("{text}");
+    *MESSAGE.0.borrow_mut() = screen.into();
+}
+
+/// Asks on the login screen; the message shown goes with it.
+fn ask(label: &str, secret: bool) -> Option<String> {
+    let message = core::mem::take(&mut *MESSAGE.0.borrow_mut());
+    libos::gfx::ask(label, &message, secret).ok()
+}
+
+/// The screen's label for each terminal prompt.
+fn label_of(prompt: &str) -> &'static str {
+    match prompt {
+        "New password: " => "Mật khẩu mới",
+        "Retype new password: " => "Nhập lại mật khẩu mới",
+        _ => "Mật khẩu",
+    }
+}
+
 /// Reads a line without echoing it (raw console input); Backspace edits, Ctrl+C gives `None`.
 fn read_secret(prompt: &str) -> Option<String> {
-    print!("{prompt}");
+    if GREETER.load(Ordering::Relaxed) {
+        // Raw first, as below: a password typed before the question is not echoed.
+        let _ = libos::set_raw(true);
+        print!("{prompt}");
+        let answer = ask(label_of(prompt), true);
+        let _ = libos::set_raw(false);
+        return answer;
+    }
+    // Raw first: switching modes drops what was typed, and keys may follow the prompt at once.
     libos::set_raw(true).ok()?;
+    print!("{prompt}");
     let mut line: Vec<u8> = Vec::new();
     let mut buf = [0u8; 64];
     let result = 'read: loop {
@@ -181,16 +223,22 @@ fn read_secret(prompt: &str) -> Option<String> {
 fn new_password(old: Option<&str>) -> Option<String> {
     let first = read_secret("New password: ")?;
     if first.chars().count() < 4 {
-        eprintln!("The password must have at least 4 characters.");
+        say(
+            "The password must have at least 4 characters.",
+            "Mật khẩu phải có ít nhất 4 ký tự.",
+        );
         return None;
     }
     if old == Some(first.as_str()) {
-        eprintln!("The new password must differ from the old one.");
+        say(
+            "The new password must differ from the old one.",
+            "Mật khẩu mới phải khác mật khẩu cũ.",
+        );
         return None;
     }
     let second = read_secret("Retype new password: ")?;
     if first != second {
-        eprintln!("The passwords do not match.");
+        say("The passwords do not match.", "Hai lần nhập không khớp.");
         return None;
     }
     Some(first)
@@ -251,10 +299,46 @@ fn audit(what: core::fmt::Arguments) {
     }
 }
 
+/// The screen size from `/etc/ui` (`width = …`, `height = …`). Without the file or a
+/// screen, nothing changes; the same size again costs nothing.
+fn screen_mode() {
+    let Ok(text) = libos::fs::read_to_string("/etc/ui") else {
+        return;
+    };
+    let (mut w, mut h) = (None, None);
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        match line
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim().parse::<u16>()))
+        {
+            Some(("width", Ok(v))) => w = Some(v),
+            Some(("height", Ok(v))) => h = Some(v),
+            None if line.is_empty() => {}
+            _ => eprintln!("login: /etc/ui: cannot read {line:?}"),
+        }
+    }
+    if let (Some(w), Some(h)) = (w, h)
+        && let Err(e) = libos::gfx::set_mode(w, h)
+        && e != libos::Error::NotFound
+    {
+        let why = match e {
+            libos::Error::NoMemory => "too large for ui's memory (raise it in /etc/services)",
+            _ => "not supported (at least 640 x 480)",
+        };
+        eprintln!("login: /etc/ui: screen {w} x {h} {why}; keeping the current size");
+    }
+}
+
 fn login(metrics: bool) -> i64 {
     let mut failures = 0;
     let mut first = true;
+    // With a screen, the login screen asks; the serial console still sees the same
+    // prompts, and what is typed there answers too.
+    let screen = libos::gfx::screen_size().is_ok();
+    GREETER.store(screen, Ordering::Relaxed);
     loop {
+        // Every login screen: a size changed in /etc/ui shows after logging out.
+        screen_mode();
         print!("\nseOS login: ");
         if metrics && first {
             // Boot to the login screen; test builds only.
@@ -263,9 +347,16 @@ fn login(metrics: bool) -> i64 {
         }
         first = false;
         let mut buf = [0u8; 64];
-        let name = match libos::read_line(&mut buf) {
-            Ok(n) => String::from(n.trim()),
-            Err(_) => continue,
+        let name = if screen {
+            match ask("Tên đăng nhập", false) {
+                Some(n) => String::from(n.trim()),
+                None => continue,
+            }
+        } else {
+            match libos::read_line(&mut buf) {
+                Ok(n) => String::from(n.trim()),
+                Err(_) => continue,
+            }
         };
         if name.is_empty() {
             continue;
@@ -293,7 +384,7 @@ fn login(metrics: bool) -> i64 {
         let Some(a) = account.filter(|_| ok) else {
             failures += 1;
             audit(format_args!("login: failed for {name:?}"));
-            println!("Login incorrect");
+            say("Login incorrect", "Sai tên đăng nhập hoặc mật khẩu.");
             if failures >= LOCK_AFTER {
                 println!(
                     "Too many failed attempts: wait {} seconds.",
@@ -307,7 +398,10 @@ fn login(metrics: bool) -> i64 {
         failures = 0;
         audit(format_args!("login: {} (uid {})", a.name, a.uid));
         if a.flags.contains("change") {
-            println!("You must choose a new password.");
+            say(
+                "You must choose a new password.",
+                "Lần đầu đăng nhập: hãy chọn mật khẩu mới.",
+            );
             let changed = loop {
                 match new_password(Some(&password)) {
                     Some(p) => break set_password(&a.name, &p),
@@ -341,13 +435,41 @@ fn session(a: &Account) {
     let started = Command::new("/bin/shell")
         .user(a.uid, a.gid)
         .cwd(home)
-        .envs(env)
+        .envs(env.clone())
         .spawn();
-    match started {
-        Ok(pid) => {
-            let _ = libos::wait(pid);
+    let shell = match started {
+        Ok(pid) => pid,
+        Err(e) => {
+            eprintln!("cannot start the shell: {e:?}");
+            return;
         }
-        Err(e) => eprintln!("cannot start the shell: {e:?}"),
+    };
+    // With a screen, the desktop too; logging out there ends the shell.
+    let mut desktop = None;
+    if GREETER.load(Ordering::Relaxed) {
+        let started = Command::new("/bin/session")
+            .session()
+            .arg(&shell.to_string())
+            .user(a.uid, a.gid)
+            .cwd(home)
+            .envs(env)
+            .focus(false)
+            .spawn();
+        match started {
+            Ok(pid) => desktop = Some(pid),
+            Err(e) => eprintln!("cannot start the desktop: {e:?}"),
+        }
+    }
+    let _ = libos::wait(shell);
+    // shortcut: root's other programs (uid 0, like the system's) stay; only its desktop ends.
+    if let Some(pid) = desktop {
+        let _ = libos::sys::kill(pid);
+    }
+    // Logging out ends everything the user still runs.
+    let mut procs = [libos::abi::ProcInfo::default(); 128];
+    let n = libos::sys::ps(&mut procs).unwrap_or(0);
+    for p in procs[..n].iter().filter(|p| p.uid == a.uid && a.uid != 0) {
+        let _ = libos::sys::kill(p.pid);
     }
 }
 

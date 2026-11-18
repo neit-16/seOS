@@ -3,9 +3,26 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{OnceLock, mpsc};
 
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
+/// `release`: the disk is the same on every build from the same sources.
+static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
+const VERSION: &str = "0.1.0";
+/// Every file time in a release disk: 2026-11-17 00:00 UTC.
+const RELEASE_EPOCH: u64 = 1_794_873_600;
+
+fn reproducible() -> bool {
+    REPRODUCIBLE.get().copied().unwrap_or(false)
+}
+
+/// Bytes a release build takes from `what` instead of the random device: the same every build.
+fn fixed_bytes(what: &str, out: &mut [u8]) {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(format!("seOS {VERSION} {what}").as_bytes());
+    out.copy_from_slice(&d[..out.len()]);
+}
 
 fn disk_sectors() -> u64 {
     DISK_SIZE_MIB.get().copied().unwrap_or(DISK_MIB) << 11
@@ -58,7 +75,21 @@ const PY_DEPS: &[&str] = &[
 ];
 /// Must match `QEMU_MEMORY` in kernel/config.cmake: the kernel's memory map comes from that DTB.
 const QEMU_MEM_MIB: usize = 256;
+/// The QEMU memory size the next build and boot use. The kernel takes RAM from the device tree
+/// (ADR-16), so another size gets its own dump and kernel build (`mem_suffix`).
+static QEMU_MIB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(QEMU_MEM_MIB);
+
+/// "" for the usual QEMU memory size, else "-<n>m" (build folders apart).
+fn mem_suffix() -> String {
+    match QEMU_MIB.load(Ordering::Relaxed) {
+        QEMU_MEM_MIB => String::new(),
+        mib => format!("-{mib}m"),
+    }
+}
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one console session may take; `stress` raises it.
+static SESSION_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(BOOT_TIMEOUT.as_secs());
 const VM: &str = "seOS";
 /// The VM's UART 1 is a TCP server on this host port: xtask reads output and sends input.
 const VBOX_SERIAL_PORT: &str = "6001";
@@ -83,13 +114,28 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // ping to the NAT gateway; TCP download at least 20 MB/s (a minimum: `_mbps`).
     ("ping_gateway_us", 1_000),
     ("net_tcp_mbps", 20),
+    // it: the whole screen drawn at 60 frames a second; USB interrupt to the screen
+    // updated (the pointer; a typed key echoed by the shell) within a frame.
+    ("screen_redraw_us", 16_666),
+    ("usb_pointer_to_screen_us", 16_000),
+    ("usb_key_to_screen_us", 16_000),
+    // a click in the menu to the application's first frame on screen.
+    ("app_open_us", 200_000),
 ];
 
 /// MVP budgets from the project plan.
 const BUDGETS: &[(&str, u64)] = &[
+    // "Each app or multi-call binary ≤ 512 KB", for the root task too: `init`'s own code, and
+    // each server it carries (the bundle itself is no single binary; the whole boot
+    // image has its own budget).
     ("init_bytes", 512 << 10),
+    ("ui_bytes", 512 << 10),
+    ("fs_bytes", 512 << 10),
+    ("devices_bytes", 512 << 10),
     ("image_bytes", 32 << 20),
-    ("ram_used_bytes", 16 << 20),
+    // RAM used once booted, idle at the login screen: 16 MB in text mode (M1); 24 MB with the
+    // graphical screen.
+    ("ram_used_bytes", 24 << 20),
     // earlier target for the root task after its self-test.
     ("init_ram_bytes", 2 << 20),
     // the shell (release, stripped).
@@ -109,6 +155,9 @@ enum Platform {
     Qemu,
     /// VirtualBox ARMv8Virtual with kernel/vbox-arm.dts; booted by UEFI from disk (ADR-16).
     Vbox,
+    /// QEMU `virt` like `Qemu`, but booted like VirtualBox: edk2 runs the EFI elfloader from
+    /// the disk's EFI partition (earlier/05 carried item).
+    QemuEfi,
 }
 
 impl Platform {
@@ -116,6 +165,7 @@ impl Platform {
         match self {
             Platform::Qemu => "qemu",
             Platform::Vbox => "vbox",
+            Platform::QemuEfi => "qemu-efi",
         }
     }
 }
@@ -143,12 +193,15 @@ fn main() {
     let release = flag("--release");
     let platform = match args.iter().skip_while(|a| *a != "--platform").nth(1) {
         Some(p) if p == "vbox" => Ok(Platform::Vbox),
-        Some(p) if p != "qemu" => Err(format!("unknown platform {p:?} (qemu or vbox)")),
+        Some(p) if p == "qemu-efi" => Ok(Platform::QemuEfi),
+        Some(p) if p != "qemu" => Err(format!("unknown platform {p:?} (qemu, qemu-efi or vbox)")),
         _ => Ok(Platform::Qemu),
     };
     let result = platform.and_then(|platform| match args.first().map(String::as_str) {
         Some("build") => build(platform, release, false).map(drop),
         Some("run") if platform == Platform::Vbox => vbox_run(release, None, false),
+        Some("run") if platform == Platform::QemuEfi => image(platform, release, false)
+            .and_then(|disk| sh(window(qemu_efi(&disk)).args(["-serial", "mon:stdio"]))),
         Some("run") => build(platform, release, false).and_then(|loader| sh(&mut qemu(&loader))),
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
@@ -157,12 +210,29 @@ fn main() {
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20),
             flag("--save"),
         ),
-        Some("image") => image(release, false).map(|disk| println!("{}", disk.display())),
+        Some("release") => make_release(),
+        Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
+        Some("fuzz") => fuzz_one(
+            args.get(1).map_or("ui", String::as_str),
+            args.get(2).and_then(|n| n.parse().ok()).unwrap_or(60),
+            args.get(3).and_then(|n| n.parse().ok()).unwrap_or(1),
+            args.get(4).map(String::as_str),
+        ),
+        Some("stress") => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
+        Some("image") => image(
+            // `image` makes the VirtualBox disk unless `--platform qemu-efi` asks for QEMU's.
+            if platform == Platform::QemuEfi { platform } else { Platform::Vbox },
+            release,
+            false,
+        ).map(|disk| println!("{}", disk.display())),
         Some("disk") => build_apps()
             .and_then(|()| disk_image(&qemu_disk(), None))
             .map(|()| println!("{}", qemu_disk().display())),
         Some("vbox-create") => vbox_create(),
-        Some("vbox-test") => vbox_test(),
+        Some("vbox-test") => match args.get(1).filter(|a| a.ends_with(".ova")) {
+            Some(ova) => vbox_ova_test(Path::new(ova)),
+            None => vbox_test(),
+        },
         Some("m1") => m1(platform),
         Some("setup") => setup(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
@@ -264,7 +334,16 @@ fn fetch(repo: &Repo) -> Result<PathBuf> {
 
 /// Applies kernel/patches (ADR-17) to a clean seL4 checkout, or checks they are exactly what is applied.
 fn patch_kernel(src: &Path) -> Result {
-    let mut patches: Vec<PathBuf> = fs::read_dir(root().join("kernel/patches"))
+    apply_patches(src, "kernel/patches")
+}
+
+/// The same for seL4_tools (the elfloader): kernel/patches-tools.
+fn patch_tools(src: &Path) -> Result {
+    apply_patches(src, "kernel/patches-tools")
+}
+
+fn apply_patches(src: &Path, dir: &str) -> Result {
+    let mut patches: Vec<PathBuf> = fs::read_dir(root().join(dir))
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|e| e.path())
@@ -279,7 +358,7 @@ fn patch_kernel(src: &Path) -> Result {
     // Find how many of the patches the checkout already has (a clean checkout has none), by
     // building HEAD + the first k patches in a scratch index and comparing; then apply the rest.
     // Anything else is a local change we must not overwrite.
-    let index = root().join("target/kernel-expected.index");
+    let index = root().join(format!("target/{}-expected.index", dir.replace('/', "-")));
     fs::create_dir_all(root().join("target")).map_err(|e| e.to_string())?;
     let scratch = || {
         let mut cmd = git(src);
@@ -296,8 +375,10 @@ fn patch_kernel(src: &Path) -> Result {
             applied = Some(k);
         }
     }
-    let k =
-        applied.ok_or("kernel/seL4 has changes other than kernel/patches; delete it to refetch")?;
+    let k = applied.ok_or(format!(
+        "{} has changes other than {dir}; delete it to refetch",
+        src.display()
+    ))?;
     // One at a time: later patches touch lines next to earlier ones.
     patches[k..]
         .iter()
@@ -334,7 +415,7 @@ fn setup() -> Result {
     }
     let src = fetch(&SEL4)?;
     patch_kernel(&src)?;
-    fetch(&SEL4_TOOLS)?;
+    patch_tools(&fetch(&SEL4_TOOLS)?)?;
     fetch(&UTIL_LIBS)?;
     build_path()?; // venv and GNU cpio
     match stdout(Command::new("VBoxManage").arg("--version")) {
@@ -522,6 +603,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "-p",
             "demo",
             "-p",
+            "desk",
+            "-p",
             "ui",
             "-p",
             "devices",
@@ -589,9 +672,11 @@ fn build(platform: Platform, release: bool, selftest: bool) -> Result<PathBuf> {
 
 fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
     let root = root();
-    fetch(&SEL4_TOOLS)?;
+    patch_tools(&fetch(&SEL4_TOOLS)?)?;
     fetch(&UTIL_LIBS)?;
-    let dir = root.join("target").join(platform.name());
+    let dir = root
+        .join("target")
+        .join(format!("{}{}", platform.name(), mem_suffix()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // A fixed path, so a different init needs no reconfigure. Not fs::copy: on macOS it keeps the
     // source's mtime, and ninja would then miss a switch back to an older init.
@@ -600,18 +685,19 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
         .and_then(|elf| fs::write(&rootserver, elf))
         .map_err(|e| format!("{}: {e}", init.display()))?;
     let mut defs = vec![format!("-DROOTSERVER={}", rootserver.display())];
-    if platform == Platform::Qemu {
+    if platform != Platform::Vbox {
         if !qemu_disk().exists() {
             disk_image(&qemu_disk(), None)?;
         }
         dump_qemu_dtb()?;
         defs.push(format!("-DQEMU_DTB={}", qemu_dtb().display()));
-    }
-    if platform == Platform::Vbox {
+    } else {
         defs.push(format!(
             "-DKernelCustomDTS={}",
             root.join("kernel/vbox-arm.dts").display()
         ));
+    }
+    if platform != Platform::Qemu {
         defs.push("-DElfloaderImage=efi".into());
     }
     let build = dir.join("boot");
@@ -641,21 +727,36 @@ fn qemu_disk() -> PathBuf {
 /// The machine QEMU emulates, with `machine` added to the `-machine` options. The same
 /// arguments dump the device tree the kernel is built with (ADR-16): the PCIe layout depends on
 /// the accelerator (Hypervisor.framework guests get the low ECAM at 0x3f000000, TCG the high one).
-fn qemu_machine(machine: &str) -> Command {
+fn qemu_machine(disk: &Path, machine: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
     cmd.args(["-machine", &format!("virt,gic-version=3{machine}")])
-        .args(["-m", &format!("{QEMU_MEM_MIB}M"), "-nographic"])
+        .args(["-m", &format!("{}M", QEMU_MIB.load(Ordering::Relaxed))])
+        // the screen, as on VirtualBox (QemuRamFB). No window unless `window` adds
+        // one; tests read the screen with `screendump`.
+        .args(["-device", "ramfb", "-display", "none"])
         .arg("-drive")
-        .arg(format!(
-            "file={},if=none,id=d0,format=raw",
-            qemu_disk().display()
-        ))
+        .arg(format!("file={},if=none,id=d0,format=raw", disk.display()))
         .args(["-device", "nvme,drive=d0,serial=os0,addr=0x2"])
         // user-mode networking like VirtualBox's NAT, with the guest's port 80 at
         // the host's 8080. Slot 6 shares slot 2's INTx line, as the NIC and the disk do on
         // VirtualBox, so the shared-interrupt path runs on both targets (ADR-24).
-        .args(["-netdev", "user,id=n0,hostfwd=tcp::8080-:80"])
-        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"]);
+        // Dumping the DTB needs no port (it must not fail while a VM holds 8080).
+        .arg("-netdev")
+        .arg(if machine.contains("dumpdtb") {
+            "user,id=n0"
+        } else {
+            "user,id=n0,hostfwd=tcp::8080-:80"
+        })
+        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
+        // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
+        .args([
+            "-device",
+            "qemu-xhci,addr=0x3",
+            "-device",
+            "usb-kbd,id=kbd",
+            "-device",
+            "usb-tablet",
+        ]);
     match accel() {
         Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
         None => cmd.args(["-cpu", "cortex-a72"]),
@@ -664,13 +765,119 @@ fn qemu_machine(machine: &str) -> Command {
 }
 
 fn qemu(loader: &Path) -> Command {
-    let mut cmd = qemu_machine("");
+    let mut cmd = qemu_machine(&qemu_disk(), "");
     cmd.args(["-serial", "mon:stdio", "-kernel"]).arg(loader);
+    window(cmd)
+}
+
+/// A window showing the screen (`run`); the last `-display` wins.
+fn window(mut cmd: Command) -> Command {
+    cmd.args(["-display", "cocoa"]);
     cmd
 }
 
+/// The test harness's monitor: a TCP port of its own. On the shared console (`mon:stdio`),
+/// QEMU stops draining the guest's UART while the monitor has the keyboard, and a guest that
+/// prints then waits.
+const QEMU_MONITOR: &str = "127.0.0.1:45454";
+/// QMP: the only way to send absolute pointer motion (the monitor's `mouse_move` is relative).
+const QEMU_QMP: &str = "127.0.0.1:45455";
+
+/// QEMU booting `disk` through UEFI: QEMU's own edk2 build (found in its data directory) runs
+/// `\EFI\BOOT\BOOTAA64.EFI`, as VirtualBox's firmware does. The firmware assigns the PCI BARs.
+fn qemu_efi(disk: &Path) -> Command {
+    let mut cmd = qemu_machine(disk, "");
+    cmd.args(["-bios", "edk2-aarch64-code.fd"]);
+    cmd
+}
+
+fn qemu_test(loader: &Path) -> Command {
+    let mut cmd = qemu_machine(&qemu_disk(), "");
+    cmd.arg("-kernel").arg(loader);
+    cmd
+}
+
+/// The test harness's console, monitor and QMP on a QEMU command.
+fn test_io(mut cmd: Command) -> Command {
+    cmd.args(["-serial", "stdio", "-monitor"])
+        .arg(format!("tcp:{QEMU_MONITOR},server=on,wait=off"))
+        .arg("-qmp")
+        .arg(format!("tcp:{QEMU_QMP},server=on,wait=off"));
+    cmd
+}
+
+/// Sends `events` (QMP `InputEvent`s, a JSON list) to the test QEMU's input devices.
+fn qemu_input(events: &str) -> Result {
+    qmp(&format!(
+        r#"{{"execute":"input-send-event","arguments":{{"events":{events}}}}}"#
+    ))
+}
+
+/// Runs one QMP command on the QEMU being tested.
+fn qmp(command: &str) -> Result {
+    use std::io::BufRead;
+    let qmp = std::net::TcpStream::connect(QEMU_QMP).map_err(|e| format!("QEMU QMP: {e}"))?;
+    qmp.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut lines = std::io::BufReader::new(qmp.try_clone().map_err(|e| e.to_string())?).lines();
+    let mut out = qmp;
+    // Each command answers with a `return` or an `error` line; asynchronous events may come first.
+    let mut call = |cmd: String| -> Result {
+        writeln!(out, "{cmd}").map_err(|e| e.to_string())?;
+        loop {
+            let line = lines
+                .next()
+                .ok_or("QEMU QMP closed")?
+                .map_err(|e| format!("QEMU QMP: {e}"))?;
+            if line.contains("\"error\"") {
+                return Err(format!("QEMU QMP: {line}"));
+            }
+            if line.contains("\"return\"") {
+                return Ok(());
+            }
+        }
+    };
+    call(r#"{"execute":"qmp_capabilities"}"#.into())?;
+    call(command.into())
+}
+
+/// A step that sends QMP input `events` to the test QEMU.
+fn input(events: &'static str) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(move || qemu_input(events))))
+}
+
+/// Runs one command on the monitor of the QEMU being tested.
+fn qemu_monitor(command: &str) -> Result {
+    use std::io::{Read, Write};
+    let mut m =
+        std::net::TcpStream::connect(QEMU_MONITOR).map_err(|e| format!("QEMU monitor: {e}"))?;
+    m.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut seen = Vec::new();
+    let mut prompt = |m: &mut std::net::TcpStream| -> Result {
+        let mut b = [0u8; 256];
+        while !String::from_utf8_lossy(&seen).contains("(qemu)") {
+            let n = m.read(&mut b).map_err(|e| format!("QEMU monitor: {e}"))?;
+            if n == 0 {
+                return Err("QEMU monitor closed".into());
+            }
+            seen.extend_from_slice(&b[..n]);
+        }
+        seen.clear();
+        Ok(())
+    };
+    prompt(&mut m)?;
+    writeln!(m, "{command}").map_err(|e| e.to_string())?;
+    prompt(&mut m)
+}
+
+/// A step that runs `command` on the test QEMU's monitor.
+fn monitor(command: &'static str) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(move || qemu_monitor(command))))
+}
+
 fn qemu_dtb() -> PathBuf {
-    root().join("target/qemu/qemu.dtb")
+    root().join(format!("target/qemu{}/qemu.dtb", mem_suffix()))
 }
 
 /// Dumps the device tree of the machine `qemu()` runs; rewritten only when it changed, since a
@@ -679,7 +886,7 @@ fn dump_qemu_dtb() -> Result {
     let dtb = qemu_dtb();
     let fresh = dtb.with_extension("dtb.new");
     let _ = fs::create_dir_all(dtb.parent().unwrap());
-    sh(qemu_machine(&format!(",dumpdtb={}", fresh.display())).stdout(Stdio::null()))?;
+    sh(qemu_machine(&qemu_disk(), &format!(",dumpdtb={}", fresh.display())).stdout(Stdio::null()))?;
     let new = fs::read(&fresh).map_err(|e| format!("{}: {e}", fresh.display()))?;
     if fs::read(&dtb).ok().as_ref() != Some(&new) {
         fs::write(&dtb, new).map_err(|e| e.to_string())?;
@@ -701,32 +908,37 @@ fn host_server() -> Result {
     let listener = std::net::TcpListener::bind("127.0.0.1:18081")
         .map_err(|e| format!("test HTTP server on port 18081: {e}"))?;
     std::thread::spawn(move || {
+        // A thread per connection, and a read limit: one client that never sends its request
+        // must not stall the others.
         for mut conn in listener.incoming().flatten() {
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head);
-            let n: usize = head
-                .split_whitespace()
-                .nth(1)
-                .and_then(|p| p.strip_prefix("/bytes/"))
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-            let _ = write!(
-                conn,
-                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
-            );
-            let block = vec![b'x'; 64 << 10];
-            let mut left = n;
-            while left > 0 {
-                let k = left.min(block.len());
-                if conn.write_all(&block[..k]).is_err() {
-                    break;
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
                 }
-                left -= k;
-            }
+                let head = String::from_utf8_lossy(&head);
+                let n: usize = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|p| p.strip_prefix("/bytes/"))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+                );
+                let block = vec![b'x'; 64 << 10];
+                let mut left = n;
+                while left > 0 {
+                    let k = left.min(block.len());
+                    if conn.write_all(&block[..k]).is_err() {
+                        break;
+                    }
+                    left -= k;
+                }
+            });
         }
     });
     let _ = STARTED.set(());
@@ -752,6 +964,11 @@ fn m1(platform: Platform) -> Result {
         Step::Off,
     ];
     match platform {
+        Platform::QemuEfi => {
+            let disk = image(platform, false, false)?;
+            boot_with("m1-first-boot", qemu_efi(&disk), &first)?;
+            boot_with("m1-second-boot", qemu_efi(&disk), &second)?;
+        }
         Platform::Qemu => {
             let loader = build(Platform::Qemu, false, false)?;
             disk_image(&qemu_disk(), None)?;
@@ -839,6 +1056,568 @@ fn m1_first_boot() -> Vec<Step<'static>> {
     ]
 }
 
+/// The target a test drives (its USB keyboard and tablet through the host).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Qemu,
+    Vbox,
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Target::Qemu => "qemu",
+            Target::Vbox => "vbox",
+        }
+    }
+}
+
+fn leak(f: impl Fn() -> Result + 'static) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(f)))
+}
+
+fn pause(ms: u64) -> Step<'static> {
+    leak(move || {
+        thread::sleep(Duration::from_millis(ms));
+        Ok(())
+    })
+}
+
+/// QEMU's absolute pointer at screen pixel (x, y) of the 1920 x 1080 screen.
+fn qemu_at(x: u32, y: u32) -> String {
+    format!(
+        r#"[{{"type":"abs","data":{{"axis":"x","value":{}}}}},{{"type":"abs","data":{{"axis":"y","value":{}}}}}]"#,
+        (x * 32767).div_ceil(1919),
+        (y * 32767).div_ceil(1079)
+    )
+}
+
+fn qemu_button(down: bool) -> String {
+    format!(r#"[{{"type":"btn","data":{{"down":{down},"button":"left"}}}}]"#)
+}
+
+/// A left click at screen pixel (x, y).
+fn click(t: Target, x: u32, y: u32) -> Step<'static> {
+    leak(move || {
+        match t {
+            Target::Qemu => {
+                qemu_input(&qemu_at(x, y))?;
+                qemu_input(&qemu_button(true))?;
+                qemu_input(&qemu_button(false))?;
+            }
+            Target::Vbox => {
+                let (x, y) = (x as i32, y as i32);
+                vbox_mouse(x, y, 0, 0)?;
+                vbox_mouse(x, y, 0, 1)?;
+                vbox_mouse(x, y, 0, 0)?;
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+}
+
+/// A left drag through `points` (screen pixels).
+fn drag(t: Target, points: &'static [(u32, u32)]) -> Step<'static> {
+    leak(move || {
+        let (x0, y0) = points[0];
+        match t {
+            Target::Qemu => {
+                qemu_input(&qemu_at(x0, y0))?;
+                qemu_input(&qemu_button(true))?;
+                for &(x, y) in &points[1..] {
+                    qemu_input(&qemu_at(x, y))?;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                qemu_input(&qemu_button(false))?;
+            }
+            Target::Vbox => {
+                vbox_mouse(x0 as i32, y0 as i32, 0, 1)?;
+                for &(x, y) in &points[1..] {
+                    vbox_mouse(x as i32, y as i32, 0, 1)?;
+                }
+                let &(x, y) = points.last().unwrap();
+                vbox_mouse(x as i32, y as i32, 0, 0)?;
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+}
+
+/// QEMU key codes for one character of a test's typing.
+fn qcodes(c: char) -> Vec<String> {
+    let shifted = |k: &str| vec!["shift".into(), k.into()];
+    match c {
+        ' ' => vec!["spc".into()],
+        '\n' => vec!["ret".into()],
+        '-' => vec!["minus".into()],
+        '.' => vec!["dot".into()],
+        '/' => vec!["slash".into()],
+        '>' => shifted("dot"),
+        '|' => shifted("backslash"),
+        c if c.is_ascii_uppercase() => shifted(&c.to_ascii_lowercase().to_string()),
+        c => vec![c.to_string()],
+    }
+}
+
+/// Types `text` on the USB keyboard ('\n' is Enter).
+fn type_text(t: Target, text: &'static str) -> Step<'static> {
+    leak(move || {
+        match t {
+            Target::Qemu => {
+                for c in text.chars() {
+                    let keys: Vec<String> = qcodes(c)
+                        .iter()
+                        .map(|k| format!(r#"{{"type":"qcode","data":"{k}"}}"#))
+                        .collect();
+                    qmp(&format!(
+                        r#"{{"execute":"send-key","arguments":{{"keys":[{}]}}}}"#,
+                        keys.join(",")
+                    ))?;
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }
+            Target::Vbox => {
+                for (k, part) in text.split('\n').enumerate() {
+                    if k > 0 {
+                        vbox(&["controlvm", VM, "keyboardputscancode", "1c", "9c"])?;
+                    }
+                    if !part.is_empty() {
+                        vbox(&["controlvm", VM, "keyboardputstring", part])?;
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+}
+
+/// A key on the USB keyboard: "end" or "up".
+fn key(t: Target, name: &'static str) -> Step<'static> {
+    leak(move || {
+        match t {
+            Target::Qemu => qmp(&format!(
+                r#"{{"execute":"send-key","arguments":{{"keys":[{{"type":"qcode","data":"{name}"}}]}}}}"#
+            ))?,
+            Target::Vbox => {
+                let codes: &[&str] = match name {
+                    "end" => &["e0", "4f", "e0", "cf"],
+                    _ => &["e0", "48", "e0", "c8"],
+                };
+                let mut args = vec!["controlvm", VM, "keyboardputscancode"];
+                args.extend_from_slice(codes);
+                vbox(&args)?
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+}
+
+/// Ctrl+S on the USB keyboard.
+fn ctrl_s(t: Target) -> Step<'static> {
+    leak(move || {
+        match t {
+            Target::Qemu => qmp(
+                r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ctrl"},{"type":"qcode","data":"s"}]}}"#,
+            )?,
+            Target::Vbox => vbox(&[
+                "controlvm",
+                VM,
+                "keyboardputscancode",
+                "1d",
+                "1f",
+                "9f",
+                "9d",
+            ])?,
+        }
+        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+}
+
+/// Opens menu entry `i` of the desktop (`/etc/apps`: Terminal, Text Editor, File Manager,
+/// System Info, Paint): the menu button, then the entry (30 px rows above the taskbar).
+fn open_app(t: Target, i: u32) -> Vec<Step<'static>> {
+    vec![click(t, 60, 1063), click(t, 100, 905 + 30 * i), pause(700)]
+}
+
+/// The serial shell shows what a file holds.
+fn check_file(path: &'static str, want: &'static str) -> Vec<Step<'static>> {
+    let cmd: &'static str = Box::leak(format!("cat {path}\r").into_boxed_str());
+    vec![Step::Send(cmd), Step::Expect(want), Step::Expect("> ")]
+}
+
+/// it on QEMU: typing on the USB keyboard into a Terminal window (key repeat,
+/// unplugging), the tablet through QMP; then the desktop (`desktop_steps`).
+fn qemu_usb_steps() -> Vec<Step<'static>> {
+    let t = Target::Qemu;
+    let mut steps = open_app(t, 0);
+    steps.push(type_text(t, "id > /tmp/k1\n"));
+    steps.extend(check_file("/tmp/k1", "uid=0(root)"));
+    // Held 800 ms: the first repeat after 500 ms, then 30 a second.
+    steps.extend([
+        type_text(t, "echo Usb-"),
+        leak(|| qmp(r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"a"}],"hold-time":800}}"#)),
+        // The key is still held: type on once it is up.
+        pause(1200),
+        type_text(t, " > /tmp/k2\n"),
+    ]);
+    steps.extend(check_file("/tmp/k2", "Usb-aaaaa"));
+    // unplug the keyboard and plug it back; it works again.
+    steps.extend([
+        monitor("device_del kbd"),
+        Step::Expect("ui: USB device on port 5 unplugged"),
+        monitor("device_add usb-kbd,id=kbd"),
+        Step::Expect("ui: USB keyboard on port"),
+        Step::Expect("every 8 ms)"),
+        type_text(t, "id > /tmp/k3\n"),
+    ]);
+    steps.extend(check_file("/tmp/k3", "uid=0(root)"));
+    // Absolute motion through QMP (0..32767 per axis), scaled by `ui` to the 1920 x 1080
+    // screen: 16384 -> 959, 8192 -> 269. Then a click and a scroll at the same place.
+    steps.extend([
+        Step::Send("input-demo 4\r"),
+        Step::Expect("input-demo: move the mouse"),
+        input(r#"[{"type":"abs","data":{"axis":"x","value":16384}},{"type":"abs","data":{"axis":"y","value":8192}}]"#),
+        Step::Expect("mouse x=959 y=269 buttons=0 wheel=0"),
+        monitor("mouse_button 1"),
+        monitor("mouse_button 0"),
+        Step::Expect("x=959 y=269 buttons=1"),
+        Step::Expect("x=959 y=269 buttons=0"),
+        input(r#"[{"type":"btn","data":{"down":true,"button":"wheel-up"}},{"type":"btn","data":{"down":false,"button":"wheel-up"}}]"#),
+        Step::Expect("x=959 y=269 buttons=0 wheel=1"),
+        Step::Expect("> "),
+    ]);
+    let at = |x: u32, y: u32| -> &'static str { Box::leak(qemu_at(x, y).into_boxed_str()) };
+    let stroke = vec![
+        input(at(760, 440)),
+        input(r#"[{"type":"btn","data":{"down":true,"button":"left"}}]"#),
+        input(at(860, 490)),
+        input(at(960, 590)),
+        input(at(1160, 640)),
+        input(r#"[{"type":"btn","data":{"down":false,"button":"left"}}]"#),
+    ];
+    steps.extend(desktop_steps(t, stroke));
+    steps
+}
+
+/// earlier on either target, logged in as root with a Terminal window open:
+/// the screen with `paint-demo` (drawn on with `stroke`, (760, 440) to (1160, 640)); the
+/// Text Editor saving a file; File Manager and System Info opened (RAM measured with the
+/// four windows); a program that ignores closing ended from its window; logging out and
+/// in again. Screens are compared with `tests/screens`.
+fn desktop_steps(t: Target, stroke: Vec<Step<'static>>) -> Vec<Step<'static>> {
+    let p = t.name();
+    let mut steps = vec![
+        screen(p, "terminal"),
+        Step::Send("paint-demo\r"),
+        Step::Expect("paint-demo: ready (600 x 400)"),
+    ];
+    steps.extend(stroke);
+    steps.extend([
+        Step::Expect("paint-demo: stroke of"),
+        screen(p, "paint"),
+        Step::Send("\x03"),
+        Step::Expect("> "),
+    ]);
+    // write and save a file in the Text Editor (Ctrl+S asks for its name).
+    steps.extend(open_app(t, 1));
+    steps.extend([
+        type_text(t, "xin chao seOS\n"),
+        ctrl_s(t),
+        type_text(t, "ghichu.txt\n"),
+    ]);
+    steps.extend(check_file("/root/ghichu.txt", "xin chao seOS"));
+    steps.extend(open_app(t, 2));
+    steps.push(screen(p, "files"));
+    // The the demo: `hang` never reads its events (fourth window, at (200, 168)); System
+    // Info (fifth, at (240, 204)) ends it: the last row but one (rows by pid; System Info is
+    // the newest), then its button.
+    // README budget: Terminal, Editor and File Manager open, ≤ 64 MB used. (Before `hang`,
+    // which keeps the serial shell waiting.)
+    steps.extend([
+        Step::Send("echo DESKTOP_RAM; free\r"),
+        Step::Expect("DESKTOP_RAM"),
+        Step::Expect(" KiB"),
+        Step::Expect("> "),
+        Step::Send("hang\r"),
+        pause(1000),
+    ]);
+    steps.extend(open_app(t, 3));
+    // With 5 windows, dragging one draws at 60 frames a second or better (`window_move_us`,
+    // checked by `check_window_moves`): System Info around the screen and back.
+    const AROUND: &[(u32, u32)] = &[
+        (500, 190),
+        (700, 300),
+        (900, 450),
+        (1100, 600),
+        (800, 400),
+        (500, 190),
+    ];
+    steps.extend([
+        drag(t, AROUND),
+        key(t, "end"),
+        key(t, "up"),
+        click(t, 868, 717),
+        Step::Expect("> "),
+    ]);
+    // a program that ignores closing: × asks, 3 s later × ends it. Placed like
+    // System Info (four windows before it), its × is at (525, 190).
+    steps.extend([
+        Step::Send("hang\r"),
+        pause(1000),
+        click(t, 525, 190),
+        pause(3500),
+        click(t, 525, 190),
+        Step::Expect("> "),
+    ]);
+    // log out from the taskbar; everything of the session ends; log in again.
+    steps.extend([
+        click(t, 1870, 1063),
+        click(t, 1750, 965),
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+    ]);
+    steps
+}
+
+/// every step of the window drags in the log drew within a 60 fps frame.
+fn check_window_moves(out: &str) -> Result {
+    let moves: Vec<u64> = metrics(out)
+        .into_iter()
+        .filter(|(k, _)| k == "window_move_us")
+        .map(|(_, v)| v)
+        .collect();
+    let worst = *moves.iter().max().ok_or("no window_move_us in the log")?;
+    println!(
+        "METRIC window_move_max_us={worst} ({} moves, budget 16666)",
+        moves.len()
+    );
+    if worst > 16_666 {
+        return Err(format!(
+            "moving a window took {worst} us: under 60 frames a second"
+        ));
+    }
+    Ok(())
+}
+
+/// README budget: RAM used with Terminal, Editor and File Manager open, at most 64 MB.
+fn check_desktop_ram(out: &str) -> Result {
+    let bytes = desktop_ram(out).ok_or("no DESKTOP_RAM measurement in the log")?;
+    println!("METRIC desktop_ram_bytes={bytes} (budget 64 MiB)");
+    if bytes > 64 << 20 {
+        return Err(format!(
+            "{} KiB used with the desktop: over 64 MiB",
+            bytes >> 10
+        ));
+    }
+    Ok(())
+}
+
+/// The RAM used with the desktop's windows open (`DESKTOP_RAM`, then `free`), in bytes.
+fn desktop_ram(out: &str) -> Option<u64> {
+    free_after(out, "DESKTOP_RAM").map(|(used, _)| used << 10)
+}
+
+/// `free`'s used and free KiB after the line `mark` (printed by `echo mark; free`).
+fn free_after(out: &str, mark: &str) -> Option<(u64, u64)> {
+    let after = &out[out
+        .find(&format!("{mark}\r\n"))
+        .or_else(|| out.find(&format!("{mark}\n")))?..];
+    let line = after.lines().find(|l| l.contains("KiB"))?;
+    let n: Vec<u64> = line
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    Some((*n.get(1)?, *n.get(2)?))
+}
+
+/// it on VirtualBox: typing into a Terminal window through the VM's USB keyboard
+/// (`VBoxManage`), the tablet through VirtualBox's own mouse API; then the desktop.
+fn vbox_usb_steps() -> Vec<Step<'static>> {
+    let t = Target::Vbox;
+    let mut steps = open_app(t, 0);
+    steps.push(type_text(t, "id > /tmp/k1\n"));
+    steps.extend(check_file("/tmp/k1", "uid=0(root)"));
+    // In pixels of the 1920 x 1080 screen (both scalings round down: 319, 239).
+    steps.extend([
+        Step::Send("input-demo 4\r"),
+        Step::Expect("input-demo: move the mouse"),
+        pointer(320, 240, 0, 0),
+        Step::Expect("x=319 y=239 buttons=0 wheel=0"),
+        pointer(320, 240, 0, 1),
+        Step::Expect("x=319 y=239 buttons=1"),
+        pointer(320, 240, 0, 0),
+        Step::Expect("x=319 y=239 buttons=0"),
+        pointer(320, 240, -1, 0),
+        Step::Expect("x=319 y=239 buttons=0 wheel=1"),
+        Step::Expect("> "),
+    ]);
+    let stroke = vec![
+        pointer(760, 440, 0, 0),
+        pointer(760, 440, 0, 1),
+        pointer(860, 490, 0, 1),
+        pointer(960, 590, 0, 1),
+        pointer(1160, 640, 0, 1),
+        pointer(1160, 640, 0, 0),
+    ];
+    steps.extend(desktop_steps(t, stroke));
+    steps
+}
+
+/// A step that sends one VirtualBox pointer event (`vbox_mouse`).
+fn pointer(x: i32, y: i32, dz: i32, buttons: u32) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(move || vbox_mouse(x, y, dz, buttons))))
+}
+
+/// Sends one absolute pointer event to the running VM. `VBoxManage` has no mouse command, so
+/// this goes through the Python API that ships inside VirtualBox (`IMouse`): no new host tool.
+/// `x`, `y` are pixels of the VM's screen; `dz` > 0 turns the wheel towards the user.
+fn vbox_mouse(x: i32, y: i32, dz: i32, buttons: u32) -> Result {
+    // No console: the VM already powered off (a press on "Tắt máy" ends it before the release).
+    vbox_python(&format!(
+        "if s.console: s.console.mouse.putMouseEventAbsolute({x}, {y}, {dz}, 0, {buttons})"
+    ))
+}
+
+/// Runs `code` (with the VM's session in `s`, the manager in `m`) through the Python API that
+/// ships inside VirtualBox: no new host tool.
+fn vbox_python(code: &str) -> Result {
+    // shortcut: VirtualBox's macOS install path; read it from `VBoxManage` if Linux hosts come.
+    let app = "/Applications/VirtualBox.app/Contents/MacOS";
+    let code = code.replace('\n', "\n    ");
+    let script = format!(
+        "from vboxapi import VirtualBoxManager\n\
+         m = VirtualBoxManager(None, None)\n\
+         s = m.getSessionObject()\n\
+         m.getVirtualBox().findMachine('{VM}').lockMachine(s, m.constants.LockType_Shared)\n\
+         try:\n    {code}\n\
+         finally:\n    s.unlockMachine()\n"
+    );
+    sh(Command::new(root().join(".venv/bin/python3"))
+        .args(["-c", &script])
+        .env("VBOX_INSTALL_PATH", app)
+        .env("VBOX_PROGRAM_PATH", format!("{app}/"))
+        .env("VBOX_SDK_PATH", format!("{app}/sdk/"))
+        .env(
+            "PYTHONPATH",
+            format!("{app}/sdk/installer/python/vboxapi/src:{app}/sdk/bindings/xpcom/python:{app}"),
+        ))
+}
+
+/// The VM's screen as a binary PPM file (VirtualBox's own screenshot of the ramfb).
+fn vbox_screenshot(path: &Path) -> Result {
+    vbox_python(&format!(
+        "d = s.console.display\n\
+         w, h, _, _, _, _ = d.getScreenResolution(0)\n\
+         px = bytes(d.takeScreenShotToArray(0, w, h, m.constants.BitmapFormat_BGR0))\n\
+         rgb = bytearray(w * h * 3)\n\
+         rgb[0::3], rgb[1::3], rgb[2::3] = px[2::4], px[1::4], px[0::4]\n\
+         open('{}', 'wb').write(b'P6\\n%d %d\\n255\\n' % (w, h) + rgb)",
+        path.display()
+    ))
+}
+
+/// Share of pixels that may differ from the reference screen (the pointer is 0.02 %).
+const SCREEN_TOLERANCE: f64 = 0.001;
+
+/// A step comparing the screen with `tests/screens/<platform>-<name>.ppm.gz`.
+/// `SEOS_BLESS=1` writes the reference from this run instead.
+fn screen(platform: &'static str, name: &'static str) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(move || check_screen(platform, name))))
+}
+
+fn check_screen(platform: &str, name: &str) -> Result {
+    // The guest draws just after printing what the test waited for.
+    std::thread::sleep(Duration::from_millis(300));
+    fs::create_dir_all(log_dir()).map_err(|e| e.to_string())?;
+    let shot = log_dir().join(format!("{platform}-{name}.ppm"));
+    if platform == "vbox" {
+        vbox_screenshot(&shot)?;
+    } else {
+        qmp(&format!(
+            r#"{{"execute":"screendump","arguments":{{"filename":"{}","format":"ppm"}}}}"#,
+            shot.display()
+        ))?;
+    }
+    let reference = root()
+        .join("tests/screens")
+        .join(format!("{platform}-{name}.ppm.gz"));
+    if env::var_os("SEOS_BLESS").is_some() {
+        fs::create_dir_all(reference.parent().unwrap()).map_err(|e| e.to_string())?;
+        let gz = Command::new("gzip").args(["-9", "-c"]).arg(&shot).output();
+        let gz = gz.map_err(|e| format!("gzip: {e}"))?.stdout;
+        fs::write(&reference, gz).map_err(|e| e.to_string())?;
+        println!(
+            "screen {name}: reference written to {}",
+            reference.display()
+        );
+        return Ok(());
+    }
+    let want = Command::new("gzip").arg("-dc").arg(&reference).output();
+    let want = match want {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => {
+            return Err(format!(
+                "no reference screen {}: look at {} and run again with SEOS_BLESS=1",
+                reference.display(),
+                shot.display()
+            ));
+        }
+    };
+    let got = fs::read(&shot).map_err(|e| format!("{}: {e}", shot.display()))?;
+    let (diff, total) = ppm_diff(&want, &got)?;
+    println!("screen {name}: {diff} of {total} pixels differ from the reference");
+    if diff as f64 > total as f64 * SCREEN_TOLERANCE {
+        return Err(format!(
+            "screen {name}: {diff} pixels differ from {} (see {})",
+            reference.display(),
+            shot.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Pixels that differ (any channel by more than 32) between two binary PPM images of the same
+/// size, and the pixel count.
+fn ppm_diff(a: &[u8], b: &[u8]) -> Result<(usize, usize)> {
+    fn parse(p: &[u8]) -> Option<(usize, usize, &[u8])> {
+        let mut fields = Vec::new();
+        let mut i = 0;
+        while fields.len() < 4 {
+            while p.get(i)?.is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while !p.get(i)?.is_ascii_whitespace() {
+                i += 1;
+            }
+            fields.push(std::str::from_utf8(&p[start..i]).ok()?);
+        }
+        let (w, h) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+        let px = p.get(i + 1..i + 1 + w * h * 3)?;
+        (fields[0] == "P6" && fields[3] == "255").then_some((w, h, px))
+    }
+    let (Some((wa, ha, pa)), Some((wb, hb, pb))) = (parse(a), parse(b)) else {
+        return Err("not a binary PPM image".into());
+    };
+    if (wa, ha) != (wb, hb) {
+        return Err(format!("screen is {wb} x {hb}, the reference {wa} x {ha}"));
+    }
+    let diff = pa
+        .chunks(3)
+        .zip(pb.chunks(3))
+        .filter(|(x, y)| x.iter().zip(y.iter()).any(|(c, d)| c.abs_diff(*d) > 32))
+        .count();
+    Ok((diff, wa * ha))
+}
+
 fn httpd_check() -> Result {
     host_get("Hello from seOS")
 }
@@ -864,7 +1643,12 @@ fn host_get(want: &str) -> Result {
 }
 
 fn boot(log: &str, loader: &Path, steps: &[Step]) -> Result<String> {
-    let mut child = qemu(loader)
+    boot_with(log, qemu_test(loader), steps)
+}
+
+/// Runs `steps` on the console of the QEMU `cmd` starts (with the test harness's I/O added).
+fn boot_with(log: &str, cmd: Command, steps: &[Step]) -> Result<String> {
+    let mut child = test_io(cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -898,7 +1682,7 @@ fn drive(
             }
         }
     });
-    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(SESSION_SECS.load(Ordering::Relaxed));
     let (mut out, mut cursor) = (String::new(), 0);
     // Bytes of a UTF-8 character cut between two reads, kept for the next one.
     let mut partial: Vec<u8> = Vec::new();
@@ -947,6 +1731,13 @@ fn drive(
                     cursor += pos + want.len();
                     break;
                 }
+                // Only new text can hold a match from now on: keep the search linear when a
+                // program floods the console (the `ui` fuzzer).
+                let mut from = out.len().saturating_sub(want.len()).max(cursor);
+                while !out.is_char_boundary(from) {
+                    from -= 1;
+                }
+                cursor = from;
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     result = Err(format!("timed out waiting for {want:?}"));
@@ -1007,8 +1798,8 @@ fn typed_input() -> String {
 
 /// The boot test and the demo, driven through the shell with console input (the same
 /// on QEMU and VirtualBox). Ends by powering the machine off from the shell.
-fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
-    vec![
+fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step<'a>> {
+    let mut steps = vec![
         Step::Expect("Hello from Rust root task"),
         Step::Expect("RESOURCE SELFTEST: PASS"),
         Step::Expect("NVME SELFTEST: PASS"),
@@ -1271,6 +2062,7 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Expect(" GET / 200"),
         Step::Send("\x03"),
         Step::Expect("> "),
+        Step::Send("USB_STEPS"),
         Step::Send("logs | grep nobody; logs | grep sudo:\r"),
         Step::Expect("login: failed for \"nobody\""),
         Step::Expect("sudo: alice runs whoami"),
@@ -1294,7 +2086,14 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str) -> Vec<Step<'a>> {
         Step::Send("shutdown\r"),
         Step::Expect("Powering off."),
         Step::Off,
-    ]
+    ];
+    // the USB keyboard and tablet, as each target can drive them.
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("USB_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, usb);
+    steps
 }
 
 /// Boots to the prompt, presses the power button, and waits for the machine to power off.
@@ -1315,7 +2114,8 @@ fn with_tail(e: String, out: &str) -> String {
 
 fn metrics(out: &str) -> Vec<(String, u64)> {
     out.lines()
-        .filter_map(|l| l.trim().strip_prefix("METRIC ")?.split_once('='))
+        // `ui` prints its own lines straight to the UART, maybe after a prompt.
+        .filter_map(|l| l.split_once("METRIC ")?.1.split_once('='))
         .filter_map(|(k, v)| Some((k.to_owned(), v.trim().parse().ok()?)))
         .collect()
 }
@@ -1326,10 +2126,16 @@ fn test(verbose: bool) -> Result {
     disk_image(&qemu_disk(), None)?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
-    let out = boot("demo", &loader, &demo_steps(&typed, &junk))?;
+    let out = boot(
+        "demo",
+        &loader,
+        &demo_steps(&typed, &junk, qemu_usb_steps()),
+    )?;
     if verbose {
         print!("{out}");
     }
+    check_desktop_ram(&out)?;
+    check_window_moves(&out)?;
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The file written in the demo is on the disk, and the host's fsck finds no error.
     let note = host_check(&qemu_disk(), "/docs/note.txt")?;
@@ -1338,10 +2144,8 @@ fn test(verbose: bool) -> Result {
     }
     println!("disk check on the host: PASS (e2fsck clean, /docs/note.txt read back)");
 
-    // QEMU's monitor shares the console (`mon:stdio`): Ctrl+A c switches to it.
-    let press = || Ok(());
-    let mut steps = power_button_steps(&press);
-    steps[2] = Step::Send("\x01csystem_powerdown\r");
+    let press = || qemu_monitor("system_powerdown");
+    let steps = power_button_steps(&press);
     boot("power-button", &loader, &steps)?;
     println!("power button test: PASS");
 
@@ -1360,6 +2164,20 @@ fn test(verbose: bool) -> Result {
         ],
     )?;
     println!("panic test: PASS");
+
+    // The VirtualBox boot path on QEMU: edk2 starts the EFI elfloader from the GPT disk, and the
+    // system comes up with the BARs the firmware assigned.
+    let disk = image(Platform::QemuEfi, false, false)?;
+    boot_with(
+        "uefi",
+        qemu_efi(&disk),
+        &[
+            Step::Expect("UEFI firmware"),
+            Step::Expect("ELF-loader started"),
+            Step::Expect("seOS login: "),
+        ],
+    )?;
+    println!("UEFI boot test: PASS");
     Ok(())
 }
 
@@ -1392,11 +2210,19 @@ fn budget(save: bool) -> Result {
             .map(|m| m.len())
             .map_err(|e| format!("{}: {e}", p.display()))
     };
+    // The root task embeds the servers (and, in this self-test build, `demo`).
+    let embedded: u64 = ["ui", "fs", "devices", "demo"]
+        .iter()
+        .map(|a| size(&app_elf(a)))
+        .sum::<Result<u64>>()?;
     let values = [
         (
             "init_bytes",
-            size(&root().join("target/qemu/rootserver.elf"))?,
+            size(&root().join("target/qemu/rootserver.elf"))?.saturating_sub(embedded),
         ),
+        ("ui_bytes", size(&app_elf("ui"))?),
+        ("fs_bytes", size(&app_elf("fs"))?),
+        ("devices_bytes", size(&app_elf("devices"))?),
         // The elfloader image carries kernel, DTB and init.
         ("image_bytes", size(&loader)?),
         (
@@ -1602,7 +2428,7 @@ fn bench(runs: usize, save: bool) -> Result {
             &format!("bench-{i:02}"),
             &loader,
             &[
-                Step::Expect("METRIC prompt_us="),
+                vec![Step::Expect("METRIC prompt_us="),
                 Step::Expect("login: "),
                 Step::Send("root\r"),
                 Step::Expect("Password: "),
@@ -1619,7 +2445,20 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
-            ],
+                input(
+                    r#"[{"type":"abs","data":{"axis":"x","value":9000}},{"type":"abs","data":{"axis":"y","value":9000}}]"#,
+                ),
+                Step::Expect("METRIC usb_pointer_to_screen_us="),
+                Step::Expect("\n")],
+                // Keys go to the window with the focus: a Terminal shows them.
+                open_app(Target::Qemu, 0),
+                vec![monitor("sendkey x"),
+                Step::Expect("METRIC usb_key_to_screen_us="),
+                Step::Expect("\n")],
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
         )?;
         let mut m = metrics(&out);
         let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
@@ -1787,11 +2626,28 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         b"# Block cache size of fs, in KiB (at most 2024).\ncache_kib=2048\n",
     )?;
     write(
+        "etc/ui",
+        b"# Screen size in pixels (at least 640 x 480), applied at the next login screen.\n# Above 1920 x 1080, raise ui's memory in /etc/services: the framebuffer takes\n# width x height x 4 bytes, rounded up to a power of two (8 MiB here).\nwidth = 1920\nheight = 1080\n",
+    )?;
+    write(
+        "etc/apps",
+        "# The desktop's application menu, one per line: name | command | icon.\n\
+         Terminal | terminal | ▣\n\
+         Text Editor | editor | ▤\n\
+         File Manager | files | ▦\n\
+         System Info | sysinfo | ◉\n\
+         Paint | paint-demo | ◆\n"
+            .as_bytes(),
+    )?;
+    write(
         "etc/shrc",
         b"# Run by the shell when it starts, one command per line.\nexport EDITOR=edit\n",
     )?;
     install_programs(&tree)?;
     install_accounts(&tree)?;
+    if reproducible() {
+        set_times(&tree)?;
+    }
     let part = dir.join("system.img");
     let _ = fs::remove_file(&part);
     let kib = (sys_last + 1 - sys_first) / 2; // 512-byte sectors
@@ -1807,8 +2663,18 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
             "-L",
             "seOS",
             "-F",
-            "-d",
         ])
+        .args(if reproducible() {
+            vec![
+                "-U",
+                "5e05e050-0000-4000-8000-000000000001",
+                "-E",
+                "hash_seed=5e05e050-0000-4000-8000-000000000002",
+            ]
+        } else {
+            vec![]
+        })
+        .arg("-d")
         .arg(&tree)
         .arg(&part)
         .arg(format!("{kib}k")))?;
@@ -1825,7 +2691,8 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     mtools(
         "mformat",
         &[
-            "-F", "-v", "SEL4", "-T", &size, "-H", &hidden, "-h", "1", "-s", "63", "::",
+            "-F", "-v", "SEL4", "-N", "5E05E050", "-T", &size, "-H", &hidden, "-h", "1", "-s",
+            "63", "::",
         ],
     )?;
     if let Some(efi) = efi {
@@ -1840,7 +2707,28 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
 
 /// Demo commands installed as `#!/bin/demo` stubs (the others are self-test programs).
 const DEMO_COMMANDS: &[&str] = &[
-    "hello", "exit", "counter", "spin", "crash", "greet", "typing", "parent", "wx", "hog",
+    "hello",
+    "exit",
+    "counter",
+    "spin",
+    "crash",
+    "greet",
+    "typing",
+    "parent",
+    "wx",
+    "hog",
+    "input-demo",
+];
+/// Graphical programs installed as `#!/bin/desk` stubs.
+const DESK_COMMANDS: &[&str] = &[
+    "session",
+    "terminal",
+    "files",
+    "editor",
+    "sysinfo",
+    "paint-demo",
+    "hello-window",
+    "hang",
 ];
 /// Measurement commands installed as `#!/bin/bench` stubs.
 const BENCH_COMMANDS: &[&str] = &[
@@ -1851,6 +2739,9 @@ const BENCH_COMMANDS: &[&str] = &[
     "netcrash",
     "pipebench",
     "sectest",
+    "stress",
+    "fuzz",
+    "soak",
 ];
 
 /// `/bin`: `core` and a `#!/bin/core` stub per command of apps/coreutils/commands.txt,
@@ -1864,6 +2755,7 @@ fn install_programs(tree: &Path) -> Result {
     copy("coreutils", "bin/core")?;
     copy("shell", "bin/shell")?;
     copy("demo", "bin/demo")?;
+    copy("desk", "bin/desk")?;
     copy("bench", "bin/bench")?;
     copy("sample", "home/sample")?;
     copy("login", "bin/login")?;
@@ -1881,6 +2773,7 @@ fn install_programs(tree: &Path) -> Result {
         .iter()
         .map(|&n| (n, "demo"))
         .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")))
+        .chain(DESK_COMMANDS.iter().map(|&n| (n, "desk")))
         .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")));
     for (name, target) in core.chain(others) {
         fs::write(tree.join("bin").join(name), format!("#!/bin/{target}\n"))
@@ -1906,7 +2799,13 @@ fn install_accounts(tree: &Path) -> Result {
     let mut urandom = fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
     for &(name, uid, gid, home, password) in ACCOUNTS {
         let mut salt = [0u8; 16];
-        urandom.read_exact(&mut salt).map_err(|e| e.to_string())?;
+        if reproducible() {
+            // Release: the same salts every build. These passwords must be changed at the first
+            // login anyway (`change`), and every copy of the OVA has the same ones.
+            fixed_bytes(&format!("salt {name}"), &mut salt);
+        } else {
+            urandom.read_exact(&mut salt).map_err(|e| e.to_string())?;
+        }
         let params = argon2::Params::new(8192, 3, 1, Some(32)).map_err(|e| e.to_string())?;
         let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut out = [0u8; 32];
@@ -1932,7 +2831,11 @@ fn install_accounts(tree: &Path) -> Result {
     }
     // The first boot's seed (devices mixes it with its own entropy; fs replaces it every boot).
     let mut seed = [0u8; 32];
-    urandom.read_exact(&mut seed).map_err(|e| e.to_string())?;
+    if reproducible() {
+        fixed_bytes("random seed", &mut seed);
+    } else {
+        urandom.read_exact(&mut seed).map_err(|e| e.to_string())?;
+    }
     fs::write(tree.join("var/lib/random-seed"), seed).map_err(|e| e.to_string())?;
     // M1 step 8: a private file of bob's that alice tries to read.
     fs::write(tree.join("home/bob/notes.txt"), "bob's private notes\n")
@@ -2026,9 +2929,294 @@ fn host_check(disk: &Path, path: &str) -> Result<String> {
 }
 
 /// VirtualBox boot disk: the disk image with the EFI loader built for VirtualBox's DTS.
-fn image(release: bool, selftest: bool) -> Result<PathBuf> {
-    let loader = build(Platform::Vbox, release, selftest)?;
-    let dir = root().join("target/vbox");
+/// The boot disk of an EFI platform (`vbox` or `qemu-efi`): GPT, the EFI elfloader in the EFI
+/// partition, the system partition.
+/// Every file and directory under `dir` gets `RELEASE_EPOCH` as its time (`mke2fs -d` copies
+/// the host's).
+fn set_times(dir: &Path) -> Result {
+    let t = std::time::UNIX_EPOCH + Duration::from_secs(RELEASE_EPOCH);
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            set_times(&path)?;
+        }
+        fs::File::open(&path)
+            .and_then(|f| f.set_modified(t))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// `target/dist/os-VERSION/`: the OVA (OVF + streamOptimized VMDK of a 256 MiB
+/// disk with the system installed), release notes, changelog, licences, SHA-256 sums. Made
+/// without VirtualBox: `qemu-img` and `tar`. The disk is the same on every build.
+fn make_release() -> Result {
+    let _ = DISK_SIZE_MIB.set(256);
+    let _ = REPRODUCIBLE.set(true);
+    // SAFETY: xtask is single-threaded here; the tools started from now on inherit these.
+    unsafe {
+        env::set_var("E2FSPROGS_FAKE_TIME", RELEASE_EPOCH.to_string());
+        env::set_var("SOURCE_DATE_EPOCH", RELEASE_EPOCH.to_string());
+    }
+    let disk = image(Platform::Vbox, true, false)?;
+    let name = format!("os-{VERSION}");
+    let out = root().join("target/dist").join(&name);
+    let _ = fs::remove_dir_all(&out);
+    let work = root().join("target/dist/ova");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let vmdk = format!("{name}-disk1.vmdk");
+    sh(Command::new("qemu-img")
+        .args(["convert", "-q", "-f", "raw", "-O", "vmdk"])
+        .args(["-o", "subformat=streamOptimized"])
+        .arg(&disk)
+        .arg(work.join(&vmdk)))?;
+    fix_vmdk_cid(&work.join(&vmdk))?;
+    // The firmware's variables: as VirtualBox makes them, with the boot manager's 5 s wait
+    // (`Timeout`) set to 0 (support/vbox/README.md): Start to the login screen in about 1.5 s.
+    let nvram = format!("{name}.nvram");
+    let blob = Command::new("gzip")
+        .arg("-dc")
+        .arg(root().join("support/vbox/seOS.nvram.gz"))
+        .output()
+        .map_err(|e| e.to_string())?;
+    fs::write(work.join(&nvram), blob.stdout).map_err(|e| e.to_string())?;
+    let capacity = fs::metadata(&disk).map_err(|e| e.to_string())?.len();
+    let ovf = format!("{name}.ovf");
+    fs::write(work.join(&ovf), ovf_descriptor(&vmdk, &nvram, capacity))
+        .map_err(|e| e.to_string())?;
+    let sha = |p: &Path| -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let data = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(Sha256::digest(&data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    };
+    let mf = format!("{name}.mf");
+    let manifest = format!(
+        "SHA256({ovf})= {}\nSHA256({vmdk})= {}\nSHA256({nvram})= {}\n",
+        sha(&work.join(&ovf))?,
+        sha(&work.join(&vmdk))?,
+        sha(&work.join(&nvram))?
+    );
+    fs::write(work.join(&mf), manifest).map_err(|e| e.to_string())?;
+    set_times(&work)?;
+    // OVF 1.0: the descriptor first, then the manifest, then the files in reference order
+    // (VirtualBox reads the NVRAM before the disk, as its own export orders them).
+    let ova = out.join(format!("{name}.ova"));
+    sh(Command::new("tar")
+        .args(["--format", "ustar", "--uid", "0", "--gid", "0"])
+        .args(["--uname", "root", "--gname", "root", "-cf"])
+        .arg(&ova)
+        .arg("-C")
+        .arg(&work)
+        .args([&ovf, &mf, &nvram, &vmdk]))?;
+    for doc in ["RELEASE_NOTES.md", "CHANGELOG.md"] {
+        fs::copy(root().join(doc), out.join(doc)).map_err(|e| format!("{doc}: {e}"))?;
+    }
+    fs::write(out.join("THIRD_PARTY_LICENSES.md"), third_party_licenses()?)
+        .map_err(|e| e.to_string())?;
+    let mut sums = String::new();
+    let mut files: Vec<_> = fs::read_dir(&out)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    files.sort();
+    for f in &files {
+        sums.push_str(&format!("{}  {f}\n", sha(&out.join(f))?));
+    }
+    fs::write(out.join("SHA256SUMS"), sums).map_err(|e| e.to_string())?;
+    let size = fs::metadata(&ova).map_err(|e| e.to_string())?.len();
+    println!("{} ({} KB, budget 20 MB)", ova.display(), size / 1000);
+    println!("METRIC ova_bytes={size}");
+    if size > 20_000_000 {
+        return Err(format!("the OVA is {size} bytes: over 20 MB"));
+    }
+    Ok(())
+}
+
+/// The OVF for the release VM: VirtualBox's own format (`vbox:Machine`, from an exported VM),
+/// with the README section 6 devices; serial port off (`init` adapts to the layout without it),
+/// audio off, the firmware's variables. Must match kernel/vbox-arm.dts otherwise (ADR-16).
+fn ovf_descriptor(vmdk: &str, nvram: &str, capacity: u64) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<Envelope ovf:version="1.0" xml:lang="en-US" xmlns="http://schemas.dmtf.org/ovf/envelope/1" xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1" xmlns:rasd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData" xmlns:vssd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_VirtualSystemSettingData" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:vbox="http://www.virtualbox.org/ovf/machine">
+  <References>
+    <File ovf:id="file1" ovf:href="{nvram}"/>
+    <File ovf:id="file2" ovf:href="{vmdk}"/>
+  </References>
+  <DiskSection>
+    <Info>List of the virtual disks used in the package</Info>
+    <Disk ovf:capacity="{capacity}" ovf:diskId="vmdisk1" ovf:fileRef="file2" ovf:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized" vbox:uuid="5e05e050-0000-4000-8000-0000000000d1"/>
+  </DiskSection>
+  <NetworkSection>
+    <Info>Logical networks used in the package</Info>
+    <Network ovf:name="NAT">
+      <Description>Logical network used by this appliance.</Description>
+    </Network>
+  </NetworkSection>
+  <VirtualSystem ovf:id="seOS">
+    <Info>A virtual machine</Info>
+    <ProductSection>
+      <Info>Meta-information about the installed software</Info>
+      <Product>seOS</Product>
+      <Vendor>seOS project</Vendor>
+      <Version>{VERSION}</Version>
+      <FullVersion>{VERSION} (MVP)</FullVersion>
+    </ProductSection>
+    <AnnotationSection>
+      <Info>A human-readable annotation</Info>
+      <Annotation>seOS {VERSION}: a small general-purpose operating system on the seL4 microkernel, written in Rust. Import, then Start: the login screen comes in seconds. Accounts: see the release notes.</Annotation>
+    </AnnotationSection>
+    <OperatingSystemSection ovf:id="0">
+      <Info>The kind of installed guest operating system</Info>
+      <Description>Other</Description>
+      <vbox:OSType ovf:required="false">Other_arm64</vbox:OSType>
+    </OperatingSystemSection>
+    <VirtualHardwareSection>
+      <Info>Virtual hardware requirements for a virtual machine</Info>
+      <System>
+        <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>
+        <vssd:InstanceID>0</vssd:InstanceID>
+        <vssd:VirtualSystemIdentifier>seOS</vssd:VirtualSystemIdentifier>
+        <vssd:VirtualSystemType>virtualbox-2.2</vssd:VirtualSystemType>
+      </System>
+      <Item>
+        <rasd:Caption>1 virtual CPU</rasd:Caption>
+        <rasd:Description>Number of virtual CPUs</rasd:Description>
+        <rasd:ElementName>1 virtual CPU</rasd:ElementName>
+        <rasd:InstanceID>1</rasd:InstanceID>
+        <rasd:ResourceType>3</rasd:ResourceType>
+        <rasd:VirtualQuantity>1</rasd:VirtualQuantity>
+      </Item>
+      <Item>
+        <rasd:AllocationUnits>MegaBytes</rasd:AllocationUnits>
+        <rasd:Caption>1024 MB of memory</rasd:Caption>
+        <rasd:Description>Memory Size</rasd:Description>
+        <rasd:ElementName>1024 MB of memory</rasd:ElementName>
+        <rasd:InstanceID>2</rasd:InstanceID>
+        <rasd:ResourceType>4</rasd:ResourceType>
+        <rasd:VirtualQuantity>1024</rasd:VirtualQuantity>
+      </Item>
+      <Item>
+        <rasd:Caption>NVRAM</rasd:Caption>
+        <rasd:Description>NVRAM pathname</rasd:Description>
+        <rasd:ElementName>NVRAM</rasd:ElementName>
+        <rasd:HostResource>ovf:/file/file1</rasd:HostResource>
+        <rasd:InstanceID>6</rasd:InstanceID>
+        <rasd:ResourceType>32768</rasd:ResourceType>
+      </Item>
+      <Item>
+        <rasd:Address>0</rasd:Address>
+        <rasd:Caption>nvmeController0</rasd:Caption>
+        <rasd:Description>NVMe Controller</rasd:Description>
+        <rasd:ElementName>nvmeController0</rasd:ElementName>
+        <rasd:InstanceID>3</rasd:InstanceID>
+        <rasd:ResourceSubType>NVMe</rasd:ResourceSubType>
+        <rasd:ResourceType>20</rasd:ResourceType>
+      </Item>
+      <Item>
+        <rasd:AddressOnParent>0</rasd:AddressOnParent>
+        <rasd:Caption>disk1</rasd:Caption>
+        <rasd:Description>Disk Image</rasd:Description>
+        <rasd:ElementName>disk1</rasd:ElementName>
+        <rasd:HostResource>ovf:/disk/vmdisk1</rasd:HostResource>
+        <rasd:InstanceID>4</rasd:InstanceID>
+        <rasd:Parent>3</rasd:Parent>
+        <rasd:ResourceType>17</rasd:ResourceType>
+      </Item>
+      <Item>
+        <rasd:AutomaticAllocation>true</rasd:AutomaticAllocation>
+        <rasd:Caption>Ethernet adapter on 'NAT'</rasd:Caption>
+        <rasd:Connection>NAT</rasd:Connection>
+        <rasd:ElementName>Ethernet adapter on 'NAT'</rasd:ElementName>
+        <rasd:InstanceID>5</rasd:InstanceID>
+        <rasd:ResourceType>10</rasd:ResourceType>
+      </Item>
+    </VirtualHardwareSection>
+    <vbox:Machine ovf:required="false" version="1.20-macosx" uuid="{{5e05e050-0000-4000-8000-0000000000a1}}" name="seOS" OSType="Other_arm64" snapshotFolder="Snapshots">
+      <ovf:Info>Complete VirtualBox machine configuration in VirtualBox format</ovf:Info>
+      <Hardware>
+        <Memory RAMSize="1024"/>
+        <HID Pointing="USBTablet" Keyboard="USBKeyboard"/>
+        <Display controller="QemuRamFB" VRAMSize="16"/>
+        <Firmware type="EFI"/>
+        <USB>
+          <Controllers>
+            <Controller name="xHCI" type="XHCI"/>
+          </Controllers>
+        </USB>
+        <Network>
+          <Adapter slot="0" enabled="true" type="virtio">
+            <NAT localhost-reachable="true">
+              <Forwarding name="http" proto="1" hostip="127.0.0.1" hostport="8080" guestport="80"/>
+            </NAT>
+          </Adapter>
+        </Network>
+        <UART>
+          <Port slot="0" enabled="false" IOAddress="0x3f8" IRQ="4" hostMode="Disconnected"/>
+        </UART>
+        <AudioAdapter enabled="false"/>
+        <StorageControllers>
+          <StorageController name="NVMe" type="NVMe" PortCount="1" useHostIOCache="false" Bootable="true">
+            <AttachedDevice type="HardDisk" hotpluggable="false" port="0" device="0">
+              <Image uuid="{{5e05e050-0000-4000-8000-0000000000d1}}"/>
+            </AttachedDevice>
+          </StorageController>
+        </StorageControllers>
+      </Hardware>
+      <Platform architecture="ARM">
+        <Chipset type="ARMv8Virtual"/>
+        <CPU/>
+        <arm>
+          <CPU/>
+        </arm>
+      </Platform>
+    </vbox:Machine>
+  </VirtualSystem>
+</Envelope>
+"#
+    )
+}
+
+/// Every crate built into the system, with its licence (from `cargo metadata`'s package
+/// list), and the material that is not a crate.
+fn third_party_licenses() -> Result<String> {
+    let out = cargo()
+        .args(["tree", "--workspace", "-e", "normal", "--prefix", "none"])
+        .args(["--format", "{p}\t{l}"])
+        .current_dir(root())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rows: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.contains("(/") && !l.contains("(*)") && l.contains('\t'))
+        .collect();
+    rows.sort();
+    rows.dedup();
+    let mut md = format!(
+        "# Third-party licences in seOS {VERSION}\n\n\
+         ## Not crates\n\n\
+         | Material | Licence |\n|---|---|\n\
+         | seL4 microkernel (in the boot image) | GPL-2.0-only; source: https://github.com/seL4/seL4 at the version pinned in `kernel/` |\n\
+         | seL4 elfloader (`BOOTAA64.EFI`) | BSD-2-Clause (seL4_tools) |\n\
+         | GNU Unifont 17.0.05 subset (`crates/font`) | SIL OFL 1.1 |\n\n\
+         ## Crates (name, version, licence)\n\n| Crate | Licence |\n|---|---|\n"
+    );
+    for r in rows {
+        let (p, l) = r.split_once('\t').unwrap_or((r, ""));
+        md.push_str(&format!("| {p} | {l} |\n"));
+    }
+    Ok(md)
+}
+
+fn image(platform: Platform, release: bool, selftest: bool) -> Result<PathBuf> {
+    let loader = build(platform, release, selftest)?;
+    let dir = root().join("target").join(platform.name());
     let efi = dir.join("BOOTAA64.EFI");
     sh(Command::new(format!("{}objcopy", cross_prefix()?))
         .args(["-O", "binary"])
@@ -2075,7 +3263,8 @@ fn vbox_create() -> Result {
         "--vram=16",
         "--nic1=nat",
         "--nic-type1=virtio",
-        "--natpf1=http,tcp,,8080,,80",
+        // Only this Mac reaches the guest's web server, not the whole network.
+        "--natpf1=http,tcp,127.0.0.1,8080,,80",
         "--usb-xhci=on",
         "--mouse=usbtablet",
         "--keyboard=usb",
@@ -2118,7 +3307,7 @@ fn vm_info(key: &str) -> Option<String> {
 
 /// Rebuilds the disk, (re)attaches it as the VM's NVMe disk and starts the VM.
 fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
-    let disk = image(release, selftest)?;
+    let disk = image(Platform::Vbox, release, selftest)?;
     match vm_info("VMState").as_deref() {
         None => vbox_create()?,
         // Swapping the disk of a running, paused or saved VM would destroy its state.
@@ -2162,7 +3351,7 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
     ])?;
     // VMs made have no port forwarding for httpd (host 8080 -> guest 80).
     vbox_quiet(&["modifyvm", VM, "--natpf1", "delete", "http"]);
-    vbox(&["modifyvm", VM, "--natpf1", "http,tcp,,8080,,80"])?;
+    vbox(&["modifyvm", VM, "--natpf1", "http,tcp,127.0.0.1,8080,,80"])?;
     vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
     println!("serial console: nc 127.0.0.1 {VBOX_SERIAL_PORT}");
     Ok(())
@@ -2175,7 +3364,13 @@ fn vbox_test() -> Result {
     host_server()?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
-    let log = vbox_session("vbox-demo", Some(true), &demo_steps(&typed, &junk))?;
+    let log = vbox_session(
+        "vbox-demo",
+        Some(true),
+        &demo_steps(&typed, &junk, vbox_usb_steps()),
+    )?;
+    check_desktop_ram(&log)?;
+    check_window_moves(&log)?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");
     }
@@ -2203,6 +3398,207 @@ fn vbox_test() -> Result {
     vbox_session("vbox-power-button", None, &power_button_steps(&press))?;
     println!("power button test: PASS");
     Ok(())
+}
+
+/// the first release script (`docs/demo/mvp-script.md`) on a VM imported from `ova`, as a user
+/// gets it. The VM `seOS` is replaced by the imported one, and deleted at the end (`vbox-test`
+/// makes its own again).
+/// 1. As shipped (no serial port): Start to the login screen (budget 5 s), the screen against
+///    its reference, then the power button: the VM is Powered Off.
+/// 2. With the serial port on (to drive and check it): the ten steps, ending with Tắt máy in
+///    the desktop's menu; started again, the saved files are there.
+fn vbox_ova_test(ova: &Path) -> Result {
+    host_server()?;
+    if vm_info("VMState").is_some() {
+        vbox_quiet(&["controlvm", VM, "poweroff"]);
+        while vm_info("VMState").is_some_and(|s| s != "poweroff" && s != "aborted") {
+            thread::sleep(Duration::from_millis(200));
+        }
+        vbox(&["unregistervm", VM, "--delete"])?;
+    }
+    let t = Instant::now();
+    vbox(&[
+        "import",
+        &ova.display().to_string(),
+        "--vsys",
+        "0",
+        "--vmname",
+        VM,
+    ])?;
+    println!("METRIC ova_import_ms={}", t.elapsed().as_millis());
+    // Step 1: Start → the login screen, without any serial port.
+    let t = Instant::now();
+    vbox(&["startvm", VM, "--type", "headless"])?;
+    let wait_login = "import time\n\
+         d = s.console.display\n\
+         t = time.time()\n\
+         found = False\n\
+         while time.time() - t < 60 and not found:\n    \
+         try:\n        \
+         w, h, _, _, _, _ = d.getScreenResolution(0)\n        \
+         if w == 1920:\n            \
+         px = bytes(d.takeScreenShotToArray(0, w, h, m.constants.BitmapFormat_BGR0))\n            \
+         i = (450 * w + 960) * 4\n            \
+         found = (px[i + 2], px[i + 1], px[i]) == (0xfc, 0xf6, 0xe9)\n    \
+         except Exception:\n        \
+         pass\n    \
+         time.sleep(0.05)\n\
+         assert found, 'no login screen in 60 s'";
+    let mut waited = vbox_python(wait_login);
+    for _ in 0..20 {
+        // The session lock fails while the VM is still powering on.
+        if waited.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        waited = vbox_python(wait_login);
+    }
+    waited?;
+    let ms = t.elapsed().as_millis();
+    println!("METRIC vbox_start_to_login_ms={ms} (budget 5000)");
+    check_screen("vbox", "login")?;
+    vbox_idle_cpu()?;
+    vbox(&["controlvm", VM, "acpipowerbutton"])?;
+    let off = Instant::now();
+    while vm_info("VMState").is_some_and(|s| s != "poweroff") {
+        if off.elapsed() > Duration::from_secs(30) {
+            return Err("the power button did not power the VM off in 30 s".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    println!(
+        "power button: Powered Off after {} ms",
+        off.elapsed().as_millis()
+    );
+    if ms > 5000 {
+        return Err(format!("Start to the login screen took {ms} ms: over 5 s"));
+    }
+    // Step 2: the first release script, driven through the serial port.
+    vbox(&["modifyvm", VM, "--uart1", "0x3f8", "4"])?;
+    vbox(&[
+        "modifyvm",
+        VM,
+        "--uart-mode1",
+        "tcpserver",
+        VBOX_SERIAL_PORT,
+    ])?;
+    let log = vbox_session("mvp", None, &mvp_steps(Target::Vbox))?;
+    check_desktop_ram(&log)?;
+    check_window_moves(&log)?;
+    vbox_session("mvp-again", None, &mvp_again_steps())?;
+    println!("MVP script on the OVA: PASS");
+    vbox(&["unregistervm", VM, "--delete"])
+}
+
+/// The ten steps of the first release script (`docs/demo/mvp-script.md`) on a release system, driven
+/// through the serial console and the USB keyboard and tablet.
+fn mvp_steps(t: Target) -> Vec<Step<'static>> {
+    let mut steps = vec![
+        // 2. alice logs in; a wrong password is refused. (First login: a new password.)
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("wrong\r"),
+        Step::Expect("Login incorrect"),
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("alice\r"),
+        Step::Expect("New password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("/home/alice> "),
+        // 3. The desktop: taskbar, clock, the menu button.
+        pause(1000),
+        screen(t.name(), "mvp-desktop"),
+    ];
+    if t == Target::Vbox {
+        // README budget: the Mac's CPU while the VM idles at the desktop.
+        steps.push(Step::Do(&vbox_idle_cpu));
+    }
+    // 4. Terminal: files, pipes, redirection, processes (output into a file read back here).
+    steps.extend(open_app(t, 0));
+    steps.push(type_text(
+        t,
+        "mkdir work; cd work; echo hi > a.txt; cp a.txt b.txt; mv b.txt c.txt; rm c.txt\n",
+    ));
+    steps.push(type_text(
+        t,
+        "ls | grep txt > /tmp/s4; cat a.txt >> /tmp/s4; ps >> /tmp/s4; kill 99999 2> /tmp/k\n",
+    ));
+    steps.extend([
+        Step::Send("cat /tmp/s4 /tmp/k\r"),
+        Step::Expect("a.txt"),
+        Step::Expect("hi"),
+        Step::Expect("session"),
+        Step::Expect("no such process"),
+        Step::Expect("> "),
+    ]);
+    // 5. Text Editor: write and save; File Manager shows the file.
+    steps.extend(open_app(t, 1));
+    steps.extend([
+        type_text(t, "xin chao seOS\n"),
+        ctrl_s(t),
+        type_text(t, "ghichu.txt\n"),
+    ]);
+    steps.extend(check_file("/home/alice/ghichu.txt", "xin chao seOS"));
+    steps.extend(open_app(t, 2));
+    steps.push(screen(t.name(), "mvp-files"));
+    // 6. The network through NAT: ping, and a web page fetched from the host.
+    steps.extend([
+        Step::Send("ping -c 2 10.0.2.2\r"),
+        Step::Expect("2 received"),
+        Step::Expect("> "),
+        Step::Send("fetch -o /tmp/page http://10.0.2.2:18081/bytes/1000 && wc -c < /tmp/page\r"),
+        Step::Expect("1000"),
+        Step::Expect("> "),
+        // 7. A program that crashes, one that eats its memory: only they end.
+        Step::Send("crash\r"),
+        Step::Expect("data access fault"),
+        Step::Expect("> "),
+        Step::Send("hog 15\r"),
+        Step::Expect("hog: out of memory after"),
+        Step::Expect("> "),
+        Step::Send("echo still running\r"),
+        Step::Expect("still running"),
+        Step::Expect("> "),
+        // 8. bob's file: permission denied.
+        Step::Send("cat /home/bob/notes.txt\r"),
+        Step::Expect("permission denied"),
+        Step::Expect("> "),
+        // 9. System Info; RAM within budget (also `free`); windows move at 60 fps.
+        Step::Send("echo DESKTOP_RAM; free\r"),
+        Step::Expect("DESKTOP_RAM"),
+        Step::Expect(" KiB"),
+        Step::Expect("> "),
+    ]);
+    steps.extend(open_app(t, 3));
+    // System Info is the fourth window here: content at (200, 168), its title bar 26 px above.
+    const AROUND: &[(u32, u32)] = &[(500, 155), (800, 400), (1100, 600), (500, 155)];
+    steps.extend([
+        drag(t, AROUND),
+        // 10. Tắt máy from the menu: the VM powers off.
+        click(t, 1870, 1063),
+        click(t, 1750, 1025),
+        Step::Off,
+    ]);
+    steps
+}
+
+/// Step 10, after starting again: alice's files are still there.
+fn mvp_again_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Expect("login: "),
+        Step::Send("alice\r"),
+        Step::Expect("Password: "),
+        Step::Send("alice-pw\r"),
+        Step::Expect("/home/alice> "),
+        Step::Send("cat ghichu.txt work/a.txt\r"),
+        Step::Expect("xin chao seOS"),
+        Step::Expect("hi"),
+        Step::Expect("> "),
+    ]
 }
 
 /// Starts the VM headless (rebuilding its disk when `rebuild`) and runs `steps` on its serial
@@ -2251,9 +3647,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compares_screens() {
+        let a = b"P6\n2 1\n255\n\x00\x00\x00\xff\xff\xff".to_vec();
+        let mut b = a.clone();
+        assert_eq!(ppm_diff(&a, &b), Ok((0, 2)));
+        b[11] = 0x10; // within the noise allowed
+        b[14] = 0x00;
+        assert_eq!(ppm_diff(&a, &b), Ok((1, 2)));
+        assert!(ppm_diff(&a, b"P6\n1 1\n255\n\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn reads_desktop_ram() {
+        let out = "x\r\nDESKTOP_RAM\r\n       total         used         free\r\n   262144 KiB     34000 KiB   228144 KiB\r\n";
+        assert_eq!(desktop_ram(out), Some(34000 << 10));
+    }
+
+    #[test]
     fn parses_metrics() {
-        let out = "noise\nMETRIC a_us=12\r\nMETRIC bad=x\n METRIC b=3\n";
-        assert_eq!(metrics(out), vec![("a_us".into(), 12), ("b".into(), 3)]);
+        let out = "noise\nMETRIC a_us=12\r\nMETRIC bad=x\n METRIC b=3\n/root> METRIC c=4\n";
+        assert_eq!(
+            metrics(out),
+            vec![("a_us".into(), 12), ("b".into(), 3), ("c".into(), 4)]
+        );
     }
 
     #[test]
@@ -2304,4 +3720,368 @@ mod tests {
             );
         }
     }
+}
+
+/// it on QEMU (`-m 256M`, as CI): `stress` (10,000 programs, 100 open files, the disk
+/// filled and emptied, 1,000 TCP connections), with free memory back within 2 %; then each
+/// IPC server fuzzed for `fuzz_secs` by an ordinary user; then text mode in `-m 128M`.
+fn stress(fuzz_secs: u64) -> Result {
+    let loader = build(Platform::Qemu, true, false)?;
+    host_server()?;
+    disk_image(&qemu_disk(), None)?;
+    SESSION_SECS.store(1800 + 6 * fuzz_secs, Ordering::Relaxed);
+    let fuzz: Vec<String> = ["init", "devices", "fs", "net", "ui"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("fuzz {s} {fuzz_secs} {}\r", 1000 + i))
+        .collect();
+    let mut steps = vec![
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root\r"),
+        Step::Expect("New password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+        // A small run first, so caches and pools that grow once are grown.
+        Step::Send("stress 100\r"),
+        Step::Expect("stress: done"),
+        Step::Expect("> "),
+        Step::Send("echo FREE_BEFORE; free\r"),
+        Step::Expect("FREE_BEFORE"),
+        Step::Expect(" KiB"),
+        Step::Expect("> "),
+        Step::Send("stress\r"),
+        Step::Expect("stress: done"),
+        Step::Expect("> "),
+        Step::Send("echo FREE_AFTER; free\r"),
+        Step::Expect("FREE_AFTER"),
+        Step::Expect(" KiB"),
+        Step::Expect("> "),
+        Step::Send("exit\r"),
+        Step::Expect("login: "),
+        Step::Send("bob\r"),
+        Step::Expect("Password: "),
+        Step::Send("bob\r"),
+        Step::Expect("New password: "),
+        Step::Send("bob-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("bob-pw\r"),
+        Step::Expect("/home/bob> "),
+    ];
+    for (cmd, name) in fuzz.iter().zip(["init", "devices", "fs", "net", "ui"]) {
+        steps.push(Step::Send(cmd));
+        steps.push(Step::Expect(match name {
+            "init" => "FUZZ init: ",
+            "devices" => "FUZZ devices: ",
+            "fs" => "FUZZ fs: ",
+            "net" => "FUZZ net: ",
+            _ => "FUZZ ui: ",
+        }));
+        steps.push(Step::Expect("> "));
+    }
+    steps.extend([Step::Send("svc\r"), Step::Expect("> ")]);
+    let out = boot("stress", &loader, &steps);
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    let out = out?;
+    for l in out
+        .lines()
+        .filter(|l| l.starts_with("stress: ") || l.starts_with("fuzz "))
+    {
+        println!("{}", l.trim_end());
+    }
+    let (b_used, b_free) = free_after(&out, "FREE_BEFORE").ok_or("no FREE_BEFORE")?;
+    let (a_used, a_free) = free_after(&out, "FREE_AFTER").ok_or("no FREE_AFTER")?;
+    println!("memory: free {b_free} KiB before, {a_free} KiB after; used {b_used} -> {a_used} KiB");
+    let mut failed: Vec<String> = Vec::new();
+    if a_free + b_free / 50 < b_free {
+        failed.push(format!(
+            "free memory down by more than 2 % ({b_free} -> {a_free} KiB)"
+        ));
+    }
+    for name in ["init", "devices", "fs", "net", "ui"] {
+        if !out.contains(&format!("FUZZ {name}: PASS")) {
+            failed.push(format!("fuzz {name}"));
+        }
+    }
+    // -m 128M, text only (README's "nên có"): demo steps 2, 4, 7, 8, 10 on the serial console.
+    QEMU_MIB.store(128, Ordering::Relaxed);
+    let small = build(Platform::Qemu, true, false);
+    disk_image(&qemu_disk(), None)?;
+    let tiny = small.and_then(|loader| {
+        boot_with(
+            "small-128m",
+            qemu_test(&loader),
+            &[
+                Step::Expect("login: "),
+                Step::Send("alice\r"),
+                Step::Expect("Password: "),
+                Step::Send("alice\r"),
+                Step::Expect("New password: "),
+                Step::Send("alice-pw\r"),
+                Step::Expect("Retype new password: "),
+                Step::Send("alice-pw\r"),
+                Step::Expect("/home/alice> "),
+                Step::Send("mkdir w; echo hi > w/a.txt; ls w | grep txt; cat w/a.txt; ps\r"),
+                Step::Expect("a.txt"),
+                Step::Expect("hi"),
+                Step::Expect("> "),
+                Step::Send("crash\r"),
+                Step::Expect("data access fault"),
+                Step::Expect("> "),
+                Step::Send("hog 15\r"),
+                Step::Expect("hog: out of memory after"),
+                Step::Expect("> "),
+                Step::Send("cat /home/bob/notes.txt\r"),
+                Step::Expect("permission denied"),
+                Step::Expect("> "),
+                Step::Send("exit\r"),
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root\r"),
+                Step::Expect("New password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("Retype new password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
+                Step::Send("echo SMALL_RAM; free; shutdown\r"),
+                Step::Expect("SMALL_RAM"),
+                Step::Expect(" KiB"),
+                Step::Off,
+            ],
+        )
+    });
+    QEMU_MIB.store(QEMU_MEM_MIB, Ordering::Relaxed);
+    match tiny {
+        Ok(out) => println!(
+            "-m 128M text mode: PASS ({} KiB used)",
+            free_after(&out, "SMALL_RAM").map_or(0, |(u, _)| u)
+        ),
+        Err(e) => failed.push(format!("-m 128M: {e}")),
+    }
+    if failed.is_empty() {
+        println!("STRESS: PASS");
+        Ok(())
+    } else {
+        Err(format!("STRESS: FAIL: {}", failed.join("; ")))
+    }
+}
+
+/// it, ADR-28: the Mac's CPU while seOS idles, over 30 s. Two numbers: the whole VM
+/// process, and seOS's share, the time its virtual CPU ran (VirtualBox's counter
+/// `/TM/CPU/00/cNsExecuting`: seOS's code and the exits it causes). The rest is VirtualBox's
+/// own (its ramfb redraws the whole screen 50 times a second). The budget, 2 % of a core,
+/// applies to seOS's share.
+fn vbox_idle_cpu() -> Result {
+    let pgrep = Command::new("pgrep")
+        .args(["-f", &format!("VBoxHeadless --comment {VM} ")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let pid = String::from_utf8_lossy(&pgrep.stdout)
+        .split_whitespace()
+        .next()
+        .ok_or("no VBoxHeadless process")?
+        .to_string();
+    // `ps -o time`: [[DD-]HH:]MM:SS.cc of CPU used so far.
+    let cpu = || -> Result<f64> {
+        let out = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let secs = text
+            .trim()
+            .split(':')
+            .try_fold(0.0, |acc, part| part.parse::<f64>().map(|v| acc * 60.0 + v))
+            .map_err(|_| format!("ps time: {text:?}"))?;
+        Ok(secs)
+    };
+    let executing = || -> Result<f64> {
+        let out = Command::new("VBoxManage")
+            .args([
+                "debugvm",
+                VM,
+                "statistics",
+                "--pattern",
+                "/TM/CPU/00/cNsExecuting",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ns: u64 = text
+            .split("val=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("no cNsExecuting in {text:?}"))?;
+        Ok(ns as f64 / 1e9)
+    };
+    let (c0, e0, t0, w0) = (
+        cpu()?,
+        executing()?,
+        Instant::now(),
+        std::time::SystemTime::now(),
+    );
+    thread::sleep(Duration::from_secs(30));
+    let (c1, e1) = (cpu()?, executing()?);
+    let secs = t0.elapsed().as_secs_f64();
+    // A Mac that slept pauses the VM (`HostSuspend`): the numbers would mean nothing.
+    let wall = w0.elapsed().map_or(secs, |d| d.as_secs_f64());
+    if wall > secs + 2.0 {
+        return Err("the Mac slept during the idle CPU measurement; run the test again".into());
+    }
+    let total = (c1 - c0) * 100.0 / secs;
+    let seos = (e1 - e0) * 100.0 / secs;
+    println!("METRIC vbox_idle_host_cpu_percent={total:.2} (VirtualBox included; ADR-28)");
+    println!("METRIC seos_idle_cpu_percent={seos:.2} (budget 2)");
+    if seos > 2.0 {
+        return Err(format!(
+            "idle seOS uses {seos:.2} % of a host CPU: over 2 %"
+        ));
+    }
+    Ok(())
+}
+
+/// it soak on the VirtualBox dev VM (release build): `minutes` of random work by
+/// `soak` on the serial shell, while a Terminal on the desktop gets random pointer moves, clicks
+/// and typing (never on the taskbar, so nothing logs out or powers off).
+fn soak(minutes: u64) -> Result {
+    host_server()?;
+    // The release disk on the dev VM; `vbox_session` starts it again with the console attached.
+    vbox_run(true, Some("headless"), false)?;
+    vbox_quiet(&["controlvm", VM, "poweroff"]);
+    while vm_info("VMState").is_some_and(|s| s != "poweroff" && s != "aborted") {
+        thread::sleep(Duration::from_millis(200));
+    }
+    SESSION_SECS.store(minutes * 60 + 600, Ordering::Relaxed);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gui = {
+        let stop = stop.clone();
+        move || -> Result {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut x = Instant::now().elapsed().as_nanos() as u64 | 1;
+                let mut rand = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    let r = rand();
+                    let (px, py) = (300 + (r % 1300) as i32, 100 + ((r >> 16) % 800) as i32);
+                    let _ = vbox_mouse(px, py, 0, 0);
+                    if r >> 40 & 3 == 0 {
+                        let _ = vbox_mouse(px, py, 0, 1);
+                        let _ = vbox_mouse(px, py, 0, 0);
+                    }
+                    if r >> 44 & 7 == 0 {
+                        let _ = vbox(&["controlvm", VM, "keyboardputstring", "echo soak\n"]);
+                    }
+                    thread::sleep(Duration::from_millis(1500));
+                }
+            });
+            Ok(())
+        }
+    };
+    let gui: &dyn Fn() -> Result = &gui;
+    let cmd = format!("soak {} 7\r", minutes * 60);
+    let mut steps = vec![
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root\r"),
+        Step::Expect("New password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+        pause(1000),
+    ];
+    // A Terminal only: System Info's "end process" button, clicked at random, ended processes
+    // (the login shell once), which is what that button is for.
+    steps.extend(open_app(Target::Vbox, 0));
+    steps.extend([
+        Step::Do(gui),
+        Step::Send(&cmd),
+        Step::Expect("SOAK: "),
+        Step::Expect("> "),
+        Step::Send("svc; echo SOAK_RAM; free\r"),
+        Step::Expect("SOAK_RAM"),
+        Step::Expect(" KiB"),
+        Step::Expect("> "),
+    ]);
+    let log = vbox_session("soak", None, &steps);
+    stop.store(true, Ordering::Relaxed);
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    let log = log?;
+    for l in log
+        .lines()
+        .filter(|l| l.starts_with("soak: "))
+        .rev()
+        .take(3)
+    {
+        println!("{}", l.trim_end());
+    }
+    if log.contains("SOAK: PASS") {
+        println!("soak ({minutes} min): PASS");
+        Ok(())
+    } else {
+        Err(format!("soak ({minutes} min): FAIL; see the log"))
+    }
+}
+
+/// One server fuzzed alone on QEMU, as `bob`: `cargo xtask fuzz <server> [secs] [seed]
+/// [trace-from]` (see `fuzz` in `apps/bench`); for chasing what `stress` found.
+fn fuzz_one(server: &str, secs: u64, seed: u64, trace: Option<&str>) -> Result {
+    let loader = build(Platform::Qemu, true, false)?;
+    disk_image(&qemu_disk(), None)?;
+    SESSION_SECS.store(secs + 120, Ordering::Relaxed);
+    let cmd = format!("fuzz {server} {secs} {seed} {}\r", trace.unwrap_or(""));
+    let result = boot(
+        &format!("fuzz-{server}"),
+        &loader,
+        &[
+            Step::Expect("login: "),
+            Step::Send("bob\r"),
+            Step::Expect("Password: "),
+            Step::Send("bob\r"),
+            Step::Expect("New password: "),
+            Step::Send("bob-pw\r"),
+            Step::Expect("Retype new password: "),
+            Step::Send("bob-pw\r"),
+            Step::Expect("/home/bob> "),
+            Step::Send(&cmd),
+            Step::Expect("FUZZ "),
+            Step::Expect("> "),
+        ],
+    );
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    let out = result?;
+    let line = out.lines().find(|l| l.starts_with("FUZZ ")).unwrap_or("");
+    println!("{}", line.trim_end());
+    if line.contains("PASS") {
+        Ok(())
+    } else {
+        Err(format!("fuzz {server}: FAIL"))
+    }
+}
+
+/// `qemu-img` puts a random content id (`CID=` and 8 hex digits) in the VMDK's descriptor; a
+/// fixed one, from the version, makes two builds of one commit give the same OVA, byte for byte.
+fn fix_vmdk_cid(vmdk: &Path) -> Result {
+    let mut data = fs::read(vmdk).map_err(|e| format!("{}: {e}", vmdk.display()))?;
+    let at = data
+        .windows(5)
+        .position(|w| w == b"\nCID=")
+        .ok_or("no CID in the VMDK descriptor")?
+        + 5;
+    let mut id = [0u8; 4];
+    fixed_bytes("vmdk cid", &mut id);
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    data[at..at + 8].copy_from_slice(hex.as_bytes());
+    fs::write(vmdk, data).map_err(|e| e.to_string())
 }

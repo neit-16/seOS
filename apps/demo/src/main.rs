@@ -30,7 +30,8 @@ fn main(args: libos::Args) -> i64 {
             unsafe { ptr::read_volatile(ptr::null::<u32>()) as i64 }
         }
         "wx" => jump_to_data(),
-        "hog" => hog(),
+        "hog" => hog(args.get(1).and_then(|n| n.parse().ok())),
+        "input-demo" => input_demo(args.get(1).and_then(|n| n.parse().ok())),
         "keep" => keep(),
         "peek" => {
             // SAFETY: none; HEAP_BASE is unmapped here (another process's heap is not visible).
@@ -77,15 +78,23 @@ fn jump_to_data() -> i64 {
     1
 }
 
-/// Grows a vector 64 KiB at a time until the program's memory pool is exhausted.
-fn hog() -> i64 {
+/// Grows a vector 64 KiB at a time until the program's memory pool is exhausted. With
+/// `min_mib`, exits 1 if it got less than that (the self-test's check that the heap can use its
+/// whole pool).
+fn hog(min_mib: Option<usize>) -> i64 {
     const STEP: usize = 64 << 10;
     let mut v: Vec<u8> = Vec::new();
     while v.try_reserve_exact(STEP).is_ok() {
         v.resize(v.len() + STEP, 0xa5);
     }
     println!("hog: out of memory after {} KiB", v.len() / 1024);
-    0
+    match min_mib {
+        Some(min) if v.len() < min << 20 => {
+            println!("hog: wanted at least {min} MiB");
+            1
+        }
+        _ => 0,
+    }
 }
 
 /// Puts a value on its heap (at HEAP_BASE), then waits to be killed.
@@ -218,4 +227,27 @@ fn parent() -> i64 {
         }
     }
     0
+}
+
+/// prints the pointer's events (no capture needed with a USB tablet); stops after
+/// `count` of them, or with Ctrl+C.
+fn input_demo(count: Option<u32>) -> i64 {
+    println!("input-demo: move the mouse, click, scroll (Ctrl+C stops)");
+    let mut n = 0;
+    loop {
+        match libos::stdio::read_mouse() {
+            Ok(m) => println!(
+                "mouse x={} y={} buttons={} wheel={}",
+                m.x, m.y, m.buttons, m.wheel
+            ),
+            Err(e) => {
+                println!("input-demo: {e:?}");
+                return 1;
+            }
+        }
+        n += 1;
+        if count.is_some_and(|c| n >= c) {
+            return 0;
+        }
+    }
 }

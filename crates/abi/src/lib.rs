@@ -65,6 +65,8 @@ pub const CAP_CONNECT: usize = 8;
 pub const CAP_FS: usize = 9;
 /// Handle to `net` (sockets).
 pub const CAP_NET: usize = 10;
+/// The program's surface on `ui`, once `ui::SURFACE` made one.
+pub const CAP_SURFACE: usize = 11;
 /// Server extras: the IRQ handler, `IRQControl` (for `devices`' timer), and a send cap to the
 /// process's bound notification (for registering wake-ups).
 pub const CAP_IRQ: usize = 16;
@@ -98,6 +100,14 @@ pub const CAP_INIT_ALARM: usize = 22;
 /// `devices` only: a send cap to `net`'s notification (`NOTIFY_TIMER`), for `ALARM` with
 /// `len` = 1.
 pub const CAP_NET_ALARM: usize = 23;
+/// `ui` only: the xHCI controller's IRQ handler (`CAP_IRQ` is the UART's).
+pub const CAP_USB_IRQ: usize = 24;
+/// `devices` only: a send cap to `ui`'s notification (`NOTIFY_TIMER`), for `ALARM` with `len` = 2.
+pub const CAP_UI_ALARM: usize = 25;
+/// `ui` only: the xHCI controller interrupted.
+pub const NOTIFY_USB: u64 = 64;
+/// `ui` only: `devices` is up (`init` gave `ui` its `CAP_DEVICES`): start USB.
+pub const NOTIFY_USB_START: u64 = 128;
 /// `init`'s own notification: PCIe INTx line `i` fired while several drivers share it
 ///; `init` signals each of them.
 pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
@@ -151,7 +161,17 @@ pub struct SpawnHeader {
     /// may give another (`login`, `sudo`).
     pub uid: u32,
     pub gid: u32,
+    /// Its terminal on `ui` (a Terminal window's, from `ui::TTY_OPEN`); `u32::MAX`:
+    /// the caller's. `ui` lets only the terminal's user (or root) use it.
+    pub tty: u32,
+    /// 1: the user's desktop session, the one program allowed `ui::DESKTOP`. Only a
+    /// root process (`login`) may ask for it.
+    pub session: u32,
 }
+
+/// Terminals `ui` keeps: 0 is the console (serial port, the screen's text console), the others
+/// are Terminal windows.
+pub const TTYS: usize = 16;
 
 /// `init::GETUID`'s reply: uid | gid << 16 | real uid << 32 (the real uid differs from the uid
 /// in a privileged program started by another user, such as `sudo`).
@@ -197,6 +217,9 @@ pub mod init {
     /// `init` starts the `net` service from it unless it runs. `fs` sends it after
     /// mounting and whenever `FsPage::want_net` is set.
     pub const NET_IMAGE: u64 = 20;
+    /// From `devices` only, once it has started (and printed what it prints at start):
+    /// `init` gives `ui` a handle to `devices` and tells it to start USB.
+    pub const DEVICES_READY: u64 = 21;
     /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
     /// caller at the next free place of its `MMIO` window. Reply: the address. BAR 6 means the
     /// function's 4 KiB configuration page (virtio finds its structures there).
@@ -210,11 +233,27 @@ pub mod init {
     /// Servers only: `offset` bytes (at most `DMA_SIZE`) of physically contiguous RAM mapped at
     /// `DMA`. Reply: the physical address.
     pub const DMA_ALLOC: u64 = 13;
-    /// From `devices` when the power button is pressed: `init` signals `fs` (`NOTIFY_POWER`),
-    /// which writes the disk cache back and powers off. An error reply: no `fs`, power off now.
+    /// From `devices` when the power button is pressed, or `ui` when the desktop's menu asks to
+    /// power off: `init` signals `fs` (`NOTIFY_POWER`), which writes the disk cache back and
+    /// powers off. An error reply: no `fs`, power off now.
     pub const POWER_BUTTON: u64 = 14;
-    /// From `ui` only: Ctrl+C was typed; ends the foreground program (never the shell).
+    /// From `ui` only: Ctrl+C was typed on terminal `offset`; ends its foreground program
+    /// (never the console's shell).
     pub const INTERRUPT: u64 = 10;
+    /// From `ui` only: the window of process `offset` has the focus: it runs at the
+    /// focus priority, the previous one goes back (ADR-14).
+    pub const FOCUS: u64 = 24;
+    /// From `ui` only: ends program `offset` (the user chose to force quit a
+    /// window that did not close).
+    pub const END: u64 = 25;
+    /// From `ui` only: `offset` bytes (at most `FRAMEBUFFER_MAX`) of physically
+    /// contiguous RAM mapped at `FRAMEBUFFER`, replacing the previous one. Reply: the physical
+    /// address.
+    pub const FRAMEBUFFER: u64 = 22;
+    /// From `ui` only: `len` bytes (at most `SURFACE_MAX`, 0 = none) of fresh RAM
+    /// charged to process `offset`, mapped at `SURFACE` in it and at
+    /// `SURFACES + offset * SURFACE_MAX` in `ui`, replacing its previous surface memory.
+    pub const SURFACE: u64 = 23;
     /// Exit code reported for a process killed after a fault.
     pub const KILLED: i64 = i64::MIN;
 }
@@ -230,7 +269,7 @@ pub mod devices {
     /// Resets the machine (PSCI SYSTEM_RESET). No reply.
     pub const REBOOT: u64 = 4;
     /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`), or
-    /// `net` if `len` = 1 (`CAP_NET_ALARM`). Replies at once; `fs` uses it to write cached data
+    /// `net` if `len` = 1 (`CAP_NET_ALARM`), `ui` if `len` = 2 (`CAP_UI_ALARM`). Replies at once; `fs` uses it to write cached data
     /// back within a second, `net` for TCP/IP timers. System processes only.
     pub const ALARM: u64 = 7;
     /// Reply: 8 random bytes (salts, tokens).
@@ -444,6 +483,70 @@ pub mod ui {
     pub const RAW: u64 = 1;
     /// Raw mode: the number of typed bytes waiting (never blocks).
     pub const PENDING: u64 = 2;
+    /// The next pointer event, waiting for one: x | y << 16 | buttons << 32 |
+    /// wheel (i8) << 40, in screen pixels; buttons: bit 0 left, 1 right, 2 middle.
+    pub const MOUSE: u64 = 3;
+    /// a surface of `offset` = width | height << 16 | x << 32 | y << 48 pixels
+    /// (XRGB8888, `width * 4` bytes a row) at `abi::SURFACE`, charged to the caller, with its
+    /// handle in `CAP_SURFACE`; replaces the caller's previous one. On top, with the focus.
+    /// on the desktop it is a window titled by the `len` bytes at the start of the
+    /// session region; x = y = `AUTO` places it.
+    pub const SURFACE: u64 = 4;
+    pub const AUTO: u16 = 0xffff;
+    /// The screen size: width | height << 16.
+    pub const SCREEN: u64 = 5;
+    /// Root only: sets the screen size to `offset` = width | height << 16 (`login` does, from
+    /// `/etc/ui`).
+    pub const MODE: u64 = 6;
+    /// On the surface handle: shows `offset` = x | y << 16 | width << 32 | height << 48 of the
+    /// surface (its pixels changed). Replies once the screen shows them.
+    pub const DAMAGE: u64 = 7;
+    /// On the surface handle, `read` replies with its next event, waiting for one: kind
+    /// (`EV_*`) << 56 | data. Pointer events are as `MOUSE`, with x and y (i16) relative to
+    /// the surface. `close` removes the surface.
+    pub const SURFACE_HANDLE: u64 = 3;
+    pub const EV_POINTER: u64 = 0;
+    /// A byte typed while the window has the focus (keys as terminal bytes, as on stdin);
+    /// bit 8: the last byte of one key press.
+    pub const EV_KEY: u64 = 1;
+    /// The user resized the window: width | height << 16. The program makes its surface again
+    /// at that size (`SURFACE`), or keeps the old one.
+    pub const EV_RESIZE: u64 = 2;
+    /// The user closed the window: the program should end (after asking to save, say). After
+    /// 3 s `ui` offers to end it.
+    pub const EV_CLOSE: u64 = 3;
+    /// Once a second while `TICKS` is on.
+    pub const EV_TICK: u64 = 4;
+    /// On the surface handle: `offset` 1 asks for `EV_TICK` events, 0 stops them.
+    pub const TICKS: u64 = 8;
+    /// On stdin: opens a Terminal window titled by the `len` bytes at the start of
+    /// the session region. Reply: its terminal, for `SpawnHeader::tty`. The window closes when
+    /// the caller ends; closing it ends reads and writes on it with `Closed`.
+    pub const TTY_OPEN: u64 = 9;
+    /// On stdin: the desktop for the session the caller leads. The `len` bytes at the start
+    /// of the session region: the user's name, then one menu entry a line. `len` 0 leaves it.
+    pub const DESKTOP: u64 = 10;
+    /// On stdin, for the session leader: waits for what the user asks of the desktop:
+    /// `REQ_*` | menu entry << 8.
+    pub const NEXT_REQUEST: u64 = 11;
+    pub const REQ_LAUNCH: u64 = 1;
+    pub const REQ_LOGOUT: u64 = 2;
+    pub const REQ_SHUTDOWN: u64 = 3;
+    pub const REQ_REBOOT: u64 = 4;
+    /// On stdin, root only (`login`): asks in the login screen for one field. The `len` bytes
+    /// at the start of the session region: label, newline, message (may be empty); `offset`
+    /// bit 0: secret (shown as dots). Reply: the answer's length, the answer at the start of
+    /// the session region. Typed characters are echoed to the serial port (not secrets).
+    pub const ASK: u64 = 12;
+    /// On stdin: empties the clipboard. `write` on stdin adds to it (at most `CLIPBOARD`
+    /// bytes); `read` on stdin with this code | position << 16 reads it from `position`.
+    pub const CLIPBOARD: u64 = 13;
+    /// On stdin: the clipboard's length.
+    pub const CLIPBOARD_LEN: u64 = 14;
+    pub const CLIPBOARD_MAX: usize = 64 << 10;
+    /// Smallest screen `MODE` accepts.
+    pub const MIN_WIDTH: u32 = 640;
+    pub const MIN_HEIGHT: u32 = 480;
 }
 
 /// One process in `init::PS`'s answer.
@@ -488,15 +591,15 @@ pub struct MemInfo {
 }
 
 /// Page shared by `init` and `ui`: `init`'s log ring (bytes `init` writes and `ui` prints), the
-/// foreground process, and the processes that ended (bit `i`: process `i`; `ui` forgets their
-/// raw mode and pending read). `init` never calls `ui`; it writes here and signals `NOTIFY_LOG`.
+/// foreground process of each terminal, and the processes that ended (bit `i`: process `i`;
+/// `ui` forgets their raw mode and pending read). `init` never calls `ui`; it writes here and
+/// signals `NOTIFY_LOG`.
 #[repr(C)]
 pub struct UiPage {
-    /// Process index that gets console input; `u32::MAX` = none.
-    pub foreground: core::sync::atomic::AtomicU32,
     pub head: core::sync::atomic::AtomicU32,
     pub tail: core::sync::atomic::AtomicU32,
-    pub _pad: u32,
+    /// Per terminal: the process index that gets its input; `u32::MAX` = none.
+    pub foreground: [core::sync::atomic::AtomicU32; TTYS],
     pub ended: [core::sync::atomic::AtomicU64; 4],
     /// Clients `ui` owes a reply: the one being served and the waiting reader.
     pub waiting: Waiting,
@@ -505,7 +608,8 @@ pub struct UiPage {
     pub ring: [u8; UI_RING],
 }
 
-pub const UI_RING: usize = PAGE - 48 - 40 - 32;
+pub const UI_RING: usize = PAGE - 8 - 4 * TTYS - 32 - 40 - 32;
+const _: () = assert!(core::mem::size_of::<UiPage>() == PAGE);
 /// Where the `UiPage` is mapped in `ui`.
 pub const UI_PAGE: usize = 0x40_0000_0000;
 /// Where `ui` maps the PL011's registers.
@@ -519,6 +623,16 @@ pub const DMA: usize = 0x50_0000_0000;
 pub const DMA_SIZE: usize = 2 << 20;
 /// Servers only: device registers mapped by `init::MAP_PCI`, one BAR after another.
 pub const MMIO: usize = 0x51_0000_0000;
+/// `ui` only: the framebuffer (`init::FRAMEBUFFER`), mapped cacheable.
+pub const FRAMEBUFFER: usize = 0x52_0000_0000;
+pub const FRAMEBUFFER_MAX: usize = 16 << 20;
+/// Where `ui` maps the `fw_cfg` device's registers.
+pub const FW_CFG: usize = 0x40_0007_0000;
+/// A program's surface memory (`ui::SURFACE`), shared with `ui`.
+pub const SURFACE: usize = 0x54_0000_0000;
+pub const SURFACE_MAX: usize = 16 << 20;
+/// `ui` only: every program's surface memory, `SURFACE_MAX` apart by process index.
+pub const SURFACES: usize = 0x60_0000_0000;
 /// Where `devices` maps bus 0 of the PCIe configuration space (ECAM, 1 MiB).
 pub const ECAM: usize = 0x40_0010_0000;
 pub const ECAM_SIZE: usize = 1 << 20;

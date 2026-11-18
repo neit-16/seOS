@@ -52,7 +52,7 @@ fn console(n: usize) -> Handle {
     Handle::from_slot([abi::CAP_STDIN, abi::CAP_STDOUT, abi::CAP_STDERR][n])
 }
 
-fn ui_shm() -> &'static mut [u8] {
+pub(crate) fn ui_shm() -> &'static mut [u8] {
     // SAFETY: init maps SHM_UI_SIZE bytes there for every program; programs are single-threaded.
     unsafe { core::slice::from_raw_parts_mut(abi::SHM_UI as *mut u8, abi::SHM_UI_SIZE) }
 }
@@ -204,6 +204,27 @@ pub fn read_line(buf: &mut [u8]) -> Result<&str> {
         }
     };
     core::str::from_utf8(&buf[..n]).map_err(|_| Error::BadRequest)
+}
+
+/// One pointer event: position on the screen, buttons (bit 0 left, 1 right,
+/// 2 middle), wheel steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mouse {
+    pub x: u16,
+    pub y: u16,
+    pub buttons: u8,
+    pub wheel: i8,
+}
+
+/// Waits for the next pointer event (USB tablet or mouse).
+pub fn read_mouse() -> Result<Mouse> {
+    let v = console(0).control(abi::ui::MOUSE, 0)?;
+    Ok(Mouse {
+        x: v as u16,
+        y: (v >> 16) as u16,
+        buttons: (v >> 32) as u8,
+        wheel: (v >> 40) as u8 as i8,
+    })
 }
 
 /// Raw console input (`true`): every byte as typed, Ctrl+C and escape sequences included, no echo.

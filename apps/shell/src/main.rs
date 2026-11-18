@@ -88,10 +88,21 @@ fn main(args: libos::Args) -> i64 {
     shell.prompt(&mut out);
     flush(&mut out);
     let mut buf = [0u8; 256];
+    let mut closed = 0;
     loop {
-        let Ok(n) = libos::read_stdin(&mut buf) else {
-            continue;
+        let n = match libos::read_stdin(&mut buf) {
+            Ok(n) => n,
+            // A closed Terminal window stays closed: then the shell ends. A restarted `ui`
+            // also ends a read with `Closed`, once, then answers again.
+            Err(libos::Error::Closed) if closed < 10 => {
+                closed += 1;
+                let _ = libos::sleep(core::time::Duration::from_millis(50));
+                continue;
+            }
+            Err(libos::Error::Closed) => return 0,
+            Err(_) => continue,
         };
+        closed = 0;
         for &b in &buf[..n] {
             let Some(key) = decoder.feed(b) else {
                 continue;

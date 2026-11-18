@@ -9,7 +9,7 @@ The target is aarch64: VirtualBox 7.2+ on Apple silicon, and QEMU `virt` for dev
 ```sh
 brew bundle            # every host tool, from Brewfile (VirtualBox asks for your password)
 cargo xtask setup      # checks the tools, fetches pinned seL4 sources, creates .venv
-cargo xtask run        # build kernel + init, boot on QEMU (quit with Ctrl-A then X)
+cargo xtask run        # build kernel + init, boot on QEMU: a window shows the screen, the terminal is the serial console (quit with Ctrl-A then X)
 ```
 
 If `cargo` is not found after `brew bundle` (Homebrew's rustup is keg-only), add it to your shell once:
@@ -22,21 +22,22 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 
 ## Commands
 
-`--platform qemu|vbox` selects the kernel's device tree (default `qemu`, ADR-16).
+`--platform qemu|qemu-efi|vbox` selects the kernel's device tree (default `qemu`, ADR-16). `qemu-efi` is QEMU booted the VirtualBox way: QEMU's edk2 firmware runs the EFI elfloader from the GPT disk `target/qemu-efi/disk.img`.
 
 | Command | What it does |
 |---|---|
 | `cargo xtask setup` | Check host tools (prints the install command for each missing one), fetch pinned sources, create `.venv` |
 | `cargo xtask build [--platform P] [--release]` | Build kernel, `init` and the elfloader boot image |
-| `cargo xtask run [--platform P] [--release]` | QEMU: boot with HVF/KVM if available, else TCG. VirtualBox: rebuild the disk and start the VM window |
-| `cargo xtask test [--verbose]` | Automated QEMU tests (self-test build, fresh disk): boot, drive the shell through the demo (files included), reboot, shutdown, check the disk on the host (`e2fsck`, `debugfs`), power button, panic |
+| `cargo xtask run [--platform P] [--release]` | QEMU: boot with HVF/KVM if available, else TCG (`qemu-efi`: rebuild its disk, boot through UEFI), the screen (`ramfb`) in a window, the serial console in the terminal. VirtualBox: rebuild the disk and start the VM window |
+| `cargo xtask test [--verbose]` | Automated QEMU tests (self-test build, fresh disk): boot, drive the shell through the demo (files included), reboot, shutdown, check the disk on the host (`e2fsck`, `debugfs`), power button, panic, UEFI boot from the disk. The USB tablet gets absolute motion through QMP. The screen is compared with `tests/screens/qemu-*.ppm.gz` (QMP `screendump`; `SEOS_BLESS=1` writes new references, to check by eye) |
 | `cargo xtask check` | `fmt --check`, `clippy -D warnings`, unit tests (Definition of Done) |
 | `cargo xtask budget [--save]` | Measure resource and simplicity budgets on QEMU, compare with `budget.json` |
 | `cargo xtask bench [runs] [--save]` | Timings (valid only with HVF/KVM): boot, spawn, IPC; writes `target/bench.json`, `--save` makes it the baseline `bench.json` |
-| `cargo xtask image [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img`: GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
+| `cargo xtask image [--platform qemu-efi] [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img` (or QEMU's, `target/qemu-efi/disk.img`): GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
 | `cargo xtask disk [--disk-mib N]` | A fresh QEMU disk `target/qemu/disk.img` with `/bin` and `/etc` (run it after changing a program); `run` keeps the existing one |
+| `cargo xtask m1 [--platform P]` | The M1 demo script (`docs/demo/m1-script.md`), two boots |
 | `cargo xtask vbox-create` | Create the VirtualBox VM `seOS` with the supported devices |
-| `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP) |
+| `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP). The pointer is driven, and the screen read (`tests/screens/vbox-*.ppm.gz`), through VirtualBox's bundled Python API (`IMouse`, `IDisplay`) |
 | `cargo xtask clean` | Remove `target/` |
 
 Every boot by `test`, `vbox-test`, `budget` and `bench` keeps its full console log, pass or fail, in `logs/<date-time>-<command>/` (not removed by `clean`).

@@ -3,6 +3,21 @@
 
 use core::cell::Cell;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// The UART stopped taking bytes: a VM's serial port with nothing attached (VirtualBox's
+/// "Disconnected", the release OVA's setting) never drains its FIFO. Output is then dropped,
+/// rather than waited on for ever.
+static STUCK: AtomicBool = AtomicBool::new(false);
+/// About a second of polling on a virtual UART (each read traps to the hypervisor).
+const STUCK_POLLS: u32 = 200_000;
+/// No UART answers at its address: a VM whose serial port is off (the release OVA's setting;
+/// VirtualBox then removes the device, the DTB built into the kernel still names it). Nothing
+/// is written or read.
+static ABSENT: AtomicBool = AtomicBool::new(false);
+/// PrimeCell identification: PeriphID0 is 0x11 for a PL011; CellID0-3 are 0D F0 05 B1.
+const PERIPH_ID0: usize = 0xfe0;
+const CELL_ID: usize = 0xff0;
 
 const DR: usize = 0x000;
 const FR: usize = 0x018;
@@ -51,10 +66,28 @@ impl Pl011 {
         unsafe { write_volatile((self.base + reg) as *mut u32, v) }
     }
 
+    /// There is no UART (the program was told): every later call does nothing.
+    pub fn disable() {
+        ABSENT.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a PL011 answers at `base` (its PrimeCell ID); if not, every later call on any
+    /// `Pl011` of this program does nothing.
+    pub fn probe(&self) -> bool {
+        let cell = [0x0d, 0xf0, 0x05, 0xb1];
+        let ok = self.read(PERIPH_ID0) & 0xff == 0x11
+            && (0..4).all(|i| self.read(CELL_ID + 4 * i) & 0xff == cell[i]);
+        ABSENT.store(!ok, Ordering::Relaxed);
+        ok
+    }
+
     /// 8N1 with FIFOs, transmitter and receiver on, receive interrupts unmasked. The baud rate is
     /// left as firmware set it (irrelevant on virtual UARTs). `imsc_inverted`: the UART treats a
     /// set mask bit as "masked" (VirtualBox's emulation), so the mask is written inverted.
     pub fn init(&self, imsc_inverted: bool) {
+        if ABSENT.load(Ordering::Relaxed) {
+            return;
+        }
         self.write(LCR_H, LCR_FEN | LCR_WLEN8);
         self.write(CR, CR_UARTEN | CR_TXE | CR_RXE);
         let all = 0x7ff;
@@ -74,6 +107,10 @@ impl Pl011 {
     // FIFO is full (DevPL011.cpp), which lost output while the host was busy. So no more than
     // `TX_BURST` bytes go in before the FIFO is seen empty again.
     pub fn put(&self, b: u8) {
+        if STUCK.load(Ordering::Relaxed) || ABSENT.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut polls = 0;
         loop {
             let fr = self.read(FR);
             if fr & FR_TXFE != 0 {
@@ -81,6 +118,11 @@ impl Pl011 {
             }
             if fr & FR_TXFF == 0 && self.queued.get() < TX_BURST {
                 break;
+            }
+            polls += 1;
+            if polls > STUCK_POLLS {
+                STUCK.store(true, Ordering::Relaxed);
+                return;
             }
             core::hint::spin_loop();
         }
@@ -90,6 +132,9 @@ impl Pl011 {
 
     /// The next received byte, if any.
     pub fn get(&self) -> Option<u8> {
+        if ABSENT.load(Ordering::Relaxed) {
+            return None;
+        }
         (self.read(FR) & FR_RXFE == 0).then(|| self.read(DR) as u8)
     }
 

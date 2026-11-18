@@ -1,0 +1,822 @@
+//! A minimal xHCI driver: only what USB keyboards and mice need. Devices on root ports
+//! (no hubs), the control endpoint and one interrupt-in endpoint each; events come through the
+//! event ring and the controller's interrupt, never by polling. 64-bit registers are written
+//! as two 32-bit halves (VirtualBox refuses 64-bit accesses to some devices, ADR-24).
+//!
+//! DMA memory: the caller hands over a physically contiguous region; it is cut into pages for
+//! the device context array, the command and event rings, and per device its contexts, rings
+//! and transfer buffers.
+//!
+//! Commands and control transfers are synchronous: the caller passes `wait`, which blocks until
+//! the controller's interrupt (or a timeout) and returns; reports and port changes that arrive
+//! meanwhile are kept for `take_events`.
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+
+const PAGE: usize = 4096;
+/// TRBs per ring (one page); the last is the link TRB back to the start.
+const RING: usize = PAGE / 16;
+/// Devices handled at once.
+pub const MAX_DEVICES: usize = 8;
+/// `wait` calls without the awaited completion before giving up.
+const PATIENCE: usize = 20;
+
+const TRB_NORMAL: u32 = 1;
+const TRB_SETUP: u32 = 2;
+const TRB_DATA: u32 = 3;
+const TRB_STATUS: u32 = 4;
+const TRB_LINK: u32 = 6;
+const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
+const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_CONFIGURE_EP: u32 = 12;
+const TRB_EVALUATE_CONTEXT: u32 = 13;
+const TRB_TRANSFER_EVENT: u32 = 32;
+const TRB_COMMAND_COMPLETION: u32 = 33;
+const TRB_PORT_STATUS_CHANGE: u32 = 34;
+
+const CC_SUCCESS: u32 = 1;
+const CC_SHORT_PACKET: u32 = 13;
+
+const PORT_CCS: u32 = 1 << 0;
+const PORT_PED: u32 = 1 << 1;
+const PORT_PR: u32 = 1 << 4;
+/// The write-1-to-clear change bits (CSC, PEC, WRC, OCC, PRC, PLC, CEC).
+const PORT_CHANGES: u32 = 0x7f << 17;
+const PORT_PRC: u32 = 1 << 21;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The controller or a device did not answer in time; at which step.
+    Timeout(&'static str),
+    /// A command or transfer ended with this xHCI completion code, at this step.
+    Completion(u32, &'static str),
+    NoMemory,
+    /// Not a device this driver handles (a hub, no HID interface).
+    Unsupported,
+}
+
+/// What a device is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// HID boot keyboard: 8-byte reports.
+    Keyboard,
+    /// Another HID device (a tablet or mouse): reports follow its report descriptor.
+    Pointer,
+}
+
+/// An enumerated HID device with its interrupt-in endpoint.
+pub struct Device {
+    pub slot: u8,
+    pub port: u8,
+    pub kind: Kind,
+    /// The HID report descriptor (pointers; empty for keyboards).
+    pub report_descriptor: Vec<u8>,
+    /// Endpoint polling interval asked by the device, in ms.
+    pub interval_ms: u32,
+    /// USB vendor and product IDs.
+    pub id: (u16, u16),
+    /// Subclass and protocol of each HID interface (1, 1: boot keyboard; 1, 2: boot mouse).
+    pub interfaces: Vec<(u8, u8)>,
+    dci: u8,
+    max_packet: u16,
+    int_in: Ring,
+    pages: Vec<usize>,
+    report_buf: (usize, u64),
+}
+
+/// Something the event ring reported, for the caller.
+pub enum Event {
+    /// An interrupt-in report from the device in `slot`.
+    Report { slot: u8, data: Vec<u8> },
+    /// A root port's connection changed (plugged or unplugged).
+    Port { port: u8, connected: bool },
+}
+
+/// A producer ring (command or transfer): TRBs and the cycle bit.
+struct Ring {
+    va: usize,
+    pa: u64,
+    next: usize,
+    cycle: bool,
+}
+
+impl Ring {
+    fn new((va, pa): (usize, u64)) -> Ring {
+        Ring {
+            va,
+            pa,
+            next: 0,
+            cycle: true,
+        }
+    }
+
+    /// Puts one TRB on the ring; the link TRB at the end toggles the cycle bit.
+    fn push(&mut self, param: u64, status: u32, control: u32) {
+        write_trb(
+            self.va + self.next * 16,
+            param,
+            status,
+            control | self.cycle as u32,
+        );
+        self.next += 1;
+        if self.next == RING - 1 {
+            // Toggle Cycle (bit 1), pointing back to the start.
+            let link = self.va + (RING - 1) * 16;
+            write_trb(
+                link,
+                self.pa,
+                0,
+                TRB_LINK << 10 | 1 << 1 | self.cycle as u32,
+            );
+            self.next = 0;
+            self.cycle = !self.cycle;
+        }
+    }
+}
+
+fn write_trb(at: usize, param: u64, status: u32, control: u32) {
+    // SAFETY: `at` is a TRB inside a ring page of the DMA region. The control word, which
+    // holds the cycle bit, is written last so the controller never sees a half-written TRB.
+    unsafe {
+        write_volatile(at as *mut u32, param as u32);
+        write_volatile((at + 4) as *mut u32, (param >> 32) as u32);
+        write_volatile((at + 8) as *mut u32, status);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        write_volatile((at + 12) as *mut u32, control);
+    }
+}
+
+fn w32_at(at: usize, v: u32) {
+    // SAFETY: callers pass addresses inside a context page of the DMA region.
+    unsafe { write_volatile(at as *mut u32, v) }
+}
+
+pub struct Xhci {
+    op: usize,
+    rt: usize,
+    db: usize,
+    ports: u8,
+    /// Bytes per context entry (32 or 64).
+    ctx: usize,
+    dma_va: usize,
+    dma_pa: u64,
+    dma_len: usize,
+    next_page: usize,
+    free_pages: Vec<usize>,
+    dcbaa: usize,
+    cmd: Ring,
+    event: (usize, u64),
+    event_next: usize,
+    event_cycle: bool,
+    /// The last command completion or control transfer event: (code, slot).
+    done: Option<(u32, u8)>,
+    reset_done: bool,
+    events: Vec<Event>,
+    pub devices: Vec<Device>,
+}
+
+impl Xhci {
+    fn r32(&self, at: usize) -> u32 {
+        // SAFETY: `new`'s contract: the controller's registers are mapped there.
+        unsafe { read_volatile(at as *const u32) }
+    }
+
+    fn w32(&self, at: usize, v: u32) {
+        // SAFETY: as above.
+        unsafe { write_volatile(at as *mut u32, v) }
+    }
+
+    fn w64(&self, at: usize, v: u64) {
+        self.w32(at, v as u32);
+        self.w32(at + 4, (v >> 32) as u32);
+    }
+
+    fn portsc(&self, port: u8) -> usize {
+        self.op + 0x400 + 0x10 * (port as usize - 1)
+    }
+
+    /// A zeroed page of the DMA region: (virtual, physical).
+    fn page(&mut self) -> Result<(usize, u64), Error> {
+        let off = match self.free_pages.pop() {
+            Some(off) => off,
+            None => {
+                let off = self.next_page * PAGE;
+                if off + PAGE > self.dma_len {
+                    return Err(Error::NoMemory);
+                }
+                self.next_page += 1;
+                off
+            }
+        };
+        // SAFETY: inside the DMA region, which only this driver uses.
+        unsafe { core::ptr::write_bytes((self.dma_va + off) as *mut u8, 0, PAGE) };
+        Ok((self.dma_va + off, self.dma_pa + off as u64))
+    }
+
+    /// Resets and starts the controller. `delay(ms)` sleeps.
+    ///
+    /// # Safety
+    /// `mmio` must map the controller's BAR 0 (device memory), `dma_va` map `dma_len` bytes
+    /// of RAM physically contiguous from `dma_pa`, for as long as the value lives.
+    pub unsafe fn new(
+        mmio: usize,
+        dma_va: usize,
+        dma_pa: u64,
+        dma_len: usize,
+        delay: &mut dyn FnMut(u32),
+    ) -> Result<Xhci, Error> {
+        // SAFETY: the caller's contract; CAPLENGTH is the first byte.
+        let caplen = unsafe { read_volatile(mmio as *const u8) } as usize;
+        let mut x = Xhci {
+            op: mmio + caplen,
+            rt: 0,
+            db: 0,
+            ports: 0,
+            ctx: 32,
+            dma_va,
+            dma_pa,
+            dma_len,
+            next_page: 0,
+            free_pages: Vec::new(),
+            dcbaa: 0,
+            cmd: Ring::new((0, 0)),
+            event: (0, 0),
+            event_next: 0,
+            event_cycle: true,
+            done: None,
+            reset_done: false,
+            events: Vec::new(),
+            devices: Vec::new(),
+        };
+        let hcs1 = x.r32(mmio + 0x04);
+        let hcs2 = x.r32(mmio + 0x08);
+        let hcc1 = x.r32(mmio + 0x10);
+        x.db = mmio + (x.r32(mmio + 0x14) & !3) as usize;
+        x.rt = mmio + (x.r32(mmio + 0x18) & !0x1f) as usize;
+        x.ports = (hcs1 >> 24) as u8;
+        let slots = (hcs1 & 0xff).min(MAX_DEVICES as u32);
+        if hcc1 & (1 << 2) != 0 {
+            x.ctx = 64;
+        }
+        // Stop, then reset.
+        x.w32(x.op, x.r32(x.op) & !1);
+        x.settle(delay, |x| x.r32(x.op + 0x04) & 1 != 0)?;
+        x.w32(x.op, 1 << 1);
+        x.settle(delay, |x| x.r32(x.op) & (1 << 1) == 0)?;
+        x.settle(delay, |x| x.r32(x.op + 0x04) & (1 << 11) == 0)?;
+        x.w32(x.op + 0x38, slots);
+        // Device context base addresses, and scratchpad buffers if the controller wants some.
+        let (dcbaa, dcbaa_pa) = x.page()?;
+        x.dcbaa = dcbaa;
+        let scratch = ((hcs2 >> 21) & 0x1f) << 5 | (hcs2 >> 27);
+        if scratch > 0 {
+            let (array, array_pa) = x.page()?;
+            for i in 0..scratch.min(PAGE as u32 / 8) as usize {
+                let (_, pa) = x.page()?;
+                // SAFETY: the array page is ours; 8 bytes per entry.
+                unsafe { write_volatile((array + 8 * i) as *mut u64, pa) };
+            }
+            // SAFETY: entry 0 of the DCBAA points at the scratchpad array.
+            unsafe { write_volatile(dcbaa as *mut u64, array_pa) };
+        }
+        x.w64(x.op + 0x30, dcbaa_pa);
+        x.cmd = Ring::new(x.page()?);
+        x.w64(x.op + 0x18, x.cmd.pa | 1);
+        // Interrupter 0: one event ring segment.
+        x.event = x.page()?;
+        let (erst, erst_pa) = x.page()?;
+        // SAFETY: the segment table page is ours: base address, then the size in TRBs.
+        unsafe {
+            write_volatile(erst as *mut u64, x.event.1);
+            write_volatile((erst + 8) as *mut u32, RING as u32);
+        }
+        let ir = x.rt + 0x20;
+        x.w32(ir + 0x08, 1);
+        x.w64(ir + 0x18, x.event.1);
+        x.w64(ir + 0x10, erst_pa);
+        x.w32(ir + 0x04, 0); // no interrupt moderation: lowest latency
+        x.w32(ir, 1 << 1 | 1); // IE, clear IP
+        x.w32(x.op, 1 | 1 << 2); // run, with interrupts
+        x.settle(delay, |x| x.r32(x.op + 0x04) & 1 == 0)?;
+        Ok(x)
+    }
+
+    /// Waits up to about 100 ms for `done`, in 1 ms steps (reset and start only).
+    fn settle(
+        &self,
+        delay: &mut dyn FnMut(u32),
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<(), Error> {
+        for _ in 0..100 {
+            if done(self) {
+                return Ok(());
+            }
+            delay(1);
+        }
+        if done(self) {
+            Ok(())
+        } else {
+            Err(Error::Timeout("controller reset"))
+        }
+    }
+
+    pub fn ports(&self) -> u8 {
+        self.ports
+    }
+
+    /// The port's speed code: 1 full, 2 low, 3 high, 4 and up super speed.
+    pub fn speed(&self, port: u8) -> u32 {
+        (self.r32(self.portsc(port)) >> 10) & 0xf
+    }
+
+    pub fn connected(&self, port: u8) -> bool {
+        self.r32(self.portsc(port)) & PORT_CCS != 0
+    }
+
+    /// Acknowledges the controller's interrupt and takes every new event off the ring. Call
+    /// after each interrupt.
+    pub fn handle_interrupt(&mut self) {
+        let ir = self.rt + 0x20;
+        self.w32(self.op + 0x04, 1 << 3); // EINT
+        self.w32(ir, self.r32(ir) | 1); // IP
+        self.drain_events();
+    }
+
+    /// Reports and port changes, oldest first.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        core::mem::take(&mut self.events)
+    }
+
+    fn drain_events(&mut self) {
+        loop {
+            let at = self.event.0 + self.event_next * 16;
+            // SAFETY: an event TRB in the event ring page.
+            let (param, status, control) = unsafe {
+                (
+                    read_volatile(at as *const u64),
+                    read_volatile((at + 8) as *const u32),
+                    read_volatile((at + 12) as *const u32),
+                )
+            };
+            if (control & 1 != 0) != self.event_cycle {
+                return;
+            }
+            self.event_next += 1;
+            if self.event_next == RING {
+                self.event_next = 0;
+                self.event_cycle = !self.event_cycle;
+            }
+            let dequeue = self.event.1 + (self.event_next * 16) as u64;
+            self.w64(self.rt + 0x20 + 0x18, dequeue | 1 << 3); // and clear EHB
+            let code = status >> 24;
+            match (control >> 10) & 0x3f {
+                TRB_COMMAND_COMPLETION => self.done = Some((code, (control >> 24) as u8)),
+                TRB_TRANSFER_EVENT => {
+                    let (slot, dci) = ((control >> 24) as u8, ((control >> 16) & 0x1f) as u8);
+                    let Some(i) = self
+                        .devices
+                        .iter()
+                        .position(|d| d.slot == slot && d.dci == dci)
+                    else {
+                        // The control endpoint (enumeration).
+                        self.done = Some((code, slot));
+                        continue;
+                    };
+                    if code == CC_SUCCESS || code == CC_SHORT_PACKET {
+                        let d = &self.devices[i];
+                        let n =
+                            (d.max_packet as usize).saturating_sub((status & 0xff_ffff) as usize);
+                        // SAFETY: the report page of this device; the controller wrote `n` bytes.
+                        let data =
+                            unsafe { core::slice::from_raw_parts(d.report_buf.0 as *const u8, n) }
+                                .to_vec();
+                        self.events.push(Event::Report { slot, data });
+                        self.queue_report(i);
+                    }
+                    // An error (a halted endpoint, or "stopped" for a slot just disabled) is not
+                    // asked again: a failing endpoint would otherwise interrupt without end.
+                }
+                TRB_PORT_STATUS_CHANGE => {
+                    let port = (param >> 24) as u8;
+                    let sc = self.r32(self.portsc(port));
+                    // Clear the change bits, without disabling the port (PED is write-1-to-clear).
+                    self.w32(
+                        self.portsc(port),
+                        (sc & !(PORT_PED | PORT_CHANGES)) | (sc & PORT_CHANGES),
+                    );
+                    if sc & PORT_PRC != 0 {
+                        self.reset_done = true;
+                    } else {
+                        self.events.push(Event::Port {
+                            port,
+                            connected: sc & PORT_CCS != 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits for the next command completion or control transfer event.
+    fn complete(&mut self, step: &'static str, wait: &mut dyn FnMut()) -> Result<u8, Error> {
+        for _ in 0..PATIENCE {
+            if let Some((code, slot)) = self.done.take() {
+                return match code {
+                    CC_SUCCESS | CC_SHORT_PACKET => Ok(slot),
+                    c => Err(Error::Completion(c, step)),
+                };
+            }
+            wait();
+            self.handle_interrupt();
+        }
+        Err(Error::Timeout(step))
+    }
+
+    fn command(&mut self, param: u64, control: u32, wait: &mut dyn FnMut()) -> Result<u8, Error> {
+        self.done = None;
+        self.cmd.push(param, 0, control);
+        self.w32(self.db, 0);
+        let step = match (control >> 10) & 0x3f {
+            TRB_ENABLE_SLOT => "enable slot",
+            TRB_ADDRESS_DEVICE => "address device",
+            TRB_EVALUATE_CONTEXT => "evaluate context",
+            TRB_CONFIGURE_EP => "configure endpoint",
+            _ => "command",
+        };
+        self.complete(step, wait)
+    }
+
+    /// A control transfer on endpoint 0 of `d`: `data` is the transfer buffer (the device's
+    /// control page) for `len` bytes, `input` the direction.
+    fn control(
+        &mut self,
+        ep0: &mut Ring,
+        slot: u8,
+        setup: [u8; 8],
+        buf_pa: u64,
+        wait: &mut dyn FnMut(),
+    ) -> Result<(), Error> {
+        let len = u16::from_le_bytes([setup[6], setup[7]]) as u32;
+        let input = setup[0] & 0x80 != 0;
+        // Setup: immediate data, transfer type 3 (IN data), 2 (OUT data) or 0 (none).
+        let trt = match (len, input) {
+            (0, _) => 0,
+            (_, true) => 3,
+            _ => 2,
+        };
+        ep0.push(
+            u64::from_le_bytes(setup),
+            8,
+            TRB_SETUP << 10 | 1 << 6 | trt << 16,
+        );
+        if len > 0 {
+            ep0.push(buf_pa, len, TRB_DATA << 10 | (input as u32) << 16);
+        }
+        // Status: the opposite direction of the data, interrupt on completion.
+        let status_in = len == 0 || !input;
+        ep0.push(0, 0, TRB_STATUS << 10 | (status_in as u32) << 16 | 1 << 5);
+        self.done = None;
+        self.w32(self.db + 4 * slot as usize, 1);
+        let step = match (setup[1], setup[3]) {
+            (6, 1) => "device descriptor",
+            (6, 2) => "configuration descriptor",
+            (6, _) => "report descriptor",
+            (9, _) => "set configuration",
+            (0x0b, _) => "set protocol",
+            _ => "control transfer",
+        };
+        self.complete(step, wait).map(drop)
+    }
+
+    /// Resets root port `port` (USB 2 ports need it; USB 3 ports enable themselves) and waits
+    /// until it is enabled. A reset puts the device at the default address 0, where VirtualBox
+    /// keeps one device per root hub (the last reset; the one before loses its address). So:
+    /// reset every port once (the firmware's addresses would clash with ours: VirtualBox uses
+    /// slot IDs as addresses), then reset and address one port at a time (`enumerate`).
+    pub fn reset_port(&mut self, port: u8, wait: &mut dyn FnMut()) -> Result<(), Error> {
+        let at = self.portsc(port);
+        let sc = self.r32(at);
+        self.reset_done = false;
+        self.w32(at, (sc & !(PORT_PED | PORT_CHANGES)) | PORT_PR);
+        for _ in 0..PATIENCE {
+            if self.reset_done && self.r32(at) & PORT_PED != 0 {
+                return Ok(());
+            }
+            wait();
+            self.handle_interrupt();
+        }
+        Err(Error::Timeout("port reset"))
+    }
+
+    /// Makes a usable HID device of what is plugged into root port `port`: slot, address,
+    /// descriptors, configuration, boot protocol (keyboards), interrupt-in endpoint. Its
+    /// reports arrive as `Event::Report`.
+    pub fn enumerate(
+        &mut self,
+        port: u8,
+        wait: &mut dyn FnMut(),
+        delay: &mut dyn FnMut(u32),
+    ) -> Result<&Device, Error> {
+        self.reset_port(port, wait)?;
+        // USB 2.0 §7.1.7.3: 10 ms of reset recovery before the first transaction.
+        delay(10);
+        let speed = self.speed(port);
+        let slot = self.command(0, TRB_ENABLE_SLOT << 10, wait)?;
+        match self.setup_device(slot, port, speed, wait, delay) {
+            Ok(d) => {
+                self.devices.push(d);
+                self.queue_report(self.devices.len() - 1);
+                Ok(self.devices.last().unwrap())
+            }
+            Err(e) => {
+                let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24, wait);
+                Err(e)
+            }
+        }
+    }
+
+    fn setup_device(
+        &mut self,
+        slot: u8,
+        port: u8,
+        speed: u32,
+        wait: &mut dyn FnMut(),
+        delay: &mut dyn FnMut(u32),
+    ) -> Result<Device, Error> {
+        let ctx = self.ctx;
+        let (out_ctx, out_pa) = self.page()?;
+        let (input, input_pa) = self.page()?;
+        let ep0_page = self.page()?;
+        let (ctrl, ctrl_pa) = self.page()?;
+        let int_page = self.page()?;
+        let report_buf = self.page()?;
+        let pages = vec![out_ctx, input, ep0_page.0, ctrl, int_page.0, report_buf.0];
+        let mut ep0 = Ring::new(ep0_page);
+        // SAFETY: the DCBAA has an entry per enabled slot.
+        unsafe { write_volatile((self.dcbaa + 8 * slot as usize) as *mut u64, out_pa) };
+        // Address Device: slot context and endpoint 0 (control).
+        let mps0: u32 = match speed {
+            4.. => 512,
+            3 => 64,
+            _ => 8,
+        };
+        w32_at(input + 4, 0b11); // add slot and EP0
+        let slot_ctx = input + ctx;
+        w32_at(slot_ctx, speed << 20 | 1 << 27);
+        w32_at(slot_ctx + 4, (port as u32) << 16);
+        let ep0_ctx = input + 2 * ctx;
+        w32_at(ep0_ctx + 4, 3 << 1 | 4 << 3 | mps0 << 16);
+        w32_at(ep0_ctx + 8, ep0.pa as u32 | 1);
+        w32_at(ep0_ctx + 12, (ep0.pa >> 32) as u32);
+        w32_at(ep0_ctx + 16, 8);
+        self.command(
+            input_pa,
+            TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24,
+            wait,
+        )?;
+        // USB 2.0 §9.2.6.3: 2 ms of recovery after SET_ADDRESS.
+        delay(2);
+        // GET_DESCRIPTOR(device), first 8 bytes: the real endpoint 0 packet size.
+        let read = |s: &mut Self, ep0: &mut Ring, setup: [u8; 8], wait: &mut dyn FnMut()| {
+            s.control(ep0, slot, setup, ctrl_pa, wait)
+        };
+        read(self, &mut ep0, [0x80, 6, 0, 1, 0, 0, 8, 0], wait)?;
+        // SAFETY: the control page; the device wrote 8 bytes.
+        let mps = unsafe { read_volatile((ctrl + 7) as *const u8) } as u32;
+        if speed < 3 && mps != mps0 && mps != 0 {
+            w32_at(input + 4, 0b10); // evaluate EP0
+            w32_at(ep0_ctx + 4, 3 << 1 | 4 << 3 | mps << 16);
+            self.command(
+                input_pa,
+                TRB_EVALUATE_CONTEXT << 10 | (slot as u32) << 24,
+                wait,
+            )?;
+        }
+        // The whole device descriptor: vendor and product.
+        read(self, &mut ep0, [0x80, 6, 0, 1, 0, 0, 18, 0], wait)?;
+        // SAFETY: the device wrote 18 bytes into the control page.
+        let id = unsafe {
+            (
+                read_volatile((ctrl + 8) as *const u16),
+                read_volatile((ctrl + 10) as *const u16),
+            )
+        };
+        // GET_DESCRIPTOR(configuration), all of it (one page at most).
+        read(self, &mut ep0, [0x80, 6, 0, 2, 0, 0, 9, 0], wait)?;
+        // SAFETY: the control page; bytes 2-3 are the total length.
+        let total = unsafe { read_volatile((ctrl + 2) as *const u16) }.min(PAGE as u16);
+        let t = total.to_le_bytes();
+        read(self, &mut ep0, [0x80, 6, 0, 2, 0, 0, t[0], t[1]], wait)?;
+        // SAFETY: the device wrote `total` bytes.
+        let config =
+            unsafe { core::slice::from_raw_parts(ctrl as *const u8, total as usize) }.to_vec();
+        let interfaces = hid_interfaces(&config);
+        let hid = parse_config(&config).ok_or(Error::Unsupported)?;
+        read(self, &mut ep0, [0x00, 9, hid.config, 0, 0, 0, 0, 0], wait)?;
+        let iface = hid.interface;
+        let mut report_descriptor = Vec::new();
+        let kind = if hid.boot_keyboard {
+            // SET_PROTOCOL(boot), SET_IDLE(0): a report only when keys change. VirtualBox's
+            // keyboard stalls SET_PROTOCOL (it only speaks the boot format anyway); a stall
+            // halts endpoint 0, so SET_IDLE is then skipped (endpoint 0 is not used again).
+            if read(self, &mut ep0, [0x21, 0x0b, 0, 0, iface, 0, 0, 0], wait).is_ok() {
+                let _ = read(self, &mut ep0, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], wait);
+            }
+            Kind::Keyboard
+        } else {
+            let len = hid.report_len.min(PAGE as u16).to_le_bytes();
+            read(
+                self,
+                &mut ep0,
+                [0x81, 6, 0, 0x22, iface, 0, len[0], len[1]],
+                wait,
+            )?;
+            // SAFETY: the device wrote the report descriptor into the control page.
+            report_descriptor =
+                unsafe { core::slice::from_raw_parts(ctrl as *const u8, hid.report_len as usize) }
+                    .to_vec();
+            let _ = read(self, &mut ep0, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], wait);
+            Kind::Pointer
+        };
+        // Configure Endpoint: the interrupt-in endpoint.
+        let dci = hid.endpoint * 2 + 1;
+        let int_in = Ring::new(int_page);
+        // SAFETY: a fresh input context.
+        unsafe { core::ptr::write_bytes(input as *mut u8, 0, PAGE) };
+        w32_at(input + 4, 1 | 1 << dci);
+        w32_at(slot_ctx, speed << 20 | (dci as u32) << 27);
+        w32_at(slot_ctx + 4, (port as u32) << 16);
+        let ep = input + (dci as usize + 1) * ctx;
+        // Interval: 2^n × 125 µs. Full/low speed devices give ms, faster ones an exponent.
+        let interval = if speed >= 3 {
+            (hid.interval as u32).clamp(1, 16) - 1
+        } else {
+            (hid.interval.max(1) as u32 * 8).ilog2()
+        };
+        let mp = hid.max_packet as u32;
+        w32_at(ep, interval << 16);
+        w32_at(ep + 4, 3 << 1 | 7 << 3 | mp << 16);
+        w32_at(ep + 8, int_in.pa as u32 | 1);
+        w32_at(ep + 12, (int_in.pa >> 32) as u32);
+        w32_at(ep + 16, mp | mp << 16);
+        self.command(input_pa, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24, wait)?;
+        let interval_ms = if speed >= 3 {
+            (1u32 << interval) / 8
+        } else {
+            hid.interval as u32
+        };
+        Ok(Device {
+            slot,
+            port,
+            kind,
+            report_descriptor,
+            interval_ms: interval_ms.max(1),
+            id,
+            interfaces,
+            dci,
+            max_packet: hid.max_packet,
+            int_in,
+            pages,
+            report_buf,
+        })
+    }
+
+    /// Asks device `i` for its next report.
+    fn queue_report(&mut self, i: usize) {
+        let d = &mut self.devices[i];
+        // Normal TRB: interrupt on completion (bit 5) and on short packets (bit 2).
+        d.int_in.push(
+            d.report_buf.1,
+            d.max_packet as u32,
+            TRB_NORMAL << 10 | 1 << 5 | 1 << 2,
+        );
+        let (slot, dci) = (d.slot, d.dci);
+        self.w32(self.db + 4 * slot as usize, dci as u32);
+    }
+
+    /// Forgets the device on `port` (unplugged): its slot is disabled, its pages reused.
+    pub fn remove(&mut self, port: u8, wait: &mut dyn FnMut()) {
+        while let Some(i) = self.devices.iter().position(|d| d.port == port) {
+            let d = self.devices.remove(i);
+            let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24, wait);
+            for va in d.pages {
+                self.free_pages.push(va - self.dma_va);
+            }
+        }
+    }
+}
+
+/// Subclass and protocol of every HID interface in a configuration descriptor.
+fn hid_interfaces(c: &[u8]) -> Vec<(u8, u8)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 9 <= c.len() && c[i] >= 2 {
+        if c[i + 1] == 4 && c[i + 5] == 3 {
+            out.push((c[i + 6], c[i + 7]));
+        }
+        i += c[i] as usize;
+    }
+    out
+}
+
+/// The HID interface found in a configuration descriptor.
+struct Hid {
+    config: u8,
+    interface: u8,
+    boot_keyboard: bool,
+    report_len: u16,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+}
+
+/// The first HID interface with an interrupt-in endpoint. Keyboards (boot protocol 1) are
+/// preferred when a device has several.
+fn parse_config(c: &[u8]) -> Option<Hid> {
+    let config = *c.get(5)?;
+    let mut found: Option<Hid> = None;
+    let mut current: Option<Hid> = None;
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let (len, kind) = (c[i] as usize, c[i + 1]);
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        match kind {
+            // Interface: class 3 (HID).
+            4 if len >= 9 => {
+                current = (d[5] == 3).then_some(Hid {
+                    config,
+                    interface: d[2],
+                    boot_keyboard: d[6] == 1 && d[7] == 1,
+                    report_len: 0,
+                    endpoint: 0,
+                    max_packet: 0,
+                    interval: 0,
+                });
+            }
+            // HID descriptor: the report descriptor's length.
+            0x21 if len >= 9 => {
+                if let Some(h) = current.as_mut() {
+                    h.report_len = u16::from_le_bytes([d[7], d[8]]);
+                }
+            }
+            // Endpoint: interrupt (3), IN (bit 7).
+            5 if len >= 7 && d[3] & 3 == 3 && d[2] & 0x80 != 0 => {
+                if let Some(mut h) = current.take() {
+                    h.endpoint = d[2] & 0xf;
+                    h.max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                    h.interval = d[6];
+                    if found
+                        .as_ref()
+                        .is_none_or(|f| !f.boot_keyboard && h.boot_keyboard)
+                    {
+                        found = Some(h);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_keyboard_interface_and_endpoint() {
+        // QEMU's usb-kbd: configuration, interface (HID boot keyboard), HID, endpoint 1 IN.
+        let c = [
+            9, 2, 34, 0, 1, 1, 0, 0xa0, 50, //
+            9, 4, 0, 0, 1, 3, 1, 1, 0, //
+            9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0, //
+            7, 5, 0x81, 3, 8, 0, 7,
+        ];
+        let h = parse_config(&c).unwrap();
+        assert!(h.boot_keyboard);
+        assert_eq!(
+            (h.config, h.interface, h.endpoint, h.max_packet, h.interval),
+            (1, 0, 1, 8, 7)
+        );
+        assert_eq!(h.report_len, 63);
+    }
+
+    #[test]
+    fn a_hub_is_not_a_hid_device() {
+        let c = [
+            9, 2, 25, 0, 1, 1, 0, 0xe0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 2, 0, 12,
+        ];
+        assert!(parse_config(&c).is_none());
+    }
+}

@@ -22,8 +22,31 @@ pub struct Device {
     pub irq: Option<usize>,
 }
 
-/// First node with `compatible` string `compat`.
+/// VirtualBox with its serial port off (the release OVA) has no PL011, and moves the
+/// PL031 and PL061 up into the places (address and interrupt) of the PL011 and the PL031. The
+/// DTB built into the kernel describes the machine with the serial port (ADR-16);
+/// `console::init` finds out which one this is.
+static NO_UART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_no_uart() {
+    NO_UART.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// First node with `compatible` string `compat`, as this machine has it.
 pub fn device(dtb: &Fdt, compat: &str) -> Option<Device> {
+    if NO_UART.load(core::sync::atomic::Ordering::Relaxed) {
+        match compat {
+            "arm,pl011" => return None,
+            "arm,pl031" => return node(dtb, "arm,pl011"),
+            "arm,pl061" => return node(dtb, "arm,pl031"),
+            _ => {}
+        }
+    }
+    node(dtb, compat)
+}
+
+/// First node with `compatible` string `compat`, as the DTB says.
+fn node(dtb: &Fdt, compat: &str) -> Option<Device> {
     let node = dtb.find_compatible(&[compat])?;
     let reg = node.reg()?.next()?;
     // GIC binding: <type number flags>; type 0 = SPI (ID number + 32), 1 = PPI (number + 16).
@@ -92,7 +115,11 @@ pub fn pcie(dtb: &Fdt) -> Option<Pcie> {
     // entry 0 is device 0, INTA. shortcut: assumes the GIC has 2 address cells (true on both
     // targets); read #address-cells of the GIC if another DTB differs.
     let map = cells("interrupt-map")?;
-    let irq = 32 + *map.get(8)? as usize;
+    let mut irq = 32 + *map.get(8)? as usize;
+    // Without its serial port, VirtualBox numbers the PCIe lines one lower too (`NO_UART`).
+    if NO_UART.load(core::sync::atomic::Ordering::Relaxed) {
+        irq -= 1;
+    }
     Some(Pcie {
         ecam,
         mmio,

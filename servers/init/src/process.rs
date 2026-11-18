@@ -60,6 +60,9 @@ const SERVER_LIMIT: u64 = 2 << 20;
 pub const SYSTEM_RESERVE: u64 = 8 << 20;
 /// A large page (heap growth in 2 MiB pieces).
 const LARGE: usize = 2 << 20;
+/// PCI command register bits.
+const BUS_MASTER: u16 = 1 << 2;
+const INTX_DISABLE: u16 = 1 << 10;
 /// Where `init` maps a frame for a moment to fill it.
 const SCRATCH: usize = 0x60_0000_0000;
 /// `init`'s side of each process's `init` session: one page per process index.
@@ -164,6 +167,9 @@ struct Process {
     net_frames: Vec<Slot>,
     /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
     exec_frames: Vec<Slot>,
+    /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
+    /// framebuffer (`FRAMEBUFFER`). Freed when replaced.
+    display: Vec<Slot>,
     /// Who it runs as: carried in its badges, so servers know without asking.
     uid: u32,
     gid: u32,
@@ -175,6 +181,10 @@ struct Process {
     parent: Option<usize>,
     /// The shell `init` started: restarted when it ends, never ended by Ctrl+C.
     leader: bool,
+    /// Its terminal on `ui` (0: the console), inherited from its parent.
+    tty: u8,
+    /// The user's desktop session (`SpawnHeader::session`): its console badges say so.
+    session: bool,
 }
 
 impl Process {
@@ -187,13 +197,16 @@ impl Process {
 /// The hardware the system servers drive, read from the DTB once.
 #[derive(Clone)]
 struct Hw {
-    uart_spi: usize,
+    /// The PL011's interrupt; `None`: no serial port.
+    uart_spi: Option<usize>,
     uart_quirk: bool,
     rtc: u64,
     /// The PL061's address and interrupt, when it has a power button.
     gpio: Option<(u64, usize)>,
     power: Option<u32>,
     pcie: Option<crate::dtb::Pcie>,
+    /// The `fw_cfg` device's registers, for `ui`'s `ramfb`.
+    fw_cfg: Option<u64>,
 }
 
 fn ui_page() -> &'static abi::UiPage {
@@ -227,7 +240,18 @@ struct PciLine {
     pending: u8,
     /// `init`'s badged send cap the line signals once shared.
     to_init: Option<Slot>,
+    /// Interrupts since `window` began (counter ticks), to catch a storm.
+    window: u64,
+    count: u32,
+    /// A storming line is acknowledged only at this time (counter ticks).
+    held_until: Option<u64>,
 }
+
+/// More interrupts than this in 10 ms on a shared line is a storm: a device asserting it that
+/// no driver clears (VirtualBox may keep the line up after a driver dies; the earlier open
+/// issue). Its acknowledgement then waits 1 ms, so the storm cannot keep `init` (the highest
+/// priority) from answering anyone else, such as the new driver that will clear the device.
+const STORM: u32 = 500;
 
 /// A process blocked in `WAIT`: its saved reply cap.
 struct Waiter {
@@ -236,8 +260,42 @@ struct Waiter {
     reply: Slot,
 }
 
+/// Log lines that programs can cause at will (their faults, their refused requests): at most
+/// `PER_SECOND` a second, so a program cannot flood the system log. The rest are counted.
+#[derive(Default)]
+struct LogLimit {
+    window: u64,
+    lines: u32,
+    dropped: u32,
+}
+
+impl LogLimit {
+    const PER_SECOND: u32 = 20;
+
+    /// Whether to log one more such line now.
+    fn allow(&mut self) -> bool {
+        let (now, hz) = (crate::counter(), crate::counter_hz());
+        if now.saturating_sub(self.window) >= hz {
+            // shortcut: the count is reported with the next such line, not when the flood stops.
+            if self.dropped > 0 {
+                log::warn!(
+                    "{} messages caused by programs were not logged",
+                    self.dropped
+                );
+            }
+            (self.window, self.lines, self.dropped) = (now, 0, 0);
+        }
+        self.lines += 1;
+        if self.lines > Self::PER_SECOND {
+            self.dropped += 1;
+        }
+        self.lines <= Self::PER_SECOND
+    }
+}
+
 pub struct Processes {
     ep: Slot,
+    noisy: LogLimit,
     /// On the heap: `init`'s stack has no guard page, and the table is about 30 KB.
     procs: Vec<Option<Process>>,
     next_pid: Pid,
@@ -285,7 +343,14 @@ pub struct Processes {
     leader_image: Option<Vec<u8>>,
     /// Send cap to `ui`'s notification (`NOTIFY_LOG`).
     ui_signal: Option<Slot>,
-    foreground: Option<usize>,
+    /// Send cap to `ui`'s notification with `NOTIFY_USB_START`.
+    ui_usb_start: Option<Slot>,
+    /// `devices` said it is up (`DEVICES_READY`): `ui` may call it.
+    devices_ready: bool,
+    /// Per terminal: the process that gets its input.
+    foreground: [Option<usize>; abi::TTYS],
+    /// The process whose window has the focus (`FOCUS`), running a step above the others.
+    focused: Option<usize>,
     exited: Vec<(Pid, i64)>,
     waiters: Vec<Waiter>,
     /// RAM at boot, for `MEMINFO`.
@@ -309,6 +374,7 @@ impl Processes {
             ep,
             procs: (0..MAX_PROCESSES).map(|_| None).collect(),
             next_pid: 1,
+            noisy: LogLimit::default(),
             ui: None,
             devices: None,
             fs: None,
@@ -336,7 +402,10 @@ impl Processes {
             devices_started: false,
             leader_image: None,
             ui_signal: None,
-            foreground: None,
+            ui_usb_start: None,
+            devices_ready: false,
+            foreground: [None; abi::TTYS],
+            focused: None,
             exited: Vec::new(),
             waiters: Vec::new(),
             total_ram,
@@ -375,6 +444,8 @@ impl Processes {
             true,
             (0, 0, 0),
             limit,
+            Some(0),
+            false,
         );
         self.leader_image = Some(image);
         let pid = started?;
@@ -401,16 +472,17 @@ impl Processes {
     /// from the DTB; the IRQ handlers are created now, while `init` holds IRQControl, and stay
     /// `init`'s, so each service can start again.
     pub fn start_servers(&mut self, dtb: &fdt::Fdt) -> Result<(), SpawnError> {
-        let pl011 = crate::dtb::device(dtb, "arm,pl011").ok_or(SpawnError::NoSuchProgram)?;
+        let pl011 = crate::dtb::device(dtb, "arm,pl011");
         let rtc = crate::dtb::device(dtb, "arm,pl031").ok_or(SpawnError::NoSuchProgram)?;
         let gpio = crate::dtb::device(dtb, "arm,pl061");
         let hw = Hw {
-            uart_spi: pl011.irq.ok_or(SpawnError::NoSuchProgram)?,
+            uart_spi: pl011.and_then(|d| d.irq),
             uart_quirk: crate::dtb::has_property(dtb, "arm,pl011", "os,imsc-inverted"),
             rtc: rtc.paddr,
             power: crate::dtb::power_button_pin(dtb).filter(|_| gpio.is_some()),
             gpio: gpio.and_then(|g| Some((g.paddr, g.irq?))),
             pcie: crate::dtb::pcie(dtb),
+            fw_cfg: crate::dtb::device(dtb, "qemu,fw-cfg-mmio").map(|d| d.paddr),
         };
         let handler = |spi: usize| {
             res::with(|r| -> Result<Slot, SpawnError> {
@@ -422,7 +494,7 @@ impl Processes {
                 Ok(irq)
             })
         };
-        self.ui_irq = Some(handler(hw.uart_spi)?);
+        self.ui_irq = hw.uart_spi.map(handler).transpose()?;
         if let (Some((_, spi)), Some(_)) = (hw.gpio, hw.power) {
             self.gpio_irq = Some(handler(spi)?);
         }
@@ -475,28 +547,42 @@ impl Processes {
                     vspace::map(r, ROOT, VSPACE.cap(), page, INIT_UI_PAGE, Rights::RW)?;
                     Ok(page)
                 })?;
-                ui_page().foreground.store(u32::MAX, Ordering::Release);
+                ui_page()
+                    .foreground
+                    .iter()
+                    .for_each(|f| f.store(u32::MAX, Ordering::Release));
                 self.ui_page = Some(page);
                 page
             }
         };
         let quirk = self.hw.as_ref().is_some_and(|h| h.uart_quirk);
-        let strings: &[&str] = if quirk {
-            &["ui", "imsc-inverted"]
-        } else {
-            &["ui"]
-        };
-        let irq = self.ui_irq.ok_or(SpawnError::NoSuchProgram)?;
+        let fw_cfg = self.hw.as_ref().and_then(|h| h.fw_cfg);
+        let mut strings = alloc::vec!["ui"];
+        if quirk {
+            strings.push("imsc-inverted");
+        }
+        if fw_cfg.is_some() {
+            strings.push("fw-cfg");
+        }
+        let irq = self.ui_irq;
+        let uart = crate::console::uart_frame();
+        if uart == 0 {
+            strings.push("no-uart");
+        }
         if let Some(old) = self.ui_signal.take() {
             let _ = res::delete(old); // its notification died with the old ui
         }
+        if let Some(old) = self.ui_usb_start.take() {
+            let _ = res::delete(old);
+        }
+        let mut usb_start = None;
         let memory = self.memory_of(Kind::Ui);
         let mut signal = None;
         let ui = self.create(
             Kind::Ui,
             UI,
             "ui",
-            strings,
+            &strings,
             PRIO_UI,
             None,
             (0, 0, 0),
@@ -509,6 +595,7 @@ impl Processes {
                     .map_err(kernel)?;
                 vspace::map(r, owner, p.vspace, copy, abi::UI_PAGE, Rights::RW)?;
                 let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
                 let send = r.alloc_copy(ROOT)?;
                 abs(send)
                     .mint(
@@ -518,23 +605,76 @@ impl Processes {
                     )
                     .map_err(kernel)?;
                 signal = Some(send);
-                // The frame init printed through so far; init keeps it for panics only.
-                let frame = r.alloc_copy(owner)?;
-                abs(frame)
-                    .copy(&abs(crate::console::uart_frame()), CapRights::all())
+                let start = r.alloc_copy(ROOT)?;
+                abs(start)
+                    .mint(
+                        &abs(ntfn),
+                        CapRights::write_only(),
+                        abi::NOTIFY_BADGE | abi::NOTIFY_USB_START,
+                    )
                     .map_err(kernel)?;
-                vspace::map(r, owner, p.vspace, frame, abi::UART, Rights::Device)?;
-                bind_irq(r, owner, p, irq, ntfn)
+                usb_start = Some(start);
+                // The frame init printed through so far; init keeps it for panics only.
+                if uart != 0 {
+                    let frame = r.alloc_copy(owner)?;
+                    abs(frame)
+                        .copy(&abs(uart), CapRights::all())
+                        .map_err(kernel)?;
+                    vspace::map(r, owner, p.vspace, frame, abi::UART, Rights::Device)?;
+                }
+                if let Some(pa) = fw_cfg {
+                    let regs = r.alloc_device(owner, FrameObjectType::GRANULE.blueprint(), pa)?;
+                    vspace::map(r, owner, p.vspace, regs, abi::FW_CFG, Rights::Device)?;
+                }
+                match irq {
+                    Some(irq) => bind_irq(r, owner, p, irq, ntfn),
+                    None => Ok(()),
+                }
             },
         )?;
         self.ui = Some(ui);
         self.ui_signal = signal;
+        self.ui_usb_start = usb_start;
         if let Some(signal) = signal {
             crate::console::hand_over(INIT_UI_PAGE, signal);
         }
         self.service_started(crate::services::Which::Ui, ui);
         if restart {
             self.reconnect_ui()?;
+        }
+        self.give_ui_devices()
+    }
+
+    /// Once `devices` is up (`DEVICES_READY`), `ui` gets a handle to it (PCI list, sleeps, its
+    /// key-repeat alarm), `devices` a send cap for that alarm, and `ui` starts USB.
+    /// Earlier, `ui` calling `devices` while `devices` prints through `ui` would deadlock.
+    fn give_ui_devices(&mut self) -> Result<(), SpawnError> {
+        let (Some(ui), Some(devices), true) = (self.ui, self.devices, self.devices_ready) else {
+            return Ok(());
+        };
+        let u = self.procs[ui].as_ref().unwrap();
+        let d = self.procs[devices].as_ref().unwrap();
+        let (ui_cnode, ui_ntfn) = (u.cnode, u.ntfn.ok_or(SpawnError::NoSuchProgram)?);
+        let (dev_ep, dev_cnode) = (d.ep, d.cnode);
+        let slot = slot_in(ui_cnode, abi::CAP_DEVICES);
+        let _ = slot.delete();
+        slot.mint(
+            &abs(dev_ep),
+            CapRights::new(true, false, false, true),
+            ipc::badge(ui as u64, 0),
+        )
+        .map_err(kernel)?;
+        let alarm = slot_in(dev_cnode, abi::CAP_UI_ALARM);
+        let _ = alarm.delete();
+        alarm
+            .mint(
+                &abs(ui_ntfn),
+                CapRights::write_only(),
+                abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
+            )
+            .map_err(kernel)?;
+        if let Some(start) = self.ui_usb_start {
+            cap::<sel4::cap_type::Notification>(start).signal();
         }
         Ok(())
     }
@@ -583,7 +723,7 @@ impl Processes {
             |r, p| {
                 let owner = owner_of(p.index);
                 // A console, for its messages (the entropy measurement at start).
-                frames = console(r, p, ui, ui_ep, ui_vspace)?;
+                frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
                 let device = FrameObjectType::GRANULE.blueprint();
                 let frame = r.alloc_device(owner, device, hw.rtc)?;
                 vspace::map(r, owner, p.vspace, frame, abi::RTC, Rights::Device)?;
@@ -745,7 +885,7 @@ impl Processes {
             memory,
             |r, p| {
                 let owner = owner_of(p.index);
-                frames = console(r, p, ui, ui_ep, ui_vspace)?;
+                frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
                 p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
                 let ntfn = bind_notification(r, owner, p)?;
                 p.copy(abi::CAP_NOTIFICATION, ntfn)?;
@@ -855,7 +995,7 @@ impl Processes {
             memory,
             |r, p| {
                 let owner = owner_of(p.index);
-                frames = console(r, p, ui, ui_ep, ui_vspace)?;
+                frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
                 p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
                 // Files (`/etc/network`), as root.
                 if let Some((fs, fs_ep, fs_vspace)) = fs {
@@ -1086,7 +1226,14 @@ impl Processes {
 
     /// Asks `devices` to signal `init` at the earliest pending restart.
     fn set_timer(&mut self) {
-        let Some(deadline) = self.services.iter().filter_map(|s| s.due).min() else {
+        let lines = self.pci_lines.iter().filter_map(|l| l.held_until);
+        let Some(deadline) = self
+            .services
+            .iter()
+            .filter_map(|s| s.due)
+            .chain(lines)
+            .min()
+        else {
             return;
         };
         if let Some(signal) = self.dev_signal.filter(|_| self.devices.is_some()) {
@@ -1098,6 +1245,15 @@ impl Processes {
     /// `init`'s notification fired (`devices` at `init_deadline`): start what is due.
     fn timer_fired(&mut self) {
         let now = crate::counter();
+        // Storming lines held back long enough: acknowledged now (fire again if still up).
+        for (line, l) in self.pci_lines.iter_mut().enumerate() {
+            if l.held_until.is_some_and(|t| t <= now) {
+                l.held_until = None;
+                if let Some(irq) = self.pci_irqs[line] {
+                    let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
+                }
+            }
+        }
         let due: Vec<crate::services::Which> = self
             .services
             .iter()
@@ -1150,7 +1306,7 @@ impl Processes {
                 s.mint(
                     &abs(ui_ep),
                     CapRights::new(true, false, false, true),
-                    ipc::badge(j as u64, h),
+                    console_badge(j as u64, h, (p.uid, p.tty, p.session)),
                 )
                 .map_err(kernel)?;
             }
@@ -1173,7 +1329,9 @@ impl Processes {
                 Ok(())
             })?;
         }
-        self.set_foreground(self.foreground);
+        for (tty, fg) in self.foreground.into_iter().enumerate() {
+            self.set_foreground(tty, fg);
+        }
         Ok(())
     }
 
@@ -1311,6 +1469,8 @@ impl Processes {
             focus,
             (0, 0, 0),
             PROCESS_LIMIT,
+            None,
+            false,
         )
     }
 
@@ -1328,8 +1488,15 @@ impl Processes {
         focus: bool,
         ids: (u32, u32, u32),
         limit: u64,
+        tty: Option<u8>,
+        session: bool,
     ) -> Result<Pid, SpawnError> {
         let uid = ids.0;
+        // Its terminal: the one asked for, else its parent's (ui checks who may use it).
+        let tty = tty
+            .or_else(|| parent.and_then(|i| self.procs[i].as_ref()).map(|p| p.tty))
+            .unwrap_or(0)
+            .min(abi::TTYS as u8 - 1);
         let connect = match connect {
             Some(pid) => Some(self.find(pid).ok_or(SpawnError::NoSuchProgram)?),
             None => None,
@@ -1350,7 +1517,7 @@ impl Processes {
                 let owner = owner_of(p.index);
                 let me = p.index as u64;
                 if let Some((ui, ep, vspace)) = servers[0] {
-                    ui_frames = console(r, p, ui, ep, vspace)?;
+                    ui_frames = console(r, p, ui, ep, vspace, (uid, tty, session))?;
                 }
                 if let Some((_, ep, _)) = servers[1] {
                     p.mint(abi::CAP_DEVICES, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
@@ -1404,8 +1571,10 @@ impl Processes {
         self.procs[index].as_mut().unwrap().net_frames = net_frames;
         self.procs[index].as_mut().unwrap().fs_frames = fs_frames;
         self.procs[index].as_mut().unwrap().ui_frames = ui_frames;
+        self.procs[index].as_mut().unwrap().tty = tty;
+        self.procs[index].as_mut().unwrap().session = session;
         if focus {
-            self.set_foreground(Some(index));
+            self.set_foreground(tty as usize, Some(index));
         }
         Ok(self.procs[index].as_ref().unwrap().pid)
     }
@@ -1490,6 +1659,7 @@ impl Processes {
             pci: Vec::new(),
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
+            display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
             ruid: ids.2,
@@ -1497,6 +1667,8 @@ impl Processes {
             priority,
             parent,
             leader: false,
+            tty: 0,
+            session: false,
         });
         Ok(index)
     }
@@ -1518,8 +1690,10 @@ impl Processes {
     /// Frees process `index`, wakes whoever waits for it, and keeps its exit code otherwise.
     fn end(&mut self, index: usize, code: i64) {
         let p = self.procs[index].take().expect("live process");
+        // Its devices stop before its memory is freed: no more DMA into frames that go to
+        // others next (a NIC keeps receiving), and no interrupt nobody will clear.
         for &bdf in &p.pci {
-            let _ = self.pci_intx(bdf, false);
+            let _ = self.pci_command(bdf, INTX_DISABLE, BUS_MASTER);
         }
         // Its IRQ send caps are freed with it (owned by it). A shared line it had not
         // finished with must not stay masked.
@@ -1559,9 +1733,13 @@ impl Processes {
             }
             self.exited.push((p.pid, code));
         }
-        if self.foreground == Some(index) {
+        let tty = p.tty as usize;
+        if self.foreground[tty] == Some(index) {
             let back = p.parent.filter(|&i| self.procs[i].is_some());
-            self.set_foreground(back);
+            self.set_foreground(tty, back);
+        }
+        if self.focused == Some(index) {
+            self.focused = None;
         }
         use crate::services::Which;
         let which = match p.kind {
@@ -1581,6 +1759,7 @@ impl Processes {
             }
             Kind::Devices => {
                 self.devices = None;
+                self.devices_ready = false;
                 let w = &dev_page().waiting;
                 self.fail_owed(&w.current, &w.deferred);
             }
@@ -1601,16 +1780,38 @@ impl Processes {
         }
     }
 
-    /// Gives console input to process `index`: written to the page shared with `ui`, then a
-    /// signal. Never blocks on `ui`.
-    fn set_foreground(&mut self, index: Option<usize>) {
-        self.foreground = index;
+    /// Gives terminal `tty`'s input to process `index`: written to the page shared with `ui`,
+    /// then a signal. Never blocks on `ui`.
+    fn set_foreground(&mut self, tty: usize, index: Option<usize>) {
+        self.foreground[tty] = index;
         if let Some(signal) = self.ui_signal {
             // SAFETY: mapped in start_servers; init and ui only touch it atomically.
             let page = unsafe { &*(INIT_UI_PAGE as *const abi::UiPage) };
             let value = index.map_or(u32::MAX, |i| i as u32);
-            page.foreground.store(value, Ordering::Release);
+            page.foreground[tty].store(value, Ordering::Release);
             cap::<sel4::cap_type::Notification>(signal).signal();
+        }
+    }
+
+    /// `FOCUS`: process `index` (its window has the focus) runs one step above the other
+    /// programs; the one before goes back to its own priority (ADR-14).
+    fn focus(&mut self, index: usize) {
+        let set = |p: &Process, prio: u8| {
+            let _ =
+                cap::<sel4::cap_type::Tcb>(p.tcb).tcb_set_priority(TCB.cap(), prio as sel4::Word);
+        };
+        if let Some(p) = self.focused.and_then(|i| self.procs[i].as_ref()) {
+            set(p, p.priority);
+        }
+        self.focused = None;
+        if let Some(p) = self
+            .procs
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|p| p.kind == Kind::Program)
+        {
+            set(p, p.priority + 1);
+            self.focused = Some(index);
         }
     }
 
@@ -1681,6 +1882,7 @@ impl Processes {
             let (pid, name) = (p.pid, p.name());
             let fault = sel4::with_ipc_buffer(|b| sel4::Fault::new(b, &info));
             match fault {
+                _ if !self.noisy.allow() => {}
                 sel4::Fault::VmFault(f) => log::warn!(
                     "pid {pid} ({name}): {} at {:#x}, pc {:#x}; killed",
                     if f.is_prefetch() {
@@ -1704,7 +1906,10 @@ impl Processes {
             let m = b.msg_regs();
             [m[0], m[1], m[2]]
         });
-        let response = match Request::decode(info.label(), words) {
+        // A shorter message leaves stale words (another caller's) in the registers read above.
+        let request =
+            Request::decode(info.label(), words).filter(|_| info.length() >= ipc::REQUEST_WORDS);
+        let response = match request {
             Some(req) if req.op == Op::Control => match self.control(index, req) {
                 Some(r) => r,
                 None => return, // no reply now: deferred, or the caller ended
@@ -1735,13 +1940,36 @@ impl Processes {
                 Ok(pa) => Response::ok(pa),
                 Err(e) => Response::err(e.status()),
             },
-            abi::init::POWER_BUTTON if Some(index) == self.devices => match self.fs_power {
-                Some(power) if self.fs.is_some() => {
-                    cap::<sel4::cap_type::Notification>(power).signal();
-                    Response::ok(0)
+            abi::init::FRAMEBUFFER if Some(index) == self.ui => {
+                match self.framebuffer(index, req.offset as usize) {
+                    Ok(pa) => Response::ok(pa),
+                    Err(e) => Response::err(e.status()),
                 }
-                _ => Response::err(Status::NotFound),
-            },
+            }
+            abi::init::SURFACE if Some(index) == self.ui => {
+                match self.surface(index, req.offset as usize, req.len as usize) {
+                    Ok(()) => Response::ok(0),
+                    Err(e) => Response::err(e.status()),
+                }
+            }
+            abi::init::DEVICES_READY if Some(index) == self.devices => {
+                self.devices_ready = true;
+                match self.give_ui_devices() {
+                    Ok(()) => Response::ok(0),
+                    Err(e) => Response::err(e.status()),
+                }
+            }
+            // From `devices` (the power button), or `ui` (Tắt máy in the desktop's menu: whoever
+            // sits at the screen may power off, as they may press the VM's power button).
+            abi::init::POWER_BUTTON if Some(index) == self.devices || Some(index) == self.ui => {
+                match self.fs_power {
+                    Some(power) if self.fs.is_some() => {
+                        cap::<sel4::cap_type::Notification>(power).signal();
+                        Response::ok(0)
+                    }
+                    _ => Response::err(Status::NotFound),
+                }
+            }
             abi::init::NET_IMAGE if Some(index) == self.fs => {
                 let len = req.offset as usize;
                 let result = self.map_exec(index, len).and_then(|copies| {
@@ -1772,10 +2000,12 @@ impl Processes {
             abi::init::EXEC_BUFFER => match self.exec_buffer(index, req.offset as usize) {
                 Ok(()) => Response::ok(0),
                 Err(e) => {
-                    log::warn!(
-                        "process {index}: EXEC buffer of {} bytes: {e:?}",
-                        req.offset
-                    );
+                    if self.noisy.allow() {
+                        log::warn!(
+                            "process {index}: EXEC buffer of {} bytes: {e:?}",
+                            req.offset
+                        );
+                    }
                     Response::err(e.status())
                 }
             },
@@ -1880,7 +2110,8 @@ impl Processes {
                 Response::ok(0)
             }
             abi::init::INTERRUPT if Some(index) == self.ui => {
-                if let Some(fg) = self.foreground
+                let tty = (req.offset as usize).min(abi::TTYS - 1);
+                if let Some(fg) = self.foreground[tty]
                     && self.procs[fg]
                         .as_ref()
                         .is_some_and(|p| p.kind == Kind::Program && !p.leader)
@@ -1888,6 +2119,20 @@ impl Processes {
                     self.end(fg, abi::init::KILLED);
                 }
                 Response::ok(0)
+            }
+            abi::init::FOCUS if Some(index) == self.ui => {
+                self.focus(req.offset as usize);
+                Response::ok(0)
+            }
+            abi::init::END if Some(index) == self.ui => {
+                let target = req.offset as usize;
+                match self.procs.get(target).and_then(Option::as_ref) {
+                    Some(p) if p.kind == Kind::Program && !p.leader => {
+                        self.end(target, abi::init::KILLED);
+                        Response::ok(0)
+                    }
+                    _ => Response::err(Status::NotPermitted),
+                }
             }
             abi::init::EXIT => {
                 self.end(index, req.offset as i64);
@@ -1957,7 +2202,7 @@ impl Processes {
                 // Children run as their parent; a root process may choose another user.
                 let pick = |asked: u32, own: u32| if asked == u32::MAX { own } else { asked };
                 let ids = (pick(h.uid, p.uid), pick(h.gid, p.gid), p.uid);
-                if p.uid != 0 && (ids.0 != p.uid || ids.1 != p.gid) {
+                if p.uid != 0 && (ids.0 != p.uid || ids.1 != p.gid || h.session != 0) {
                     self.free_exec(index);
                     return Some(Response::err(Status::NotPermitted));
                 }
@@ -1982,6 +2227,8 @@ impl Processes {
                             h.focus != 0,
                             ids,
                             PROCESS_LIMIT,
+                            (h.tty != u32::MAX).then_some(h.tty.min(255) as u8),
+                            h.session != 0,
                         );
                         unmap_exec(copies);
                         r
@@ -1990,7 +2237,9 @@ impl Processes {
                 match result {
                     Ok(pid) => Response::ok(pid),
                     Err(e) => {
-                        log::warn!("spawn {name}: {e:?}");
+                        if self.noisy.allow() {
+                            log::warn!("spawn {name}: {e:?}");
+                        }
                         Response::err(e.status())
                     }
                 }
@@ -2005,10 +2254,11 @@ impl Processes {
     fn map_pci(&mut self, index: usize, arg: u64) -> Result<usize, SpawnError> {
         let (bdf, bar) = ((arg & 0xff) as usize, (arg >> 8) as usize);
         let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
-        // The function has a driver again: it may interrupt.
+        // Its driver: DMA allowed again (stopped when a previous driver ended); INTx comes
+        // back on when it takes its line (`PCI_IRQ`).
         if !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
             self.procs[index].as_mut().unwrap().pci.push(bdf);
-            self.pci_intx(bdf, true)?;
+            self.pci_command(bdf, BUS_MASTER, 0)?;
         }
         if bar == abi::init::PCI_CONFIG_BAR as usize {
             // The function's configuration page, for drivers that find their registers through
@@ -2086,10 +2336,10 @@ impl Processes {
         Ok(va)
     }
 
-    /// Allows or forbids PCI function `bdf` to assert its INTx line (command register bit 10).
-    /// A driver that ends may leave its device asserting a line it shares with others, which
-    /// nobody would then clear; disabled, the device lets the line go (ADR-24).
-    fn pci_intx(&self, bdf: usize, on: bool) -> Result<(), SpawnError> {
+    /// Sets and clears bits of PCI function `bdf`'s command register: `INTX_DISABLE` (a driver
+    /// that ends may leave its device asserting a line it shares with others, which nobody
+    /// would then clear, ADR-24) and `BUS_MASTER` (DMA).
+    fn pci_command(&self, bdf: usize, set: u16, clear: u16) -> Result<(), SpawnError> {
         let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
         res::with(|r| -> Result<(), SpawnError> {
             let copy = r.alloc_copy(ROOT)?;
@@ -2102,7 +2352,7 @@ impl Processes {
             // 16 bits at offset 4.
             unsafe {
                 let v = command.read_volatile();
-                command.write_volatile(if on { v & !0x400 } else { v | 0x400 });
+                command.write_volatile(v & !clear | set);
             }
             cap::<sel4::cap_type::UnspecifiedPage>(copy)
                 .frame_unmap()
@@ -2123,6 +2373,12 @@ impl Processes {
         let p = self.procs[index].as_ref().unwrap();
         let ntfn = p.ntfn.ok_or(SpawnError::NoSuchProgram)?;
         let (owner, cnode) = (owner_of(index), p.cnode);
+        // ui keeps the UART's handler in CAP_IRQ: its PCI line (xHCI) goes elsewhere.
+        let irq_slot = |kind: Kind| match kind {
+            Kind::Ui => (abi::CAP_USB_IRQ, abi::NOTIFY_USB),
+            _ => (abi::CAP_IRQ, abi::NOTIFY_IRQ),
+        };
+        let (my_slot, my_badge) = irq_slot(p.kind);
         let irq = self.pci_irqs[line].ok_or(SpawnError::NoSuchProgram)?;
         let init_ntfn = self.init_ntfn.ok_or(SpawnError::NoSuchProgram)?;
         let l = &mut self.pci_lines[line];
@@ -2147,14 +2403,18 @@ impl Processes {
         let shared = l.shared || !others.is_empty();
         let switching = shared && !l.shared;
         let to_init = l.to_init;
-        let cnode_of = |i: usize| self.procs[i].as_ref().map(|p| p.cnode);
-        let other_cnodes: Vec<(usize, Slot)> = others
+        let cnode_of = |i: usize| {
+            self.procs[i]
+                .as_ref()
+                .map(|p| (p.cnode, irq_slot(p.kind).0))
+        };
+        let other_cnodes: Vec<(usize, (Slot, usize))> = others
             .iter()
             .filter_map(|&(j, i)| Some((j, cnode_of(i)?)))
             .collect();
-        // A driver's CAP_IRQ on a shared line: its "acknowledge" signals init instead.
-        let ack_cap = |cnode: Slot, k: usize| -> Result<(), SpawnError> {
-            let slot = slot_in(cnode, abi::CAP_IRQ);
+        // A driver's IRQ cap on a shared line: its "acknowledge" signals init instead.
+        let ack_cap = |(cnode, irq_cap): (Slot, usize), k: usize| -> Result<(), SpawnError> {
+            let slot = slot_in(cnode, irq_cap);
             let _ = slot.delete();
             slot.mint(
                 &abs(init_ntfn),
@@ -2169,14 +2429,14 @@ impl Processes {
                 .mint(
                     &abs(ntfn),
                     CapRights::write_only(),
-                    abi::NOTIFY_BADGE | abi::NOTIFY_IRQ,
+                    abi::NOTIFY_BADGE | my_badge,
                 )
                 .map_err(kernel)?;
             if !shared {
                 cap::<sel4::cap_type::IrqHandler>(irq)
                     .irq_handler_set_notification(cap(send))
                     .map_err(kernel)?;
-                let slot = slot_in(cnode, abi::CAP_IRQ);
+                let slot = slot_in(cnode, my_slot);
                 let _ = slot.delete();
                 slot.copy(&abs(irq), CapRights::all()).map_err(kernel)?;
                 return Ok((send, None));
@@ -2205,7 +2465,7 @@ impl Processes {
                     ack_cap(c, j)?;
                 }
             }
-            ack_cap(cnode, k)?;
+            ack_cap((cnode, my_slot), k)?;
             Ok((send, new_to_init))
         })?;
         let l = &mut self.pci_lines[line];
@@ -2226,6 +2486,13 @@ impl Processes {
                 others.len() + 1
             );
         }
+        // Its devices may interrupt again (disabled when a previous driver ended), now that it
+        // is there to clear them: earlier, a device still asserting the line would fire it
+        // with no driver to answer.
+        let bdfs = self.procs[index].as_ref().unwrap().pci.clone();
+        for bdf in bdfs {
+            self.pci_command(bdf, 0, INTX_DISABLE)?;
+        }
         Ok(())
     }
 
@@ -2237,9 +2504,26 @@ impl Processes {
             return;
         }
         l.pending &= !(1 << k);
-        if l.pending == 0
-            && let Some(irq) = self.pci_irqs[line]
-        {
+        if l.pending != 0 {
+            return;
+        }
+        let (now, hz) = (crate::counter(), crate::counter_hz());
+        if now.saturating_sub(l.window) > hz / 100 {
+            (l.window, l.count) = (now, 0);
+        }
+        l.count += 1;
+        if l.count > STORM && self.devices.is_some() {
+            if l.held_until.is_none() {
+                log::warn!(
+                    "pci: interrupt storm on line {}; slowed down",
+                    self.pci_irq_base + line
+                );
+            }
+            l.held_until = Some(now + hz / 1000);
+            self.set_timer();
+            return;
+        }
+        if let Some(irq) = self.pci_irqs[line] {
             let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
         }
     }
@@ -2256,6 +2540,115 @@ impl Processes {
             vspace::map(r, owner, cap(vspace), frame, abi::DMA, Rights::RW)?;
             r.paddr(frame).ok_or(SpawnError::NoSuchProgram)
         })
+    }
+
+    /// `FRAMEBUFFER`: one untyped piece retyped into large pages, so the framebuffer is
+    /// physically contiguous; charged to `ui`. The previous one is freed first.
+    fn framebuffer(&mut self, index: usize, len: usize) -> Result<u64, SpawnError> {
+        if len == 0 || len > abi::FRAMEBUFFER_MAX {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let p = self.procs[index].as_mut().unwrap();
+        let (owner, vspace) = (owner_of(index), cap(p.vspace));
+        let old = core::mem::take(&mut p.display);
+        res::with(|r| old.iter().try_for_each(|&s| r.free(s))).expect("free framebuffer");
+        let bits = len.next_power_of_two().max(LARGE).trailing_zeros() as usize;
+        // No heap use inside res::with: room for the untyped and every page.
+        let mut slots = Vec::with_capacity(1 + len.div_ceil(LARGE));
+        let result = res::with(|r| -> Result<u64, SpawnError> {
+            if r.ram_free() < SYSTEM_RESERVE + (1 << bits) {
+                return Err(ResError::OutOfMemory.into());
+            }
+            let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
+            slots.push(ut);
+            for k in 0..len.div_ceil(LARGE) {
+                let frame = r.alloc_copy(owner)?;
+                slots.push(frame);
+                cap::<sel4::cap_type::Untyped>(ut)
+                    .untyped_retype(
+                        &FrameObjectType::LargePage.blueprint(),
+                        &sel4::init_thread::slot::CNODE
+                            .cap()
+                            .absolute_cptr_for_self(),
+                        frame as usize,
+                        1,
+                    )
+                    .map_err(kernel)?;
+                vspace::map(
+                    r,
+                    owner,
+                    vspace,
+                    frame,
+                    abi::FRAMEBUFFER + k * LARGE,
+                    Rights::RW,
+                )?;
+            }
+            r.paddr(ut).ok_or(SpawnError::NoSuchProgram)
+        });
+        if result.is_err() {
+            res::with(|r| slots.iter().rev().try_for_each(|&s| r.free(s))).expect("free");
+            slots.clear();
+        }
+        self.procs[index].as_mut().unwrap().display = slots;
+        result
+    }
+
+    /// `SURFACE`: `len` bytes for program `client`, charged to it, mapped in it and in `ui`
+    /// (whole 2 MiB pieces as large pages). Its previous surface memory is freed first.
+    fn surface(&mut self, ui: usize, client: usize, len: usize) -> Result<(), SpawnError> {
+        if len > abi::SURFACE_MAX {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let (ui_ep, ui_vspace) = self.procs[ui]
+            .as_ref()
+            .map(|u| (u.ep, cap(u.vspace)))
+            .unwrap();
+        let Some(p) = self
+            .procs
+            .get_mut(client)
+            .and_then(Option::as_mut)
+            .filter(|p| p.kind == Kind::Program)
+        else {
+            return Err(SpawnError::NoSuchProgram);
+        };
+        let (owner, vspace) = (owner_of(client), cap(p.vspace));
+        let old = core::mem::take(&mut p.display);
+        res::with(|r| old.iter().try_for_each(|&s| r.free(s))).expect("free surface");
+        let len = len.next_multiple_of(PAGE);
+        let mut slots = Vec::with_capacity(2 * len / PAGE);
+        let at = abi::SURFACES + client * abi::SURFACE_MAX;
+        let result = res::with(|r| -> Result<(), SpawnError> {
+            let mut off = 0;
+            while off < len {
+                let large = off % LARGE == 0 && len - off >= LARGE;
+                let frame = map_new(r, owner, vspace, abi::SURFACE + off, Rights::RW, large)?;
+                slots.push(frame);
+                let copy = r.alloc_copy(owner)?;
+                slots.push(copy);
+                abs(copy)
+                    .copy(&abs(frame), CapRights::all())
+                    .map_err(kernel)?;
+                vspace::map(r, owner_of(ui), ui_vspace, copy, at + off, Rights::RW)?;
+                off += if large { LARGE } else { PAGE };
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            res::with(|r| slots.iter().rev().try_for_each(|&s| r.free(s))).expect("free");
+            slots.clear();
+        }
+        let p = self.procs[client].as_mut().unwrap();
+        p.display = slots;
+        result?;
+        // The surface's handle: ui, handle 3 of the client.
+        let slot = slot_in(p.cnode, abi::CAP_SURFACE);
+        let _ = slot.delete();
+        slot.mint(
+            &abs(ui_ep),
+            CapRights::new(true, false, false, true),
+            ipc::badge(client as u64, abi::ui::SURFACE_HANDLE),
+        )
+        .map_err(kernel)
     }
 
     /// `EXEC_BUFFER`: `len` bytes of fresh memory at `EXEC` in the caller, replacing a previous
@@ -2466,13 +2859,21 @@ fn slot_in(cnode: Slot, slot: usize) -> sel4::AbsoluteCPtr {
         .absolute_cptr_from_bits_with_depth(slot as u64, abi::CNODE_BITS)
 }
 
-/// Gives the process stdin/stdout/stderr handles to `ui` and the console session.
+/// A console badge: who runs (`uid`), on which terminal, and whether it is the desktop session.
+fn console_badge(client: u64, handle: u64, (uid, tty, session): (u32, u8, bool)) -> u64 {
+    let mark = if session { ipc::BADGE_SESSION } else { 0 };
+    ipc::badge_with_tty(client, handle, uid as u64, tty as u64) | mark
+}
+
+/// Gives the process stdin/stdout/stderr handles to `ui` and the console session. The badges
+/// carry who it runs as, so `ui` can keep some requests to root (`ui::MODE`).
 fn console(
     r: &mut Allocator<Sel4>,
     p: &Built,
     ui: usize,
     ui_ep: Slot,
     ui_vspace: Slot,
+    who: (u32, u8, bool),
 ) -> Result<Vec<Slot>, SpawnError> {
     let me = p.index as u64;
     for (slot, h) in [
@@ -2480,7 +2881,7 @@ fn console(
         (abi::CAP_STDOUT, 1),
         (abi::CAP_STDERR, 2),
     ] {
-        p.mint(slot, ui_ep, ipc::badge(me, h))?;
+        p.mint(slot, ui_ep, console_badge(me, h, who))?;
     }
     let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
     share(

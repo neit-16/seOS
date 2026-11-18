@@ -15,3 +15,4 @@ Written for the release notes; each item says when it is addressed.
 | **Test hooks in test builds only.** `fs --selftest` accepts `CRASH` (it panics on purpose, to test its restart). | Testing the restart path. | Normal builds (`run`, `image`) start `fs` without `--selftest`. |
 | **No HTTPS, no firewall.** `fetch` speaks plain HTTP; every port a program opens is reachable through the NAT's forwarding rules. | Out of the earlier scope (TLS is work of its own, maintainer decision). | The TLS work, later. |
 | **The network link state is read once**, when `net` starts. | `virtio-drivers` keeps the card's configuration; link changes are not reported. | When a target changes links at run time. |
+| **USB input: root ports only, US layout.** No hubs, no USB storage or audio; the keyboard's LEDs are not driven (Caps Lock works, its light does not). | the earlier scope (the plan). | After the first release. |

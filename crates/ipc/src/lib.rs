@@ -161,11 +161,16 @@ impl Response {
 
 /// A session badge (ADR-6): the server looks this up, never trusting client-supplied identity.
 /// Bits 0-15: the handle; 16-31: the client (its process index); 32-47: the client's user id,
-/// set by `init` when it starts the client. Bits 62 and 63 are `init`'s fault and
-/// notification marks.
+/// set by `init` when it starts the client; 48-55: on `ui`, the client's terminal
+///; 56: on `ui`, the desktop session (`BADGE_SESSION`). Bits 62 and 63
+/// are `init`'s fault and notification marks.
 pub const BADGE_CLIENT_SHIFT: u64 = 16;
 pub const BADGE_HANDLE_MASK: u64 = (1 << BADGE_CLIENT_SHIFT) - 1;
 pub const BADGE_UID_SHIFT: u64 = 32;
+pub const BADGE_TTY_SHIFT: u64 = 48;
+/// On `ui`: the program `login` started as the user's desktop session; only it may take the
+/// desktop (`ui::DESKTOP`).
+pub const BADGE_SESSION: u64 = 1 << 56;
 
 pub const fn badge(client: u64, handle: u64) -> u64 {
     (client << BADGE_CLIENT_SHIFT) | (handle & BADGE_HANDLE_MASK)
@@ -174,6 +179,19 @@ pub const fn badge(client: u64, handle: u64) -> u64 {
 /// A badge that also carries the client's user id.
 pub const fn badge_with_uid(client: u64, handle: u64, uid: u64) -> u64 {
     badge(client, handle) | (uid & 0xffff) << BADGE_UID_SHIFT
+}
+
+/// A console badge: user id and terminal too.
+pub const fn badge_with_tty(client: u64, handle: u64, uid: u64, tty: u64) -> u64 {
+    badge_with_uid(client, handle, uid) | (tty & 0xff) << BADGE_TTY_SHIFT
+}
+
+pub const fn badge_session(badge: u64) -> bool {
+    badge & BADGE_SESSION != 0
+}
+
+pub const fn badge_tty(badge: u64) -> u64 {
+    (badge >> BADGE_TTY_SHIFT) & 0xff
 }
 
 pub const fn badge_client(badge: u64) -> u64 {
@@ -242,6 +260,23 @@ mod tests {
             (7, 3, 1000)
         );
         assert_eq!(badge_uid(badge(7, 3)), 0);
+    }
+
+    #[test]
+    fn badge_carries_tty() {
+        let b = badge_with_tty(9, 1, 1000, 3);
+        assert_eq!(
+            (badge_client(b), badge_handle(b), badge_uid(b), badge_tty(b)),
+            (9, 1, 1000, 3)
+        );
+        // The session mark leaves the other fields alone, and stays clear of init's marks.
+        let s = b | BADGE_SESSION;
+        assert!(badge_session(s) && !badge_session(b));
+        assert_eq!(
+            (badge_client(s), badge_handle(s), badge_uid(s), badge_tty(s)),
+            (9, 1, 1000, 3)
+        );
+        assert_eq!(BADGE_SESSION & (3 << 62), 0);
     }
 
     #[test]

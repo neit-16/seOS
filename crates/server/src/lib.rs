@@ -132,7 +132,10 @@ pub fn run_owing(handler: &mut impl Handler, waiting: Option<&'static abi::Waiti
             if let Some(c) = current {
                 c.store(ctx.client + 1, Ordering::Release);
             }
-            let reply = match Request::decode(info.get_label(), words) {
+            // A shorter message leaves stale words (another caller's) in `msg`: refuse it.
+            let request = Request::decode(info.get_label(), words)
+                .filter(|_| info.get_length() >= ipc::REQUEST_WORDS as u64);
+            let reply = match request {
                 None => Some(Response::err(Status::BadRequest)),
                 Some(req) => match handler.request(&mut ctx, badge, req) {
                     Reply::Now(r) => Some(r),

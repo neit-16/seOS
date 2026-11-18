@@ -177,7 +177,13 @@ fn scheduling(pm: &mut Processes) {
 /// a process that eats memory gets `OutOfMemory` from its own pool; nobody else suffers.
 fn memory_budget(pm: &mut Processes) {
     let before = res::with(|r| r.ram_free());
-    assert_eq!(run(pm, "hog", &[]), Exit::Code(0));
+    // Nearly the whole pool: its image, stack and IPC pages take the rest.
+    let min = (crate::process::PROCESS_LIMIT >> 20) - 1;
+    assert_eq!(
+        run(pm, "hog", &[&alloc::format!("{min}")]),
+        Exit::Code(0),
+        "hog got less than {min} MiB of its pool"
+    );
     assert_eq!(
         res::with(|r| r.ram_free()),
         before,

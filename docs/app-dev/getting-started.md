@@ -34,7 +34,7 @@ After changing a program, `cargo xtask disk` (QEMU) or `cargo xtask image` / `vb
 |---|---|
 | Entry | `entry!`, `Args` (`get`, `iter`), `exit` |
 | Environment | `var`, `vars`, `cwd`, `set_cwd`, `absolute` |
-| Console and streams | `print!`, `println!`, `eprintln!`, `read_line`, `read_stdin`, `write_stdout`, `set_raw`, `terminal_size`; `stdio::{fd, set_fd, Fd}` (fd 0-2: the console or an `fs` handle) |
+| Console and streams | `print!`, `println!`, `eprintln!`, `read_line`, `read_stdin`, `write_stdout`, `set_raw`, `terminal_size`; `stdio::{fd, set_fd, Fd}` (fd 0-2: the console or an `fs` handle); `stdio::{read_mouse, Mouse, stdin_pending}` (pointer events, `docs/ipc/ui.md`) |
 | Processes | `spawn`, `Command` (`arg`, `args`, `envs`, `cwd`, `stdin`, `stdout`, `stderr`, `focus`, `user`, `spawn`), `Stdio`, `which`, `wait`, `getpid`, `Pid`, `ids`, `Ids` |
 | Files | `fs::File` (`open`, `create`, `append`, `read`, `read_to_end`, `write_all`, `seek`, `metadata`, `handle`), `fs::{read, read_to_string, write, metadata, read_dir, create_dir, remove_file, remove_dir, rename, sync, statfs, pipe}` |
 | Time | `now` (monotonic, no system call), `sleep`, `wall_clock`; `random` |

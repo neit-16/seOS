@@ -25,7 +25,17 @@ pub enum Which {
 /// The caps `init`'s code gives each service; the configuration must say the same.
 fn caps_of(which: Which) -> &'static [&'static str] {
     match which {
-        Which::Ui => &["console-uart", "uart-irq", "log-page"],
+        Which::Ui => &[
+            "console-uart",
+            "uart-irq",
+            "log-page",
+            "devices",
+            "xhci",
+            "usb-irq",
+            "dma",
+            "fw-cfg",
+            "framebuffer",
+        ],
         Which::Devices => &[
             "console",
             "rtc",

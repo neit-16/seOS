@@ -40,6 +40,8 @@ enum Wake {
     Fs,
     /// `net` (`ALARM` with `len` = 1).
     Net,
+    /// `ui`'s key repeat and USB timeouts (`ALARM` with `len` = 2).
+    Ui,
     /// `init`'s restart timer (`DevPage::init_deadline`).
     Init,
 }
@@ -146,11 +148,27 @@ impl Handler for Devices {
             }
             (Op::Control, abi::devices::ALARM) => {
                 let delta = (req.offset as u128 * self.hz as u128 / 1_000_000) as u64;
-                let Some(free) = self.sleepers.iter().position(Option::is_none) else {
-                    return Reply::Now(Response::err(Status::WouldBlock));
+                let who = match req.len {
+                    1 => Wake::Net,
+                    2 => Wake::Ui,
+                    _ => Wake::Fs,
                 };
-                let who = if req.len == 1 { Wake::Net } else { Wake::Fs };
-                self.sleepers[free] = Some((ticks() + delta.max(1), who));
+                let at = ticks() + delta.max(1);
+                // One entry per alarm client, at its earliest deadline: clients ask again after
+                // each wake-up, so none is lost, and they cannot fill the table.
+                let same = |w: &Wake| core::mem::discriminant(w) == core::mem::discriminant(&who);
+                if let Some(Some((t, _))) = self
+                    .sleepers
+                    .iter_mut()
+                    .find(|s| s.as_ref().is_some_and(|(_, w)| same(w)))
+                {
+                    *t = (*t).min(at);
+                } else {
+                    let Some(free) = self.sleepers.iter().position(Option::is_none) else {
+                        return Reply::Now(Response::err(Status::WouldBlock));
+                    };
+                    self.sleepers[free] = Some((at, who));
+                }
                 self.rearm();
                 Reply::Now(Response::ok(0))
             }
@@ -226,6 +244,7 @@ impl Handler for Devices {
                     Wake::Caller(token) => ctx.respond(token, Response::ok(0)),
                     Wake::Fs => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
                     Wake::Net => ipc().seL4_Signal(abi::CAP_NET_ALARM as seL4_Word),
+                    Wake::Ui => ipc().seL4_Signal(abi::CAP_UI_ALARM as seL4_Word),
                     Wake::Init => ipc().seL4_Signal(abi::CAP_INIT_ALARM as seL4_Word),
                 }
                 *s = None;
@@ -269,5 +288,7 @@ fn main(args: libos::Args) -> i64 {
         boot_wall: wall,
         sleepers: [None; SLEEPERS],
     };
+    // Nothing is printed from here on (prints go through ui, which may now call devices).
+    let _ = libos::Handle::from_slot(abi::CAP_INIT).control(abi::init::DEVICES_READY, 0);
     server::run_owing(&mut devices, Some(&dev_page().waiting))
 }

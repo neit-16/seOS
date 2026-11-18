@@ -268,10 +268,11 @@ impl Vfs for RamFs {
         let end = pos as usize + data.len();
         if end > n.data.len() {
             let more = end - n.data.len();
+            // Before `try_reserve`, which may already grow the buffer.
+            let before = n.data.capacity();
             if used + more > limit || n.data.try_reserve(more).is_err() {
                 return Err(Error::NoSpace);
             }
-            let before = n.data.capacity();
             n.data.resize(end, 0);
             let grown = n.data.capacity() - before;
             n.data[pos as usize..end].copy_from_slice(data);

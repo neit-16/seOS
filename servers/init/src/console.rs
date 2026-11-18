@@ -36,7 +36,18 @@ pub fn init(dtb: &fdt::Fdt) {
         Ok(f)
     })
     .expect("map UART");
-    UART_FRAME.store(frame as u64, Ordering::Release);
+    // SAFETY: just mapped at UART; a VM without a serial port has no PL011 there.
+    if unsafe { Pl011::new(UART) }.probe() {
+        UART_FRAME.store(frame as u64, Ordering::Release);
+    } else {
+        // VirtualBox with its serial port off: the RTC (a PL031, PeriphID0 0x31) is there now.
+        // SAFETY: as above; an ID register, read-only.
+        let id = unsafe { core::ptr::read_volatile((UART + 0xfe0) as *const u32) } & 0xff;
+        if id == 0x31 {
+            crate::dtb::set_no_uart();
+        }
+        res::with(|r| r.free(frame)).expect("free the UART frame");
+    }
     log::set_logger(&Logger).expect("logger already set");
     log::set_max_level(log::LevelFilter::Info);
     sel4_root_task::panicking::set_hook(&|info| {

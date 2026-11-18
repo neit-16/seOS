@@ -148,6 +148,8 @@ pub struct Command {
     stdio: [Stdio; 3],
     focus: bool,
     ids: (u32, u32),
+    tty: u32,
+    session: bool,
 }
 
 impl Command {
@@ -160,6 +162,8 @@ impl Command {
             stdio: [Stdio::Inherit; 3],
             focus: true,
             ids: (u32::MAX, u32::MAX),
+            tty: u32::MAX,
+            session: false,
         }
     }
 
@@ -208,6 +212,20 @@ impl Command {
     }
 
     /// Whether the program gets the console's input (default: yes).
+    /// Runs it on terminal `tty` (a Terminal window's, `gfx::open_terminal`) instead of the
+    /// caller's.
+    pub fn tty(&mut self, tty: u32) -> &mut Command {
+        self.tty = tty;
+        self
+    }
+
+    /// Starts it as the user's desktop session, the one program `ui` lets take the desktop
+    /// (only a root process may: `login`).
+    pub fn session(&mut self) -> &mut Command {
+        self.session = true;
+        self
+    }
+
     pub fn focus(&mut self, focus: bool) -> &mut Command {
         self.focus = focus;
         self
@@ -267,6 +285,8 @@ impl Command {
                 focus: self.focus as u32,
                 uid: self.ids.0,
                 gid: self.ids.1,
+                tty: self.tty,
+                session: self.session as u32,
             };
             // SAFETY: plain repr(C) data into the session page, unaligned write.
             unsafe { (shm.as_mut_ptr() as *mut abi::SpawnHeader).write_unaligned(header) };

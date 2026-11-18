@@ -1,0 +1,7 @@
+[package]
+name = "ramfb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fw-cfg.workspace = true

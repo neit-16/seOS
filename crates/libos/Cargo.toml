@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 abi.workspace = true
 ipc.workspace = true
+font.workspace = true
 dlmalloc.workspace = true
 sel4-sys.workspace = true
 cmdline.workspace = true

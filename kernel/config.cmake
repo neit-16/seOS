@@ -14,6 +14,11 @@ set(KernelVerificationBuild OFF CACHE BOOL "")
 set(KernelPrinting OFF CACHE BOOL "")
 set(KernelMaxNumNodes 1 CACHE STRING "")
 set(KernelFastpath ON CACHE BOOL "")
+# A 10 ms tick (seL4's default is 2 ms): each tick wakes the VM, and at 500 a second an idle
+# seOS cost the Mac 8 % of a core on VirtualBox (budget 2 %). One tick per time slice
+# keeps round-robin at 10 ms as before; one-shot timers (patch 5) fire on ticks, so 10 ms steps.
+set(KernelTimerTickMS 10 CACHE STRING "")
+set(KernelTimeSlice 1 CACHE STRING "")
 set(KernelRootCNodeSizeBits 14 CACHE STRING "")
 # User-mode reads of CNTVCT_EL0 for `now()` and boot timing (bench).
 set(KernelArmExportVCNTUser ON CACHE BOOL "")

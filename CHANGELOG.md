@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.1.0 — MVP (2026-11)
+
+The first release, for VirtualBox 7.2+ on Apple Silicon Macs, as one OVA file.
+
+- the build (`cargo xtask`), seL4 booting on QEMU and VirtualBox ARM.
+- the resource manager (`init`): memory, capability slots, the device tree.
+- processes and threads, ELF programs, faults that end only the faulting process.
+- IPC with handles, the runtime (`libos`), the console (`ui`).
+- the shell, power off and restart, the power button.
+- PCIe, the NVMe disk, ext2, a two-partition boot disk (UEFI).
+- programs on the disk, pipes and redirection, coreutils, the editor.
+- users, login, permissions, capability isolation, the service manager.
+- networking: DHCP, DNS, TCP/UDP sockets, ping, fetch, httpd (M1 demo, text mode).
+- USB: xHCI, keyboard and tablet.
+- the screen (`ramfb`), compositor, graphical console with Vietnamese text.
+- the desktop: login screen, windows, taskbar, Terminal, Text Editor, File Manager, System Info.
+- stability, the OVA, measurements, documentation.
+
+### Fixed
+
+- seOS starts on a VM whose serial port is off (VirtualBox then has no PL011 and moves the RTC, GPIO and PCIe interrupts; ADR-27).
+- The VM no longer waits 5 seconds in the firmware's boot menu (the OVA's UEFI variables set the timeout to 0).
+- `/tmp`: after a file there was deleted, later writes to `/tmp` could fail with "no space" (its space count went below zero). Found by the stress test.
+- The port forward for `httpd` listens on the Mac's 127.0.0.1 only.
+- A request shorter than its three words was not refused: the server read words left over from an earlier message (possibly another program's), and the call could wait forever. Such requests now get `BadRequest`. Found by the fuzz test.
+- Only the session `login` starts may take the desktop; before, any program of the user could, if it asked before `/bin/session` did.
+- The kernel ticks every 10 ms instead of 2 ms: the idle VM costs the Mac 5 % of a core instead of 8 %, most of the rest being VirtualBox redrawing its ramfb screen (ADR-28).
+- A program can no longer flood the system log through its faults or refused requests: at most 20 such lines a second, the rest counted.
