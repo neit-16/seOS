@@ -7,6 +7,7 @@
 - Sockets take `SocketAddr` (IPv6-ready); `local_addr`, `peer_addr`, `shutdown`, `set_nodelay`, `set_keepalive`.
 - New commands: `nc` (TCP/UDP client and server), `ss` (open sockets).
 - Ctrl+D on an empty console line ends input.
+- The shell runs `cmd &` in the background.
 
 ## HTTPS
 

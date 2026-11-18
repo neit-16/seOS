@@ -38,9 +38,10 @@ Words are separated by spaces. Quote a word to keep spaces in it: `echo "a  b"`;
 | `a 2> file` | Error messages to a file |
 | `a ; b` | Run `a`, then `b` |
 | `a && b` | Run `b` only if `a` succeeded (exit code 0) |
+| `a &` | Run `a` in the background: the shell prints its pid and goes on; `a` does not get the keyboard. End it with `kill <pid>` |
 | `a \|\| b` | Run `b` only if `a` failed |
 
-Examples: `cat hello.txt | grep chao | wc -l`, `ls /bin | sort > apps.txt && cat apps.txt`, `false || echo fallback`.
+Examples: `cat hello.txt | grep chao | wc -l`, `ls /bin | sort > apps.txt && cat apps.txt`, `false || echo fallback`, `httpd 8000 & fetch http://localhost:8000/`.
 
 Running in the background (`&`), `if` and `for` are not supported in this version.
 

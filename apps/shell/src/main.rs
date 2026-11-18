@@ -204,7 +204,7 @@ impl Shell {
             if run_next {
                 self.status = match cmdline::parse(part, &|name| self.var(name)) {
                     Ok(list) => match list.first() {
-                        Some((pipeline, _)) => self.pipeline(pipeline),
+                        Some((pipeline, _)) => self.pipeline(pipeline, then == Then::Background),
                         None => self.status,
                     },
                     Err(e) => {
@@ -226,16 +226,21 @@ impl Shell {
                 };
             }
             run_next = match then {
-                Then::Always => true,
+                Then::Always | Then::Background => true,
                 Then::IfOk => self.status == 0,
                 Then::IfFailed => self.status != 0,
             };
         }
     }
 
-    /// Runs commands joined by `|`; returns the last one's exit code.
-    fn pipeline(&mut self, cmds: &[cmdline::Command]) -> i64 {
+    /// Runs commands joined by `|`; returns the last one's exit code. `background` (`&`): does
+    /// not wait, prints the pids; the programs do not get the console's input.
+    fn pipeline(&mut self, cmds: &[cmdline::Command], background: bool) -> i64 {
         let builtin = |c: &cmdline::Command| BUILTINS.iter().any(|&(n, _)| n == c.argv[0]);
+        if background && cmds.iter().any(builtin) {
+            eprintln!("a built-in cannot run in the background");
+            return 2;
+        }
         if cmds.len() == 1 && builtin(&cmds[0]) {
             return self.with_redirects(&cmds[0]);
         }
@@ -256,7 +261,9 @@ impl Shell {
         for (i, c) in cmds.iter().enumerate() {
             let last = i + 1 == cmds.len();
             let mut cmd = Command::new(&c.argv[0]);
-            cmd.args(&c.argv[1..]).envs(self.env.clone()).focus(i == 0);
+            cmd.args(&c.argv[1..])
+                .envs(self.env.clone())
+                .focus(i == 0 && !background);
             let files = (|| -> libos::Result<Option<File>> {
                 if let Some(p) = &c.stdin {
                     let f = File::open(p)?;
@@ -306,6 +313,11 @@ impl Shell {
         }
         drop(keep);
         drop(next_stdin);
+        if background {
+            let list: Vec<String> = pids.iter().map(|p| alloc::format!("{p}")).collect();
+            println!("[{}]", list.join(" "));
+            return status;
+        }
         for pid in pids {
             status = match libos::wait(pid) {
                 Ok(abi::init::KILLED) => KILLED_STATUS,
@@ -368,7 +380,7 @@ impl Shell {
                 }
                 println!("Keys: arrows/Home/End edit, Up/Down history, Tab completes.");
                 println!(
-                    "Join commands with | ; && ||, redirect with > >> < 2>; $? is the last exit code."
+                    "Join commands with | ; && ||, end one with & to run it in the background, redirect with > >> < 2>; $? is the last exit code."
                 );
                 0
             }

@@ -2191,6 +2191,12 @@ fn demo_steps<'a>(typed: &'a str, junk: &'a str, usb: Vec<Step<'a>>) -> Vec<Step
         Step::Expect("LISTEN"),
         Step::Expect("0.0.0.0:5555"),
         Step::Expect("nettest: PASS"),
+        // a web server in the background, fetched through loopback.
+        Step::Send("httpd 8000 &\r"),
+        Step::Expect("serving /var/www on port 8000"),
+        // The status goes to stderr, the page through the pipe: either may come first.
+        Step::Send("fetch http://localhost:8000/ | grep Hello\r"),
+        Step::Expect("Hello from seOS"),
         Step::Send("echo hello-from-seos | nc 10.0.2.2 18090\r"),
         Step::Expect("hello-from-host: hello-from-seos"),
         Step::Send("nc -l 80\r"),

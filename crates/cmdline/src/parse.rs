@@ -26,6 +26,9 @@ pub enum Then {
     IfOk,
     /// `||`: if it failed.
     IfFailed,
+    /// `&` (`split_list` only): this pipeline runs in the background; the next
+    /// always runs.
+    Background,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +152,7 @@ fn tokenize(line: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Toke
     Ok(tokens)
 }
 
-/// Splits a line at the top-level `;`, `&&` and `||` (outside quotes, before a `#` comment),
+/// Splits a line at the top-level `;`, `&`, `&&` and `||` (outside quotes, before a `#` comment),
 /// without expanding anything, so that each part can be parsed when it runs: in
 /// `export A=1; echo $A`, `$A` must see the export. Empty parts are dropped.
 pub fn split_list(line: &str) -> Vec<(&str, Then)> {
@@ -193,6 +196,11 @@ pub fn split_list(line: &str) -> Vec<(&str, Then)> {
                     };
                     push(&mut out, &line[start..i], then);
                     i += 1;
+                    start = i + 1;
+                }
+                // `2>&1` is not `&`; neither is `>&`.
+                (b'&', _) if i == 0 || bytes[i - 1] != b'>' => {
+                    push(&mut out, &line[start..i], Then::Background);
                     start = i + 1;
                 }
                 _ => {}
@@ -355,6 +363,12 @@ mod tests {
         assert_eq!(split_list("a | b").len(), 1);
         assert_eq!(split_list(" ; ;").len(), 0);
         assert_eq!(split_list("echo a\\;b")[0].0, "echo a\\;b");
+        let bg = split_list("httpd 8000 & fetch x");
+        assert_eq!(bg.len(), 2);
+        assert_eq!(bg[0], ("httpd 8000 ", Then::Background));
+        assert_eq!(bg[1].1, Then::Always);
+        assert_eq!(split_list("a && b")[0].1, Then::IfOk);
+        assert_eq!(split_list("echo '&'").len(), 1);
     }
 
     #[test]
