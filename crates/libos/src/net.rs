@@ -83,7 +83,21 @@ fn set_option(h: u64, option: u64, value: u64) -> Result<()> {
     control(abi::net::SET_OPTION, value, option << 32 | h).map(drop)
 }
 
-/// The IP addresses of `host`: an address as is, `localhost`, otherwise through DNS.
+/// The addresses `/etc/hosts` gives `host` (lines `address name alias...`, `#` comments;
+///), as on Linux before DNS.
+fn from_hosts(host: &str) -> alloc::vec::Vec<IpAddr> {
+    let text = crate::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split('#').next()?.split_whitespace();
+            let ip = words.next()?.parse::<IpAddr>().ok()?;
+            words.any(|w| w.eq_ignore_ascii_case(host)).then_some(ip)
+        })
+        .collect()
+}
+
+/// The IP addresses of `host`: an address as is, `localhost`, `/etc/hosts`, otherwise through
+/// `net`'s resolver (DNS, mDNS for `.local`).
 pub fn resolve_all(host: &str) -> Result<alloc::vec::Vec<IpAddr>> {
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
@@ -93,6 +107,10 @@ pub fn resolve_all(host: &str) -> Result<alloc::vec::Vec<IpAddr>> {
     }
     if host.eq_ignore_ascii_case("localhost") {
         return Ok(alloc::vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    }
+    let listed = from_hosts(host);
+    if !listed.is_empty() {
+        return Ok(listed);
     }
     let shm = shm();
     if host.len() > shm.len() {
@@ -342,6 +360,73 @@ pub(crate) fn ping(addr: IpAddr, seq: u16, size: usize, ttl: Option<u8>) -> Resu
     put_addr(SocketAddr::new(addr, 0));
     let len = seq as u64 | (size as u64 & 0xffff) << 16 | (ttl.unwrap_or(0) as u64) << 32;
     control(abi::net::PING, 0, len).map(Duration::from_micros)
+}
+
+/// Records `net` writes from session offset 0 (`n` of them).
+fn records<T: Copy>(n: usize, out: &mut [T]) -> usize {
+    let at = shm().as_ptr().cast::<T>();
+    for (i, slot) in out.iter_mut().take(n).enumerate() {
+        // SAFETY: net wrote `n` records; read unaligned, they are plain data.
+        *slot = unsafe { at.add(i).read_unaligned() };
+    }
+    n.min(out.len())
+}
+
+pub(crate) fn interfaces(out: &mut [abi::IfInfo]) -> Result<usize> {
+    Ok(records(control(abi::net::IFACES, 0, 0)? as usize, out))
+}
+
+pub(crate) fn routes(out: &mut [abi::RouteInfo]) -> Result<usize> {
+    Ok(records(control(abi::net::ROUTES, 0, 0)? as usize, out))
+}
+
+pub(crate) fn neighbours(out: &mut [abi::NeighInfo]) -> Result<usize> {
+    Ok(records(control(abi::net::NEIGH, 0, 0)? as usize, out))
+}
+
+/// `ip addr add|del`: `addr` with `prefix` bits.
+pub(crate) fn addr(add: bool, addr: IpAddr, prefix: u8) -> Result<()> {
+    put_addr(SocketAddr::new(addr, prefix as u16));
+    let code = if add {
+        abi::net::ADDR_ADD
+    } else {
+        abi::net::ADDR_DEL
+    };
+    control(code, 0, 0).map(drop)
+}
+
+/// `ip route add|del`: `dest/prefix` (prefix 0: the default route) through `via`.
+pub(crate) fn route(add: bool, dest: IpAddr, prefix: u8, via: IpAddr) -> Result<()> {
+    put_addr(SocketAddr::new(dest, prefix as u16));
+    let raw = to_raw(SocketAddr::new(via, 0));
+    let size = core::mem::size_of::<SockAddr>();
+    // SAFETY: SockAddr is plain repr(C) data; two fit in the region.
+    unsafe {
+        shm()
+            .as_mut_ptr()
+            .add(size)
+            .cast::<SockAddr>()
+            .write_unaligned(raw)
+    };
+    let code = if add {
+        abi::net::ROUTE_ADD
+    } else {
+        abi::net::ROUTE_DEL
+    };
+    control(code, 0, 0).map(drop)
+}
+
+pub(crate) fn hostname() -> Result<alloc::string::String> {
+    let n = control(abi::net::HOSTNAME, 0, 0)? as usize;
+    Ok(alloc::string::String::from_utf8_lossy(&shm()[..n.min(abi::SHM_NET_SIZE)]).into_owned())
+}
+
+pub(crate) fn set_hostname(name: &str) -> Result<()> {
+    if name.len() > 63 {
+        return Err(Error::TooLarge);
+    }
+    shm()[..name.len()].copy_from_slice(name.as_bytes());
+    control(abi::net::SET_HOSTNAME, 0, name.len() as u64).map(drop)
 }
 
 /// `poll::ARM` on socket `h`.

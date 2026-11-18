@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased — IPv6
+## Unreleased — network configuration
+
+- `ip addr|link|route|neigh`, `ip addr|route add|del`; `hostname`.
+- `/etc/hosts`; `/etc/resolver` (nameservers, search domains, timeout); a resolver cache that keeps answers for their TTL and follows CNAMEs (crate `dns`).
+- mDNS: `<hostname>.local` answers on the network; `.local` names are asked by mDNS.
+- DHCP: MTU, NTP servers and domain read, the host name sent; pulling and plugging the cable starts DHCP again.
+- The clock is synced every hour, slewed (0.5 ms a second) when it is at most 0.5 s off.
+
+## IPv6
 
 - IPv6 beside IPv4: link-local, SLAAC, `::1`, DNS from routers (RDNSS), AAAA, happy eyeballs (RFC 8305) for every connection by name; `ifconfig` shows `inet6` (ADR-31).
 - `ping -6`, `-s`, `-t`; seOS answers pings.

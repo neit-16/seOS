@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
-default-members = ["crates/abi", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
+default-members = ["crates/abi", "crates/dns", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
 [workspace.dependencies]
 sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
@@ -22,7 +22,7 @@ zerocopy = { version = "0.8.40", default-features = false }
 # IPv6 (SLAAC), fragmentation (8 KiB buffers: they live inside `Interface`, which is
 # built on net's 64 KiB stack), raw sockets (ICMP errors, RDNSS); room for both
 # stacks' addresses, routes and DNS answers.
-smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "socket-dns", "proto-ipv6", "proto-ipv6-slaac", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "socket-raw", "iface-max-addr-count-8", "iface-max-route-count-4", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-1", "dns-max-result-count-4", "dns-max-server-count-4", "auto-icmp-echo-reply"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "proto-ipv6", "proto-ipv6-slaac", "proto-ipv4-fragmentation", "proto-ipv6-fragmentation", "socket-raw", "iface-max-addr-count-8", "iface-max-route-count-4", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-1", "dns-max-result-count-4", "dns-max-server-count-4", "auto-icmp-echo-reply", "multicast"] }
 # TLS for applications (ADR-29). rustls's no_std build has only the unbuffered API.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
 # Named for its feature: on targets without an OS, ring takes random bytes from getrandom's custom hook.
@@ -47,6 +47,7 @@ ramfb = { path = "drivers/ramfb" }
 ext2 = { path = "crates/ext2" }
 usertimer = { path = "crates/usertimer" }
 tls = { path = "crates/tls" }
+dns = { path = "crates/dns" }
 font = { path = "crates/font" }
 term = { path = "crates/term" }
 widgets = { path = "crates/widgets" }

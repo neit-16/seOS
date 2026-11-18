@@ -9,6 +9,8 @@ seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU
 | `fetch [-v] [--cacert ca.pem] [-o file] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
 | `nc [-l] [-u] [-v] [-w seconds] [host] port` | Sends what you type (or stdin) over TCP (`-u`: UDP) and prints what comes back, both at once. `-l` waits for one connection on `port`. Ctrl+D on an empty line (or the end of stdin) ends your side |
 | `ss [-t] [-u] [-l] [-a]` | Open sockets: protocol, state, local and remote address, process. Default: connections; `-l` listening; `-a` all |
+| `ip addr` / `ip link` / `ip route` / `ip neigh` | Addresses (with `lo`), links, routes, neighbours, as on Linux. Root: `ip addr add|del 10.0.2.99/24`, `ip route add|del 192.0.2.0/24 via 10.0.2.2`, `ip route add default via …` (until `net` starts again; `/etc/network` keeps settings) |
+| `hostname [name]` | The machine's name; root renames it (now, and in `/etc/hostname`). Other machines on the network can reach it as `<name>.local` (mDNS) |
 | `httpd [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, root only below 1024). One line per request; Ctrl+C stops it |
 
 Examples:
@@ -49,6 +51,19 @@ seOS has IPv6 beside IPv4: a link-local address (`fe80::…`), and an address fr
 ## The clock
 
 `date` shows where the time came from: `ntp` (the Internet), `rtc` (the VM's clock, if the Internet did not answer) or `set by hand`. Other time servers, or none: `ntp = <host> [<host>...]` (tried in turn) or `ntp = off` in `/etc/network`.
+
+## Names
+
+- **`/etc/hosts`:** lines `address name alias…`, looked up before DNS.
+- **`/etc/resolver`** (as root; `svc restart net` applies it):
+
+  ```
+  nameserver = 1.1.1.1     # up to 3, asked before DHCP's
+  search = example.lan     # tried for names without a dot
+  timeout = 2              # seconds per server
+  ```
+
+- **Names ending in `.local`** are asked on the local network (mDNS). This machine is `<hostname>.local`.
 
 ## Static address
 

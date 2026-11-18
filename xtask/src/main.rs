@@ -764,7 +764,8 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
         .arg(if machine.contains("dumpdtb") {
             "user,id=n0"
         } else {
-            "user,id=n0,hostfwd=tcp::8080-:80"
+            // UDP 5353 for asking the guest's mDNS responder from the host.
+            "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=udp:127.0.0.1:15353-:5353"
         })
         .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
@@ -1951,6 +1952,7 @@ fn demo_steps<'a>(
     junk: &'a str,
     usb: Vec<Step<'a>>,
     ipv6: Vec<Step<'a>>,
+    qemu_net: Vec<Step<'a>>,
 ) -> Vec<Step<'a>> {
     let mut steps = vec![
         Step::Expect("Hello from Rust root task"),
@@ -2216,6 +2218,7 @@ fn demo_steps<'a>(
         Step::Send("fetch http://localhost:8000/ | grep Hello\r"),
         Step::Expect("Hello from seOS"),
         Step::Send("IPV6_STEPS"),
+        Step::Send("QEMU_NET_STEPS"),
         Step::Send("echo hello-from-seos | nc 10.0.2.2 18090\r"),
         Step::Expect("hello-from-host: hello-from-seos"),
         Step::Send("nc -l 80\r"),
@@ -2274,7 +2277,74 @@ fn demo_steps<'a>(
         .position(|s| matches!(s, Step::Send("IPV6_STEPS")))
         .unwrap();
     steps.splice(at..=at, ipv6);
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("QEMU_NET_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, qemu_net);
     steps
+}
+
+/// earlier, on QEMU (its monitor pulls the cable; a UDP port reaches the guest's mDNS): the
+/// host name and `.local`, `/etc/hosts`, `ip`, a route added and removed, the cable pulled and
+/// plugged back (DHCP again).
+fn qemu_net_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send("hostname seos-test\r"),
+        Step::Expect("> "),
+        Step::Send("hostname; ping -c 1 seos-test.local\r"),
+        Step::Expect("seos-test"),
+        Step::Expect("reply from"),
+        Step::Expect("> "),
+        Step::Do(&mdns_from_host),
+        Step::Send("echo '10.0.2.2 gateway-host' > /etc/hosts; ping -c 1 gateway-host\r"),
+        Step::Expect("reply from 10.0.2.2"),
+        Step::Expect("> "),
+        Step::Send("rm /etc/hosts; ip addr; ip route; ip neigh\r"),
+        Step::Expect("inet 10.0.2.15/24 dynamic"),
+        Step::Expect("default via 10.0.2.2 dev eth0"),
+        Step::Expect("10.0.2.2 dev eth0 lladdr"),
+        Step::Expect("> "),
+        Step::Send("ip route add 192.0.2.0/24 via 10.0.2.2; ip route | grep 192.0.2\r"),
+        Step::Expect("192.0.2.0/24 via 10.0.2.2 dev eth0"),
+        Step::Send("ip route del 192.0.2.0/24 via 10.0.2.2; echo route-gone\r"),
+        Step::Expect("route-gone"),
+        Step::Do(&|| qemu_monitor("set_link n0 off")),
+        Step::Expect("net: eth0 link down"),
+        Step::Do(&|| qemu_monitor("set_link n0 on")),
+        Step::Expect("net: eth0 link up"),
+        Step::Expect("via DHCP"),
+        Step::Send("hostname seos\r"),
+        Step::Expect("> "),
+    ]
+}
+
+/// a DNS query from the host to the guest's mDNS responder (UDP 5353 forwarded from
+/// 127.0.0.1:15353): `seos-test.local` must answer 10.0.2.15.
+fn mdns_from_host() -> Result {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    // A query: id 0x5e05, no flags, one question: seos-test.local A IN.
+    let mut q = vec![0x5e, 0x05, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["seos-test", "local"] {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let mut answer = [0u8; 512];
+    for _ in 0..3 {
+        s.send_to(&q, "127.0.0.1:15353")
+            .map_err(|e| e.to_string())?;
+        if let Ok(n) = s.recv(&mut answer) {
+            // The answer's id, then 10.0.2.15 somewhere in its records.
+            if answer[..2] == [0x5e, 0x05] && answer[..n].windows(4).any(|w| w == [10, 0, 2, 15]) {
+                println!("mDNS: seos-test.local answered 10.0.2.15");
+                return Ok(());
+            }
+        }
+    }
+    Err("mDNS: no answer for seos-test.local".into())
 }
 
 /// earlier, on QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
@@ -2431,7 +2501,13 @@ fn test(verbose: bool) -> Result {
     let out = boot(
         "demo",
         &loader,
-        &demo_steps(&typed, &junk, qemu_usb_steps(), ipv6_steps()),
+        &demo_steps(
+            &typed,
+            &junk,
+            qemu_usb_steps(),
+            ipv6_steps(),
+            qemu_net_steps(),
+        ),
     )?;
     if verbose {
         print!("{out}");
@@ -3704,7 +3780,7 @@ fn vbox_test() -> Result {
     let log = vbox_session(
         "vbox-demo",
         Some(true),
-        &demo_steps(&typed, &junk, vbox_usb_steps(), Vec::new()),
+        &demo_steps(&typed, &junk, vbox_usb_steps(), Vec::new(), Vec::new()),
     )?;
     check_desktop_ram(&log)?;
     check_window_moves(&log)?;

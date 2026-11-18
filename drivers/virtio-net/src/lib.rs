@@ -169,6 +169,15 @@ impl ConfigurationAccess for Config {
 /// Where the virtio common configuration is (`cfg_type` 1 among the function's vendor
 /// capabilities): its BAR and offset in it.
 pub fn common_cfg(config: &Config) -> Option<(u8, u32)> {
+    virtio_cfg(config, 1)
+}
+
+/// Where the device-specific configuration is (`cfg_type` 4; virtio-net: MAC, status).
+pub fn device_cfg(config: &Config) -> Option<(u8, u32)> {
+    virtio_cfg(config, 4)
+}
+
+fn virtio_cfg(config: &Config, kind: u8) -> Option<(u8, u32)> {
     let df = DeviceFunction {
         bus: 0,
         device: 0,
@@ -180,7 +189,7 @@ pub fn common_cfg(config: &Config) -> Option<(u8, u32)> {
         if cap == 0 {
             return None;
         }
-        if byte(cap) == 0x09 && byte(cap + 3) == 1 {
+        if byte(cap) == 0x09 && byte(cap + 3) == kind {
             return Some((byte(cap + 4), config.read_word(df, cap + 8)));
         }
         cap = byte(cap + 1) & !3;

@@ -19,9 +19,12 @@ pub const QUEUE: usize = 64;
 pub const BUF_LEN: usize = virtio_net::SLOT;
 /// Looped frames waiting to be received (about 190 KB at most).
 const LOOPED: usize = 128;
-const MTU: usize = 1514;
 
 pub type Card = VirtIONet<Hal, virtio_net::Transport, QUEUE>;
+
+/// A neighbour: its address (IPv4 in the first 4 bytes), whether IPv6, its MAC, when last seen
+/// (µs).
+pub type Neighbour = ([u8; 16], bool, [u8; 6], u64);
 
 pub struct Nic {
     pub card: RefCell<Card>,
@@ -35,6 +38,12 @@ pub struct Nic {
     looped: RefCell<VecDeque<Vec<u8>>>,
     /// When our own addresses were last put in smoltcp's neighbour cache (µs; `announce`).
     announced: Cell<u64>,
+    /// The IP MTU (DHCP option 26 may lower it).
+    mtu: Cell<usize>,
+    /// The card's device configuration (virtio-net: MAC, then the link status at +6), if found.
+    pub device_cfg: usize,
+    /// Neighbours seen in ARP and NDP (`ip neigh`).
+    pub neighbours: RefCell<Vec<Neighbour>>,
 }
 
 impl Nic {
@@ -48,7 +57,66 @@ impl Nic {
             ip6: RefCell::new(Vec::new()),
             looped: RefCell::new(VecDeque::new()),
             announced: Cell::new(0),
+            mtu: Cell::new(1500),
+            device_cfg: 0,
+            neighbours: RefCell::new(Vec::new()),
         }
+    }
+
+    /// DHCP's MTU, within 576..1500 (the card's frames are 1514 bytes at most).
+    pub fn set_mtu(&self, mtu: usize) {
+        self.mtu.set(mtu.clamp(576, 1500));
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu.get()
+    }
+
+    /// The link status from the card's configuration (virtio-net `STATUS` bit 0); `None`
+    /// without it.
+    pub fn link_up(&self) -> Option<bool> {
+        if self.device_cfg == 0 {
+            return None;
+        }
+        // SAFETY: the device configuration is mapped there (device memory); offset 6 is the
+        // 16-bit status register.
+        let status = unsafe { core::ptr::read_volatile((self.device_cfg + 6) as *const u16) };
+        Some(status & 1 != 0)
+    }
+
+    /// Notes the sender of an ARP packet or a neighbour advertisement (`ip neigh`).
+    fn learn(&self, frame: &[u8]) {
+        let entry = if frame.len() >= 42 && frame[12..14] == [0x08, 0x06] {
+            // ARP: sender MAC at 22, sender IPv4 at 28.
+            let mut a = [0u8; 16];
+            a[..4].copy_from_slice(&frame[28..32]);
+            Some((a, false, frame[22..28].try_into().unwrap()))
+        } else if frame.len() >= 78
+            && frame[12..14] == [0x86, 0xdd]
+            && frame[20] == 58
+            && matches!(frame[54], 135 | 136)
+        {
+            // NDP: the source (solicitation) or the target (advertisement), MAC from the frame.
+            let at = if frame[54] == 136 { 62 } else { 22 };
+            Some((
+                frame[at..at + 16].try_into().unwrap(),
+                true,
+                frame[6..12].try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        let Some((addr, v6, mac)) = entry else { return };
+        if mac == self.mac || addr == [0; 16] {
+            return;
+        }
+        let now = libos::now().as_micros() as u64;
+        let mut n = self.neighbours.borrow_mut();
+        n.retain(|e| !(e.0 == addr && e.1 == v6));
+        if n.len() >= 32 {
+            n.remove(0);
+        }
+        n.push((addr, v6, mac, now));
     }
 
     pub fn set_ip6(&self, own: Vec<[u8; 16]>) {
@@ -172,6 +240,7 @@ impl Device for Nic {
         }
         let buf = self.card.get_mut().receive().ok()?;
         self.rx.set(self.rx.get() + 1);
+        self.learn(buf.packet());
         Some((Rx::Card { nic: self, buf }, Tx { nic: self }))
     }
 
@@ -184,7 +253,7 @@ impl Device for Nic {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = MTU;
+        caps.max_transmission_unit = self.mtu.get() + 14;
         caps
     }
 }

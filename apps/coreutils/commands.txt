@@ -13,10 +13,12 @@ false	do nothing, unsuccessfully
 find	find files by name: find [dir] [-name pattern]
 free	memory: total, used, free
 grep	print lines containing a text: grep [-i] [-n] <text> [file]...
+hostname	the machine's name: hostname [name]
 httpd	serve the files of a directory: httpd [port] [dir]
 head	first lines: head [-n N] [file]...
 id	your user and groups
 ifconfig	network address, gateway, DNS, counters
+ip	network addresses, routes, links, neighbours: ip addr|route|link|neigh
 kill	end a process: kill <pid>
 logs	the system log (root and the admin group)
 ls	list a directory: ls [-l] [path]

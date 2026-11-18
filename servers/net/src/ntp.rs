@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::dns::QueryHandle;
+
+use crate::resolver::Job;
 
 /// Seconds from NTP's epoch (1900) to the Unix epoch.
 const UNIX_EPOCH: u64 = 2_208_988_800;
@@ -18,13 +19,19 @@ pub const TRIES: u8 = 4;
 pub const FIRST_WAIT_US: u64 = 5_000_000;
 /// Tried in turn, one per attempt: a pool name can resolve to a server that does not answer.
 pub const DEFAULT_SERVERS: &str = "time.cloudflare.com pool.ntp.org time.google.com";
+/// The clock is asked again this often.
+pub const RESYNC_US: u64 = 3_600_000_000;
+/// Up to this far off, the clock is slewed (0.5 ms a second, `devices`); beyond, it is set.
+pub const SLEW_MAX_US: u64 = 500_000;
 
 pub struct Ntp {
-    /// The servers to try in turn, and the one this attempt uses.
+    /// The servers to try in turn (DHCP's first), and the one this attempt uses.
     pub servers: Vec<String>,
+    pub dhcp: Vec<String>,
     pub server: String,
     pub addr: Option<Ipv4Addr>,
-    pub query: Option<QueryHandle>,
+    /// Resolving `server`'s name.
+    pub job: Option<Job>,
     pub udp: Option<SocketHandle>,
     pub nonce: [u8; 8],
     /// When the request went out (µs since boot).
@@ -32,6 +39,9 @@ pub struct Ntp {
     /// When this attempt ends (µs since boot; 0 = not started).
     pub deadline: u64,
     pub tries: u8,
+    /// When to ask again (µs since boot; 0 = now), and whether the clock was set once.
+    pub next_sync: u64,
+    pub synced: bool,
 }
 
 impl Ntp {
@@ -44,14 +54,22 @@ impl Ntp {
         Some(Ntp {
             server: servers.first()?.clone(),
             servers,
+            dhcp: Vec::new(),
             addr: None,
-            query: None,
+            job: None,
             udp: None,
             nonce: [0; 8],
             sent: 0,
             deadline: 0,
             tries: 0,
+            next_sync: 0,
+            synced: false,
         })
+    }
+
+    /// The servers in the order they are tried: DHCP's, then the configured ones.
+    pub fn list(&self) -> Vec<String> {
+        self.dhcp.iter().chain(&self.servers).cloned().collect()
     }
 }
 

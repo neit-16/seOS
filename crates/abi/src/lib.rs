@@ -312,6 +312,11 @@ pub mod devices {
     pub const SET_WALL_CLOCK: u64 = 10;
     /// Reply: where the wall clock was last set from (`clock::*`).
     pub const CLOCK_SOURCE: u64 = 11;
+    /// `offset` = a correction in µs (an `i64`), applied gradually at 0.5 ms a second (earlier,
+    /// SNTP's slew); a later `SET_WALL_CLOCK` cancels what is left. `net` and root only.
+    pub const ADJUST_WALL_CLOCK: u64 = 13;
+    /// Reply: µs since the Unix epoch (SNTP measures its offset with it).
+    pub const WALL_CLOCK_US: u64 = 14;
     /// `offset` = microseconds from now (0: cancel): then the caller's `CAP_READY` is signalled
     /// (`poll::FROM_DEVICES`). One per program; a new one replaces the old (ADR-30).
     pub const READY_AT: u64 = 12;
@@ -473,6 +478,23 @@ pub mod net {
     pub const PEER_ADDR: u64 = 14;
     /// Every open socket, as `SockInfo`s from session offset 0. Reply: how many (`ss`).
     pub const SOCKETS: u64 = 15;
+    /// `IfInfo`s from offset 0; reply: how many.
+    pub const IFACES: u64 = 16;
+    /// `RouteInfo`s from offset 0; reply: how many.
+    pub const ROUTES: u64 = 17;
+    /// `NeighInfo`s from offset 0; reply: how many.
+    pub const NEIGH: u64 = 18;
+    /// Root: a `SockAddr` at offset 0 whose `port` is the prefix length; `len` = interface.
+    pub const ADDR_ADD: u64 = 19;
+    pub const ADDR_DEL: u64 = 20;
+    /// Root: the destination `SockAddr` at offset 0 (`port` = prefix length; prefix 0 =
+    /// default), the gateway `SockAddr` at offset 24; `len` = interface.
+    pub const ROUTE_ADD: u64 = 21;
+    pub const ROUTE_DEL: u64 = 22;
+    /// The host name at offset 0; reply: its length.
+    pub const HOSTNAME: u64 = 23;
+    /// Root: the new host name at offset 0, `len` bytes.
+    pub const SET_HOSTNAME: u64 = 24;
     /// Where `SEND_TO` and `RECV_FROM` data starts in the session region.
     pub const DATA: usize = core::mem::size_of::<super::SockAddr>();
 
@@ -516,6 +538,73 @@ pub struct SockInfo {
     pub client: u16,
     pub local: SockAddr,
     pub remote: SockAddr,
+}
+
+/// One interface in `net::IFACES`'s answer (`ip link`, `ip addr`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IfInfo {
+    /// `eth0`... (NUL-padded).
+    pub name: [u8; 8],
+    pub mac: [u8; 6],
+    /// 1: link up.
+    pub link: u8,
+    pub _pad: u8,
+    pub mtu: u16,
+    pub naddr: u16,
+    pub _pad2: u32,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub addrs: [IfAddr; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IfAddr {
+    /// 4 or 6.
+    pub family: u8,
+    pub prefix: u8,
+    /// `ifaddr::*`.
+    pub flags: u8,
+    pub _pad: u8,
+    pub addr: [u8; 16],
+}
+
+pub mod ifaddr {
+    pub const DHCP: u8 = 1;
+    /// From `/etc/network` or `ip addr add`.
+    pub const STATIC: u8 = 2;
+    /// IPv6 stateless autoconfiguration.
+    pub const SLAAC: u8 = 4;
+    pub const LINK_LOCAL: u8 = 8;
+    pub const LOOPBACK: u8 = 16;
+}
+
+/// One route in `net::ROUTES`'s answer (`ip route`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RouteInfo {
+    pub family: u8,
+    pub prefix: u8,
+    pub iface: u8,
+    /// 1: through a gateway; 2: the directly connected network of an address.
+    pub flags: u8,
+    pub dest: [u8; 16],
+    pub gateway: [u8; 16],
+    /// The source address used (connected routes).
+    pub src: [u8; 16],
+}
+
+/// One neighbour in `net::NEIGH`'s answer (`ip neigh`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeighInfo {
+    pub family: u8,
+    pub iface: u8,
+    pub mac: [u8; 6],
+    pub addr: [u8; 16],
+    /// Seconds since it was last heard.
+    pub age: u32,
 }
 
 pub mod sock {

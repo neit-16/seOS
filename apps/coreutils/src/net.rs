@@ -19,6 +19,8 @@ pub fn run(name: &str, args: &[&str]) -> i64 {
         "httpd" => httpd(args),
         "nc" => nc(args),
         "ss" => ss(args),
+        "ip" => ip(args),
+        "hostname" => hostname(args),
         _ => 127,
     }
 }
@@ -474,4 +476,189 @@ fn ss(args: &[&str]) -> i64 {
         );
     }
     0
+}
+
+const IP_USAGE: &str = "ip addr | ip route | ip link | ip neigh | ip addr add|del <addr>/<prefix> | ip route add|del <net>/<prefix>|default via <gateway>";
+
+fn ip_text(family: u8, raw: &[u8; 16]) -> String {
+    if family == 6 {
+        core::net::Ipv6Addr::from(*raw).to_string()
+    } else {
+        Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string()
+    }
+}
+
+/// `ip addr|route|link|neigh` and `ip addr|route add|del` (root for changes; they last
+/// until `net` starts again, `/etc/network` keeps settings).
+fn ip(args: &[&str]) -> i64 {
+    let mut ifs = [abi::IfInfo::default(); 4];
+    let n = match libos::sys::interfaces(&mut ifs) {
+        Ok(n) => n,
+        Err(e) => return fail("ip", "net", e),
+    };
+    let mac = |m: [u8; 6]| {
+        let parts: Vec<String> = m.iter().map(|b| format!("{b:02x}")).collect();
+        parts.join(":")
+    };
+    match args {
+        [] | ["a" | "addr" | "address"] | ["a" | "addr" | "address", "show"] => {
+            // The loopback addresses are shown as `lo`, as on Linux.
+            println!("1: lo: <LOOPBACK,UP>");
+            for i in &ifs[..n] {
+                for a in i.addrs[..i.naddr as usize]
+                    .iter()
+                    .filter(|a| a.flags & abi::ifaddr::LOOPBACK != 0)
+                {
+                    let kind = if a.family == 6 { "inet6" } else { "inet" };
+                    println!("    {kind} {}/{}", ip_text(a.family, &a.addr), a.prefix);
+                }
+            }
+            for (k, i) in ifs[..n].iter().enumerate() {
+                let name = core::str::from_utf8(&i.name)
+                    .unwrap_or("?")
+                    .trim_end_matches('\0');
+                let state = if i.link == 1 {
+                    "UP,LOWER_UP"
+                } else {
+                    "NO-CARRIER"
+                };
+                println!("{}: {name}: <{state}> mtu {}", k + 2, i.mtu);
+                println!("    link/ether {}", mac(i.mac));
+                for a in i.addrs[..i.naddr as usize]
+                    .iter()
+                    .filter(|a| a.flags & abi::ifaddr::LOOPBACK == 0)
+                {
+                    let kind = if a.family == 6 { "inet6" } else { "inet" };
+                    let how = match a.flags {
+                        f if f & abi::ifaddr::DHCP != 0 => "dynamic",
+                        f if f & abi::ifaddr::LINK_LOCAL != 0 => "scope link",
+                        f if f & abi::ifaddr::SLAAC != 0 => "scope global dynamic",
+                        _ => "scope global",
+                    };
+                    println!(
+                        "    {kind} {}/{} {how}",
+                        ip_text(a.family, &a.addr),
+                        a.prefix
+                    );
+                }
+            }
+            0
+        }
+        ["l" | "link"] | ["l" | "link", "show"] => {
+            println!("1: lo: <LOOPBACK,UP> mtu 65536");
+            for (k, i) in ifs[..n].iter().enumerate() {
+                let name = core::str::from_utf8(&i.name)
+                    .unwrap_or("?")
+                    .trim_end_matches('\0');
+                let state = if i.link == 1 {
+                    "UP,LOWER_UP"
+                } else {
+                    "NO-CARRIER"
+                };
+                println!("{}: {name}: <{state}> mtu {}", k + 2, i.mtu);
+                println!(
+                    "    link/ether {}  RX {} packets  TX {} packets",
+                    mac(i.mac),
+                    i.rx_packets,
+                    i.tx_packets
+                );
+            }
+            0
+        }
+        ["r" | "route"] | ["r" | "route", "show"] | ["-6", "r" | "route"] => {
+            let mut routes = [abi::RouteInfo::default(); 16];
+            let n = libos::sys::routes(&mut routes).unwrap_or(0);
+            let six = args.first() == Some(&"-6");
+            for r in routes[..n].iter().filter(|r| (r.family == 6) == six) {
+                let dest = if r.prefix == 0 {
+                    String::from("default")
+                } else {
+                    format!("{}/{}", ip_text(r.family, &r.dest), r.prefix)
+                };
+                if r.flags & 1 != 0 {
+                    println!("{dest} via {} dev eth0", ip_text(r.family, &r.gateway));
+                } else {
+                    println!(
+                        "{dest} dev eth0 proto kernel scope link src {}",
+                        ip_text(r.family, &r.src)
+                    );
+                }
+            }
+            0
+        }
+        ["n" | "neigh" | "neighbour"] | ["n" | "neigh" | "neighbour", "show"] => {
+            let mut neigh = [abi::NeighInfo::default(); 32];
+            let n = libos::sys::neighbours(&mut neigh).unwrap_or(0);
+            for e in &neigh[..n] {
+                println!(
+                    "{} dev eth0 lladdr {} ({} s ago)",
+                    ip_text(e.family, &e.addr),
+                    mac(e.mac),
+                    e.age
+                );
+            }
+            0
+        }
+        ["a" | "addr" | "address", op @ ("add" | "del"), cidr, ..] => {
+            let Some((addr, prefix)) = cidr.split_once('/').and_then(|(a, p)| {
+                Some((a.parse::<core::net::IpAddr>().ok()?, p.parse::<u8>().ok()?))
+            }) else {
+                return usage(IP_USAGE);
+            };
+            match libos::sys::address(*op == "add", addr, prefix) {
+                Ok(()) => 0,
+                Err(e) => fail("ip", cidr, e),
+            }
+        }
+        ["r" | "route", op @ ("add" | "del"), dest, "via", gw, ..] => {
+            let Ok(via) = gw.parse::<core::net::IpAddr>() else {
+                return usage(IP_USAGE);
+            };
+            let parsed = if *dest == "default" {
+                let any = if via.is_ipv6() {
+                    core::net::IpAddr::V6(core::net::Ipv6Addr::UNSPECIFIED)
+                } else {
+                    core::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                };
+                Some((any, 0))
+            } else {
+                dest.split_once('/')
+                    .and_then(|(a, p)| Some((a.parse().ok()?, p.parse().ok()?)))
+            };
+            let Some((net, prefix)) = parsed else {
+                return usage(IP_USAGE);
+            };
+            match libos::sys::route(*op == "add", net, prefix, via) {
+                Ok(()) => 0,
+                Err(e) => fail("ip", dest, e),
+            }
+        }
+        _ => usage(IP_USAGE),
+    }
+}
+
+/// `hostname [name]`: the machine's name; root renames it now (DHCP, mDNS) and in
+/// `/etc/hostname` for the next start.
+fn hostname(args: &[&str]) -> i64 {
+    match args {
+        [] => match libos::sys::hostname() {
+            Ok(n) => {
+                println!("{n}");
+                0
+            }
+            Err(e) => fail("hostname", "net", e),
+        },
+        [name] => {
+            if let Err(e) = libos::sys::set_hostname(name) {
+                return fail("hostname", name, e);
+            }
+            match fs::File::create("/etc/hostname")
+                .and_then(|mut f| f.write_all(format!("{name}\n").as_bytes()))
+            {
+                Ok(()) => 0,
+                Err(e) => fail("hostname", "/etc/hostname", e),
+            }
+        }
+        _ => usage("hostname [name]"),
+    }
 }

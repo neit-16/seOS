@@ -127,6 +127,42 @@ pub fn net_info() -> Result<abi::NetInfo> {
     crate::net::info()
 }
 
+/// The network interfaces, their addresses and counters (`ip link`, `ip addr`).
+pub fn interfaces(out: &mut [abi::IfInfo]) -> Result<usize> {
+    crate::net::interfaces(out)
+}
+
+/// The routes (`ip route`).
+pub fn routes(out: &mut [abi::RouteInfo]) -> Result<usize> {
+    crate::net::routes(out)
+}
+
+/// Neighbours heard from on the link (`ip neigh`).
+pub fn neighbours(out: &mut [abi::NeighInfo]) -> Result<usize> {
+    crate::net::neighbours(out)
+}
+
+/// Root: adds or removes an address of eth0 (until `net` starts again).
+pub fn address(add: bool, addr: core::net::IpAddr, prefix: u8) -> Result<()> {
+    crate::net::addr(add, addr, prefix)
+}
+
+/// Root: adds or removes a route (prefix 0: the default route) through `via`.
+pub fn route(add: bool, dest: core::net::IpAddr, prefix: u8, via: core::net::IpAddr) -> Result<()> {
+    crate::net::route(add, dest, prefix, via)
+}
+
+/// The machine's name (`net`'s, from `/etc/hostname`).
+pub fn hostname() -> Result<alloc::string::String> {
+    crate::net::hostname()
+}
+
+/// Root: renames the machine for the network (DHCP, mDNS) now; `hostname` also writes
+/// `/etc/hostname` for the next start.
+pub fn set_hostname(name: &str) -> Result<()> {
+    crate::net::set_hostname(name)
+}
+
 /// One ICMP (or ICMPv6) echo request to `addr` with sequence number `seq`: the round trip.
 pub fn ping(addr: core::net::IpAddr, seq: u16) -> Result<core::time::Duration> {
     crate::net::ping(addr, seq, 32, None)

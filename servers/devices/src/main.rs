@@ -27,6 +27,8 @@ struct Devices {
     pci: Option<pci::Pci>,
     random: random::Random,
     hz: u64,
+    /// A slew in progress (`ADJUST_WALL_CLOCK`): its total (µs) and when it started (ticks).
+    slew: Option<(i64, u64)>,
     /// Deadlines and who to wake.
     sleepers: [Option<(u64, Wake)>; SLEEPERS],
 }
@@ -111,6 +113,23 @@ fn ticks() -> u64 {
 }
 
 impl Devices {
+    /// The clock's base (µs since the epoch at counter 0) with the slew applied so far: 0.5 ms
+    /// a second (500 ppm), never past its total. A finished slew is folded into the base.
+    fn wall_base(&mut self) -> u64 {
+        let base = dev_page().wall_base_us.load(Ordering::Acquire);
+        let Some((total, start)) = self.slew else {
+            return base;
+        };
+        let elapsed = micros(ticks() - start, self.hz) as i64;
+        let applied = (elapsed / 2000).min(total.abs()) * total.signum();
+        let now = base.saturating_add_signed(applied);
+        if applied == total {
+            dev_page().wall_base_us.store(now, Ordering::Release);
+            self.slew = None;
+        }
+        now
+    }
+
     /// Registers the earliest pending deadline with the kernel, or cancels.
     fn rearm(&self) {
         let next = self.sleepers.iter().flatten().map(|&(d, _)| d).min();
@@ -133,6 +152,7 @@ impl Handler for Devices {
                 | abi::devices::ALARM
                 | abi::devices::ADD_ENTROPY
                 | abi::devices::SET_WALL_CLOCK
+                | abi::devices::ADJUST_WALL_CLOCK
         );
         if req.op == Op::Control && privileged && ipc::badge_uid(badge) != 0 {
             return Reply::Now(Response::err(Status::NotPermitted));
@@ -217,13 +237,25 @@ impl Handler for Devices {
                 }
             }
             (Op::Control, abi::devices::WALL_CLOCK) => {
-                let base = dev_page().wall_base_us.load(Ordering::Acquire);
+                let base = self.wall_base();
                 Reply::Now(Response::ok((base + micros(ticks(), self.hz)) / 1_000_000))
+            }
+            (Op::Control, abi::devices::WALL_CLOCK_US) => {
+                let base = self.wall_base();
+                Reply::Now(Response::ok(base + micros(ticks(), self.hz)))
+            }
+            (Op::Control, abi::devices::ADJUST_WALL_CLOCK) => {
+                // What is left of an earlier slew is applied at once first.
+                let base = self.wall_base();
+                dev_page().wall_base_us.store(base, Ordering::Release);
+                self.slew = Some((req.offset as i64, ticks()));
+                Reply::Now(Response::ok(0))
             }
             (Op::Control, abi::devices::SET_WALL_CLOCK)
                 if req.len <= abi::devices::clock::MANUAL =>
             {
                 let base = req.offset.saturating_sub(micros(ticks(), self.hz)).max(1);
+                self.slew = None;
                 dev_page().wall_base_us.store(base, Ordering::Release);
                 dev_page().clock_source.store(req.len, Ordering::Release);
                 Reply::Now(Response::ok(0))
@@ -323,6 +355,7 @@ fn main(args: libos::Args) -> i64 {
         pci,
         random: random::Random::new(wall),
         hz,
+        slew: None,
         sleepers: [None; SLEEPERS],
     };
     // Nothing is printed from here on (prints go through ui, which may now call devices).

@@ -28,6 +28,13 @@ Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `
 | `SHUTDOWN` 12 | `offset` = `READ` 1 \| `WRITE` 2, `len` = TCP handle | 0. `WRITE` sends the FIN, reading goes on; `READ`: later reads return 0 |
 | `LOCAL_ADDR` 13, `PEER_ADDR` 14 | `len` = handle | 0; the `SockAddr` at offset 0 (`NotFound` if it has none) |
 | `SOCKETS` 15 | — | how many: `abi::SockInfo` records from offset 0 (kind, TCP state 0 closed .. 4 established .. 10 time-wait, owner's process index, local and remote address); for `ss` |
+| `IFACES` 16 | — | how many: `abi::IfInfo` records from offset 0 (name, MAC, link, MTU, counters, up to 8 `IfAddr`: family, prefix, `ifaddr::*` flags, address); `ip link`, `ip addr` |
+| `ROUTES` 17 | — | how many: `abi::RouteInfo` records (connected networks of our addresses, then the table's routes through gateways); `ip route` |
+| `NEIGH` 18 | — | how many: `abi::NeighInfo` records (address, MAC, seconds since heard; learnt from ARP and NDP); `ip neigh` |
+| `ADDR_ADD` 19, `ADDR_DEL` 20 | a `SockAddr` at offset 0 whose `port` is the prefix length | 0; root only; until `net` starts again |
+| `ROUTE_ADD` 21, `ROUTE_DEL` 22 | destination `SockAddr` at 0 (`port` = prefix; 0 = default), gateway `SockAddr` at 24 | 0; root only; `Exists`, `NotFound` |
+| `HOSTNAME` 23 | — | the length; the name at offset 0 |
+| `SET_HOSTNAME` 24 | the name at offset 0, `len` bytes (1-63 letters, digits, `-`) | 0; root only (DHCP's option 12 and mDNS use it) |
 | `poll::ARM` 32 | `offset` = events (`READ` 1, `WRITE` 2), `len` = handle | what is ready now (`HUP` 4 too); if nothing, `net` signals the caller's `CAP_READY` once when something is (ADR-30) |
 
 Reusing a port that was just closed is always allowed (`SO_REUSEADDR` is always on). A TCP socket is readable when data arrived or the peer closed its side, writable when its send buffer has room; a listening socket is readable when a connection is ready to `ACCEPT`; a UDP socket when a datagram waits.
@@ -50,6 +57,22 @@ Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket 
   ```
 
 - **Clock (ADR-29):** once an address is set, `net` asks for the time once by SNTP, one server of `ntp` per attempt in turn (UDP 123; a random transmit time the answer must echo; tries after 5, 10, 20, 40 s), then sets `devices`' clock (`SET_WALL_CLOCK`) and logs `net: time from <server> (<address>); the RTC was N s off`. No answer: the RTC's time stays.
+- **Resolver (crate `dns`):** `RESOLVE` goes to `net`'s own resolver, over UDP:
+  - **Servers:** `/etc/resolver`'s `nameserver`s first, then DHCP's (or static), then the routers' IPv6 one; at most 3. Each is asked in turn, twice, with `timeout` (2 s).
+  - **Names:** a name without a dot is tried with each `search` domain (`/etc/resolver`, then DHCP's option 15) first. CNAMEs are followed.
+  - **Cache:** 128 names, each kept for its TTL (5 s to a day); "no such name" is kept 30 s; emptied when the servers change.
+  - **This machine:** its own name and `<name>.local` answer at once with its addresses.
+  - **`.local`:** asked by mDNS to 224.0.0.251 from an ordinary port, a "legacy unicast" query that responders answer directly.
+  - `/etc/hosts` is read by `libos` before asking `net`, as libc does on Linux.
+- **mDNS responder:** port 5353 in 224.0.0.251 and ff02::fb. Questions for `<hostname>.local` (A, AAAA, ANY) are answered with this machine's addresses (TTL 120): to the group for a 5353 asker, to the asker otherwise.
+- **DHCP:**
+  - asks for MTU (26), NTP servers (42) and the domain (15), and sends the host name (12);
+  - the MTU sets the interface's;
+  - NTP servers go first in the clock's list.
+- **Link:** the card's "configuration change" interrupt reports the cable. When it comes back, DHCP starts again (`net: eth0 link up`).
+- **Clock:**
+  - synced at start, then every hour;
+  - an error up to 0.5 s is slewed by `devices` at 0.5 ms a second (`ADJUST_WALL_CLOCK`); a larger one is set at once.
 - **TLS** is not in `net`: programs carry it (`crates/tls`, ADR-29) over ordinary TCP sockets.
 
 - **Timers:** after every event, `net` asks `devices` for one alarm (`ALARM`, `len` = 1) at smoltcp's next deadline or the next call timeout, if that is sooner than the alarm already asked. An idle network has no deadline and no wake-up.

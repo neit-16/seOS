@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod nic;
 mod ntp;
+mod resolver;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -23,15 +24,15 @@ use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
-use smoltcp::socket::{dhcpv4, dns, icmp, raw, tcp, udp};
+use smoltcp::socket::{dhcpv4, icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol,
-    IpVersion, Ipv4Cidr, Ipv6Cidr,
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion,
+    Ipv4Cidr, Ipv6Cidr,
 };
-use virtio_net::virtio_drivers::transport::Transport as _;
 use virtio_net::virtio_drivers::transport::pci::PciTransport;
 use virtio_net::virtio_drivers::transport::pci::bus::{DeviceFunction, PciRoot};
+use virtio_net::virtio_drivers::transport::{InterruptStatus, Transport as _};
 
 use nic::Nic;
 
@@ -73,6 +74,10 @@ fn ip(v: u32) -> IpAddress {
 
 /// The address `net` keeps for its loopback interface.
 const LOOPBACK: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 8);
+
+/// mDNS's groups (RFC 6762).
+const MDNS_V4: IpAddress = IpAddress::Ipv4(Ipv4Addr::new(224, 0, 0, 251));
+const MDNS_V6: IpAddress = IpAddress::Ipv6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb));
 
 /// IPv6 loopback.
 const LOOPBACK6: Ipv6Cidr = Ipv6Cidr::new(Ipv6Addr::LOCALHOST, 128);
@@ -153,6 +158,13 @@ fn link_local(mac: [u8; 6]) -> Ipv6Cidr {
     a[11..13].copy_from_slice(&[0xff, 0xfe]);
     a[13..].copy_from_slice(&mac[3..]);
     Ipv6Cidr::new(Ipv6Addr::from(a), 64)
+}
+
+/// Puts a plain `repr(C)` record at session offset `at` (callers check that it fits).
+fn put_struct<T: Copy>(shm: &mut [u8], at: usize, v: &T) {
+    assert!(at + core::mem::size_of::<T>() <= shm.len());
+    // SAFETY: inside the region (asserted); T is plain data, written unaligned.
+    unsafe { shm.as_mut_ptr().add(at).cast::<T>().write_unaligned(*v) }
 }
 
 fn write_addr(shm: &mut [u8], at: usize, e: IpEndpoint) {
@@ -284,13 +296,9 @@ enum Wait {
         h: usize,
         room: usize,
     },
-    /// AAAA first (when this machine has a routable IPv6 address), then A.
+    /// A name: `resolver::Job`.
     Resolve {
-        name: String,
-        query: Option<dns::QueryHandle>,
-        tries: u8,
-        aaaa: bool,
-        found: Vec<IpAddress>,
+        job: resolver::Job,
     },
     Ping {
         addr: IpAddress,
@@ -321,7 +329,12 @@ struct Net {
     closing: Vec<(SocketHandle, usize, u64)>,
     pending: Vec<Pending>,
     dhcp: Option<SocketHandle>,
-    dns: SocketHandle,
+    resolver: resolver::Settings,
+    cache: resolver::Cache,
+    /// DHCP's domain (option 15), searched after `/etc/resolver`'s.
+    dhcp_domain: Option<String>,
+    /// `/etc/hostname` (or `HOSTNAME`): DHCP's option 12, mDNS (`<name>.local`).
+    hostname: String,
     icmp: SocketHandle,
     ident: u16,
     info: abi::NetInfo,
@@ -337,6 +350,8 @@ struct Net {
     raw6: SocketHandle,
     /// The interface's addresses when `note_ipv6` last looked.
     addrs: Vec<IpCidr>,
+    /// mDNS: the responder's socket on port 5353, in 224.0.0.251 and ff02::fb.
+    mdns: SocketHandle,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -461,6 +476,97 @@ impl Net {
             }
             None => Reply::Now(Response::err(Status::WouldBlock)),
         }
+    }
+
+    /// One of the interface's addresses as `ip addr` shows it.
+    fn if_addr(&self, cidr: &IpCidr) -> abi::IfAddr {
+        use abi::ifaddr::{DHCP, LINK_LOCAL, SLAAC, STATIC};
+        let mut a = abi::IfAddr {
+            prefix: cidr.prefix_len(),
+            ..abi::IfAddr::default()
+        };
+        match cidr.address() {
+            IpAddress::Ipv4(v4) => {
+                a.family = 4;
+                a.addr[..4].copy_from_slice(&v4.octets());
+                a.flags = if LOOPBACK.contains_addr(&v4) {
+                    abi::ifaddr::LOOPBACK
+                } else if self.info.config == 1 && v4.to_bits() == self.info.ip {
+                    DHCP
+                } else {
+                    STATIC
+                };
+            }
+            IpAddress::Ipv6(v6) => {
+                a.family = 6;
+                a.addr = v6.octets();
+                a.flags = if v6.is_loopback() {
+                    abi::ifaddr::LOOPBACK
+                } else if v6.is_unicast_link_local() {
+                    LINK_LOCAL
+                } else {
+                    SLAAC
+                };
+            }
+        }
+        a
+    }
+
+    /// The routes: the networks of our addresses (connected), then the table's (gateways).
+    fn routes(&mut self) -> Vec<abi::RouteInfo> {
+        let mut out = Vec::new();
+        let Some(iface) = self.iface.as_mut() else {
+            return out;
+        };
+        let raw = |a: IpAddress| match a {
+            IpAddress::Ipv4(v) => {
+                let mut b = [0u8; 16];
+                b[..4].copy_from_slice(&v.octets());
+                (4, b)
+            }
+            IpAddress::Ipv6(v) => (6, v.octets()),
+        };
+        for cidr in iface.ip_addrs() {
+            if is_loopback(cidr.address()) {
+                continue;
+            }
+            let (family, src) = raw(cidr.address());
+            let dest = match cidr {
+                IpCidr::Ipv4(c) => raw(IpAddress::Ipv4(c.network().address())).1,
+                IpCidr::Ipv6(c) => {
+                    // The network: the address with the bits past the prefix cleared.
+                    let mask = u128::MAX
+                        .checked_shl(128 - c.prefix_len() as u32)
+                        .unwrap_or(0);
+                    raw(IpAddress::Ipv6(Ipv6Addr::from(
+                        c.address().to_bits() & mask,
+                    )))
+                    .1
+                }
+            };
+            out.push(abi::RouteInfo {
+                family,
+                prefix: cidr.prefix_len(),
+                flags: 2,
+                dest,
+                src,
+                ..abi::RouteInfo::default()
+            });
+        }
+        iface.routes_mut().update(|routes| {
+            for r in routes.iter() {
+                let (family, dest) = raw(r.cidr.address());
+                out.push(abi::RouteInfo {
+                    family,
+                    prefix: r.cidr.prefix_len(),
+                    flags: 1,
+                    dest,
+                    gateway: raw(r.via_router).1,
+                    ..abi::RouteInfo::default()
+                });
+            }
+        });
+        out
     }
 
     /// What socket `h` is ready for now (`poll::*`).
@@ -656,13 +762,8 @@ impl Net {
                     write_addr(shm, 0, IpEndpoint::new(IpAddress::Ipv6(a), 0));
                     return now(Reply::Now(Response::ok(1)));
                 }
-                let wait = Wait::Resolve {
-                    name: name.into(),
-                    query: None,
-                    tries: 0,
-                    aaaa: self.ipv6_routable(),
-                    found: Vec::new(),
-                };
+                let job = resolver::Job::new(name, &self.search(), self.ipv6_routable());
+                let wait = Wait::Resolve { job };
                 Ok(self.defer(ctx, badge, wait, Some(CONNECT_MS * 1000)))
             }
             abi::net::PING => {
@@ -808,6 +909,163 @@ impl Net {
                     self.armed.push((client, i, req.offset));
                 }
                 now(Reply::Now(Response::ok(ready)))
+            }
+            abi::net::IFACES => {
+                let Some(iface) = self.iface.as_ref() else {
+                    return Err(Status::NotFound);
+                };
+                let mut info = abi::IfInfo {
+                    mac: self.info.mac,
+                    link: self.info.link,
+                    mtu: self.nic.as_ref().map_or(1500, |n| n.mtu()) as u16,
+                    ..abi::IfInfo::default()
+                };
+                info.name[..4].copy_from_slice(b"eth0");
+                if let Some(nic) = &self.nic {
+                    (info.rx_packets, info.tx_packets) = (nic.rx.get(), nic.tx.get());
+                }
+                for (slot, cidr) in info.addrs.iter_mut().zip(iface.ip_addrs()) {
+                    *slot = self.if_addr(cidr);
+                    info.naddr += 1;
+                }
+                put_struct(shm, 0, &info);
+                now(Reply::Now(Response::ok(1)))
+            }
+            abi::net::ROUTES => {
+                let routes = self.routes();
+                let size = core::mem::size_of::<abi::RouteInfo>();
+                let n = routes.len().min(shm.len() / size);
+                for (i, r) in routes.iter().take(n).enumerate() {
+                    put_struct(shm, i * size, r);
+                }
+                now(Reply::Now(Response::ok(n as u64)))
+            }
+            abi::net::NEIGH => {
+                let at = now_us();
+                let size = core::mem::size_of::<abi::NeighInfo>();
+                let mut n = 0;
+                if let Some(nic) = &self.nic {
+                    for &(addr, v6, mac, seen) in
+                        nic.neighbours.borrow().iter().take(shm.len() / size)
+                    {
+                        let info = abi::NeighInfo {
+                            family: if v6 { 6 } else { 4 },
+                            iface: 0,
+                            mac,
+                            addr,
+                            age: ((at - seen) / 1_000_000) as u32,
+                        };
+                        put_struct(shm, n * size, &info);
+                        n += 1;
+                    }
+                }
+                now(Reply::Now(Response::ok(n as u64)))
+            }
+            abi::net::ADDR_ADD | abi::net::ADDR_DEL | abi::net::ROUTE_ADD | abi::net::ROUTE_DEL
+                if !root =>
+            {
+                Err(Status::NotPermitted)
+            }
+            abi::net::ADDR_ADD | abi::net::ADDR_DEL => {
+                let a = read_addr(shm)?;
+                let cidr = match a.addr {
+                    IpAddress::Ipv4(v4) if a.port <= 32 => {
+                        IpCidr::Ipv4(Ipv4Cidr::new(v4, a.port as u8))
+                    }
+                    IpAddress::Ipv6(v6) if a.port <= 128 => {
+                        IpCidr::Ipv6(Ipv6Cidr::new(v6, a.port as u8))
+                    }
+                    _ => return Err(Status::BadRequest),
+                };
+                let iface = self.iface.as_mut().ok_or(Status::NotFound)?;
+                let mut result = Ok(());
+                iface.update_ip_addrs(|addrs| {
+                    let at = addrs.iter().position(|c| *c == cidr);
+                    result = match (req.handle == abi::net::ADDR_ADD, at) {
+                        (true, Some(_)) => Err(Status::Exists),
+                        (true, None) => addrs.push(cidr).map_err(|_| Status::NoMemory),
+                        (false, Some(i)) => {
+                            addrs.remove(i);
+                            Ok(())
+                        }
+                        (false, None) => Err(Status::NotFound),
+                    };
+                });
+                result?;
+                if let (IpCidr::Ipv4(c), true) = (cidr, req.handle == abi::net::ADDR_ADD)
+                    && self.info.ip == 0
+                {
+                    // The first IPv4 address: what `ifconfig` shows, and the default source.
+                    self.info.ip = c.address().to_bits();
+                    self.info.prefix = c.prefix_len();
+                    self.info.config = 2;
+                }
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::ROUTE_ADD | abi::net::ROUTE_DEL => {
+                let dest = read_addr(shm)?;
+                let via = read_addr_at(shm, core::mem::size_of::<abi::SockAddr>())?.addr;
+                let cidr = match dest.addr {
+                    IpAddress::Ipv4(v4) if dest.port <= 32 => {
+                        IpCidr::Ipv4(Ipv4Cidr::new(v4, dest.port as u8))
+                    }
+                    IpAddress::Ipv6(v6) if dest.port <= 128 => {
+                        IpCidr::Ipv6(Ipv6Cidr::new(v6, dest.port as u8))
+                    }
+                    _ => return Err(Status::BadRequest),
+                };
+                let iface = self.iface.as_mut().ok_or(Status::NotFound)?;
+                let add = req.handle == abi::net::ROUTE_ADD;
+                let mut result = Ok(());
+                iface.routes_mut().update(|routes| {
+                    let at = routes.iter().position(|r| r.cidr == cidr);
+                    result = match (add, at) {
+                        (true, Some(_)) => Err(Status::Exists),
+                        (true, None) => routes
+                            .push(smoltcp::iface::Route {
+                                cidr,
+                                via_router: via,
+                                preferred_until: None,
+                                expires_at: None,
+                            })
+                            .map_err(|_| Status::NoMemory),
+                        (false, Some(i)) => {
+                            routes.remove(i);
+                            Ok(())
+                        }
+                        (false, None) => Err(Status::NotFound),
+                    };
+                });
+                result?;
+                if cidr.prefix_len() == 0 && matches!(via, IpAddress::Ipv4(_)) {
+                    self.info.gateway = if add {
+                        match via {
+                            IpAddress::Ipv4(v) => v.to_bits(),
+                            IpAddress::Ipv6(_) => 0,
+                        }
+                    } else {
+                        0
+                    };
+                }
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::HOSTNAME => {
+                let n = self.hostname.len().min(shm.len());
+                shm[..n].copy_from_slice(&self.hostname.as_bytes()[..n]);
+                now(Reply::Now(Response::ok(n as u64)))
+            }
+            abi::net::SET_HOSTNAME => {
+                if !root {
+                    return Err(Status::NotPermitted);
+                }
+                let name =
+                    core::str::from_utf8(shm.get(..req.len as usize).ok_or(Status::TooLarge)?)
+                        .map_err(|_| Status::BadRequest)?;
+                if !valid_hostname(name) {
+                    return Err(Status::BadRequest);
+                }
+                self.hostname = name.into();
+                now(Reply::Now(Response::ok(0)))
             }
             abi::net::SET_TIMEOUT => {
                 let sock = self.sock(badge, req.len)?;
@@ -1051,69 +1309,17 @@ impl Net {
                 write_addr(shm, 0, meta.endpoint);
                 Some(Response::ok(n as u64))
             }
-            Wait::Resolve {
-                name,
-                query,
-                tries,
-                aaaa,
-                found,
-            } => {
-                if self.info.dns == 0 && self.info.dns6 == [0; 16] {
-                    return None;
-                }
-                loop {
-                    let iface = self.iface.as_mut().unwrap();
-                    let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
-                    let kind = if *aaaa {
-                        DnsQueryType::Aaaa
-                    } else {
-                        DnsQueryType::A
-                    };
-                    let q = match *query {
-                        Some(q) => q,
-                        None => match socket.start_query(iface.context(), name.as_str(), kind) {
-                            Ok(q) => {
-                                *query = Some(q);
-                                q
-                            }
-                            Err(_) => return Some(Response::err(Status::BadRequest)),
-                        },
-                    };
-                    let done = match socket.get_query_result(q) {
-                        Ok(addrs) => {
-                            found.extend(addrs.iter().copied());
-                            true
-                        }
-                        Err(dns::GetQueryResultError::Pending) => return None,
-                        // No AAAA record is common: go on with A at once.
-                        Err(_) if *aaaa => true,
-                        Err(_) => {
-                            // The slot is free again. The NAT's resolver fails now and then: ask
-                            // again, three times in all.
-                            *query = None;
-                            *tries += 1;
-                            *tries >= 3
-                        }
-                    };
-                    if !done {
-                        return None;
-                    }
-                    *query = None;
-                    if *aaaa {
-                        *aaaa = false; // then A, at once
-                        continue;
-                    }
-                    if found.is_empty() {
-                        return Some(Response::err(Status::NotFound));
-                    }
+            Wait::Resolve { job } => match self.resolve_step(job)? {
+                Ok(found) => {
                     let size = core::mem::size_of::<abi::SockAddr>();
                     let n = found.len().min(shm.len() / size);
                     for (i, a) in found.iter().take(n).enumerate() {
                         write_addr(shm, i * size, IpEndpoint::new(*a, 0));
                     }
-                    return Some(Response::ok(n as u64));
+                    Some(Response::ok(n as u64))
                 }
-            }
+                Err(e) => Some(Response::err(e)),
+            },
             Wait::Ping {
                 addr,
                 seq,
@@ -1180,6 +1386,98 @@ impl Net {
                 };
                 ctx.respond(p.token, Response::ok(at - t));
             }
+        }
+    }
+
+    /// mDNS responder: questions for `<hostname>.local` (A, AAAA, ANY) get this
+    /// machine's addresses. A question from port 5353 is answered to the group; from another
+    /// port ("legacy unicast", RFC 6762 6.7) to the asker, with its id.
+    fn mdns_answer(&mut self) {
+        let mut packet = [0u8; 1500];
+        while let Ok((n, meta)) = self
+            .sockets
+            .get_mut::<udp::Socket>(self.mdns)
+            .recv_slice(&mut packet)
+        {
+            let Ok(msg) = dns::parse(&packet[..n]) else {
+                continue;
+            };
+            if msg.response {
+                continue;
+            }
+            let ours = alloc::format!("{}.local", self.hostname);
+            let mut records = Vec::new();
+            for q in msg
+                .questions
+                .iter()
+                .filter(|q| q.name.eq_ignore_ascii_case(&ours))
+            {
+                for (qtype, want) in [
+                    (dns::A, q.qtype != dns::AAAA),
+                    (dns::AAAA, q.qtype != dns::A),
+                ] {
+                    if !want || !matches!(q.qtype, dns::A | dns::AAAA | dns::ANY) {
+                        continue;
+                    }
+                    let iface = self.iface.as_ref().unwrap();
+                    for a in iface
+                        .ip_addrs()
+                        .iter()
+                        .map(|c| c.address())
+                        .filter(|a| !is_loopback(*a))
+                    {
+                        let data = match (a, qtype) {
+                            (IpAddress::Ipv4(v4), dns::A) => dns::Data::A(v4.octets()),
+                            (IpAddress::Ipv6(v6), dns::AAAA) => dns::Data::Aaaa(v6.octets()),
+                            _ => continue,
+                        };
+                        records.push(dns::Record {
+                            name: ours.clone(),
+                            rtype: qtype,
+                            class: dns::CLASS_IN | dns::MDNS_BIT,
+                            ttl: 120,
+                            data,
+                        });
+                    }
+                }
+            }
+            if records.is_empty() {
+                continue;
+            }
+            let legacy = meta.endpoint.port != resolver::MDNS_PORT;
+            let (id, to) = if legacy {
+                (msg.id, meta.endpoint)
+            } else {
+                let group = if matches!(meta.endpoint.addr, IpAddress::Ipv6(_)) {
+                    MDNS_V6
+                } else {
+                    MDNS_V4
+                };
+                (0, IpEndpoint::new(group, resolver::MDNS_PORT))
+            };
+            if let Ok(answer) = dns::answer(id, &records) {
+                let _ = self
+                    .sockets
+                    .get_mut::<udp::Socket>(self.mdns)
+                    .send_slice(&answer, to);
+            }
+        }
+    }
+
+    /// The cable was plugged or pulled: back up, DHCP starts again (a new network
+    /// may be there); down, the addresses stay (as Linux keeps them) but `ifconfig` says so.
+    fn link_changed(&mut self) {
+        let Some(up) = self.nic.as_ref().and_then(|n| n.link_up()) else {
+            return;
+        };
+        let was = self.info.link == 1;
+        self.info.link = up as u8;
+        if up == was {
+            return;
+        }
+        println!("net: eth0 link {}", if up { "up" } else { "down" });
+        if up && let Some(dhcp) = self.dhcp {
+            self.sockets.get_mut::<dhcpv4::Socket>(dhcp).reset();
         }
     }
 
@@ -1269,17 +1567,174 @@ impl Net {
     }
 
     /// DNS servers: DHCP's (or static) IPv4 one, then the routers' IPv6 one.
+    /// DNS servers changed: what was learnt from the old ones may be stale.
     fn update_dns(&mut self) {
-        let mut servers: Vec<IpAddress> = Vec::new();
+        self.cache.clear();
+    }
+
+    /// DNS servers in the order asked: `/etc/resolver`'s, DHCP's (or static), the routers'
+    /// IPv6 one; at most 3.
+    fn dns_servers(&self) -> Vec<IpAddress> {
+        let mut out: Vec<IpAddress> = self.resolver.servers.clone();
         if self.info.dns != 0 {
-            servers.push(ip(self.info.dns));
+            out.push(ip(self.info.dns));
         }
         if self.info.dns6 != [0; 16] {
-            servers.push(IpAddress::Ipv6(Ipv6Addr::from(self.info.dns6)));
+            out.push(IpAddress::Ipv6(Ipv6Addr::from(self.info.dns6)));
         }
-        self.sockets
-            .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&servers);
+        out.dedup();
+        out.truncate(3);
+        out
+    }
+
+    fn search(&self) -> Vec<String> {
+        self.resolver
+            .search
+            .iter()
+            .chain(self.dhcp_domain.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// This machine's own name (`hostname`, `<hostname>.local`): its addresses.
+    fn own_name(&self, name: &str, qtype: u16) -> Option<Vec<IpAddress>> {
+        let name = name.to_ascii_lowercase();
+        let host = self.hostname.to_ascii_lowercase();
+        if name != host && name != alloc::format!("{host}.local") {
+            return None;
+        }
+        let iface = self.iface.as_ref()?;
+        Some(
+            iface
+                .ip_addrs()
+                .iter()
+                .map(|c| c.address())
+                .filter(|a| !is_loopback(*a))
+                .filter(|a| match a {
+                    IpAddress::Ipv4(_) => qtype == dns::A,
+                    IpAddress::Ipv6(v6) => qtype == dns::AAAA && !v6.is_unicast_link_local(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Moves a resolution forward: `Some` when it is over (its UDP socket then closed).
+    fn resolve_step(&mut self, job: &mut resolver::Job) -> Option<Result<Vec<IpAddress>, Status>> {
+        let at = now_us();
+        let done = 'outer: loop {
+            let Some((name, qtype)) = job.current().map(|(n, t)| (String::from(n), t)) else {
+                break if job.found.is_empty() {
+                    Err(Status::NotFound)
+                } else {
+                    Ok(core::mem::take(&mut job.found))
+                };
+            };
+            if let Some(own) = self.own_name(&name, qtype) {
+                job.found.extend(own);
+                job.advance(false);
+                continue;
+            }
+            if let Some(addrs) = self.cache.get(&name, qtype, at) {
+                job.found.extend(addrs);
+                job.advance(false);
+                continue;
+            }
+            let servers = if job.mdns {
+                alloc::vec![IpAddress::Ipv4(Ipv4Addr::new(224, 0, 0, 251))]
+            } else {
+                self.dns_servers()
+            };
+            if servers.is_empty() {
+                return None; // no server yet (DHCP): the call's timeout ends it
+            }
+            let udp = match job.udp {
+                Some(u) => u,
+                None => {
+                    let buffer = || {
+                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048])
+                    };
+                    let mut socket = udp::Socket::new(buffer(), buffer());
+                    if socket.bind(self.port()).is_err() {
+                        break Err(Status::NoMemory);
+                    }
+                    let h = self.sockets.add(socket);
+                    job.udp = Some(h);
+                    h
+                }
+            };
+            let server = servers[job.server % servers.len()];
+            let port = if job.mdns { resolver::MDNS_PORT } else { 53 };
+            if job.deadline == 0 {
+                let mut id = [0u8; 2];
+                let _ = libos::random(&mut id);
+                job.id = u16::from_le_bytes(id);
+                // mDNS from an ordinary port is a "legacy unicast" query: answered to us.
+                let Ok(q) = dns::query(job.id, &name, qtype, dns::CLASS_IN, !job.mdns) else {
+                    break Err(Status::BadRequest);
+                };
+                let _ = self
+                    .sockets
+                    .get_mut::<udp::Socket>(udp)
+                    .send_slice(&q, IpEndpoint::new(server, port));
+                job.deadline = at + self.resolver.timeout_us;
+                return None;
+            }
+            let mut packet = [0u8; 2048];
+            while let Ok((n, meta)) = self
+                .sockets
+                .get_mut::<udp::Socket>(udp)
+                .recv_slice(&mut packet)
+            {
+                let Ok(msg) = dns::parse(&packet[..n]) else {
+                    continue;
+                };
+                if msg.id != job.id || !msg.response || (!job.mdns && meta.endpoint.addr != server)
+                {
+                    continue;
+                }
+                if msg.rcode == dns::NXDOMAIN {
+                    for t in [dns::A, dns::AAAA] {
+                        self.cache
+                            .put(&name, t, Vec::new(), resolver::negative_us(), at);
+                    }
+                    job.advance(true);
+                    continue 'outer;
+                }
+                let (data, ttl) = dns::addresses(&msg, &name);
+                let addrs: Vec<IpAddress> = data
+                    .iter()
+                    .filter_map(|d| match (d, qtype) {
+                        (dns::Data::A(a), dns::A) => {
+                            Some(IpAddress::Ipv4(Ipv4Addr::new(a[0], a[1], a[2], a[3])))
+                        }
+                        (dns::Data::Aaaa(a), dns::AAAA) => {
+                            Some(IpAddress::Ipv6(Ipv6Addr::from(*a)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let keep = if addrs.is_empty() {
+                    resolver::negative_us()
+                } else {
+                    resolver::keep_us(ttl)
+                };
+                self.cache.put(&name, qtype, addrs.clone(), keep, at);
+                job.found.extend(addrs);
+                job.advance(false);
+                continue 'outer;
+            }
+            if at >= job.deadline {
+                if !job.next_server(servers.len()) {
+                    job.advance(false);
+                }
+                continue;
+            }
+            return None;
+        };
+        if let Some(udp) = job.udp.take() {
+            drop(self.sockets.remove(udp));
+        }
+        Some(done)
     }
 
     /// `NetInfo`'s IPv6 addresses, and the device's list for looping its own NDP back.
@@ -1321,17 +1776,46 @@ impl Net {
                 let dns = c.dns_servers.iter().copied().find(|a| {
                     a.octets()[0] != 0 && !a.is_loopback() && !a.is_multicast() && !a.is_broadcast()
                 });
-                Some(Some((c.address, c.router, dns)))
+                // the interface MTU (26), NTP servers (42), the domain (15).
+                let (mut mtu, mut ntp, mut domain) = (None, Vec::new(), None);
+                if let Some(packet) = &c.packet {
+                    for o in packet.options() {
+                        match (o.kind, o.data) {
+                            (26, &[a, b]) => mtu = Some(u16::from_be_bytes([a, b])),
+                            (42, d) => ntp.extend(
+                                d.as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|q| alloc::format!("{}.{}.{}.{}", q[0], q[1], q[2], q[3])),
+                            ),
+                            (15, d) => {
+                                domain = core::str::from_utf8(d)
+                                    .ok()
+                                    .map(|d| String::from(d.trim_end_matches('\0')))
+                                    .filter(|d| !d.is_empty())
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Some((c.address, c.router, dns, mtu, ntp, domain)))
             }
             Some(dhcpv4::Event::Deconfigured) => Some(None),
             None => None,
         };
         let iface = self.iface.as_mut().unwrap();
         match event {
-            Some(Some((cidr, gw, dns))) => {
+            Some(Some((cidr, gw, dns, mtu, ntp_servers, domain))) => {
                 apply(iface, cidr, gw);
                 self.info.config = 1;
                 self.set_addresses(cidr, gw, dns);
+                if let (Some(mtu), Some(nic)) = (mtu, &self.nic) {
+                    nic.set_mtu(mtu as usize);
+                }
+                if let Some(n) = self.ntp.as_mut() {
+                    n.dhcp = ntp_servers;
+                }
+                self.dhcp_domain = domain;
                 println!(
                     "net: {cidr} via DHCP, gateway {}, DNS {}",
                     gw.unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -1364,55 +1848,64 @@ impl Net {
         self.update_dns();
     }
 
-    /// The clock's SNTP query: resolve the server, send, wait for the answer; each attempt ends
-    /// at its deadline, then the next one waits twice as long.
+    /// The clock: at boot and then every hour, resolve a server, send, wait
+    /// for the answer; each attempt ends at its deadline and the next one waits twice as long.
+    /// Up to 0.5 s off the clock is slewed, beyond it is set.
     fn sntp(&mut self) {
         if !self.configured() {
             return;
         }
         let Some(mut n) = self.ntp.take() else { return };
         let at = now_us();
+        if at < n.next_sync {
+            self.ntp = Some(n);
+            return;
+        }
+        let list = n.list();
         if n.deadline == 0 {
+            n.tries = 0;
+            n.server = list[0].clone();
+            n.addr = n.server.parse().ok();
             n.deadline = at + ntp::FIRST_WAIT_US;
         }
         if at >= n.deadline {
             if let Some(udp) = n.udp.take() {
                 drop(self.sockets.remove(udp));
             }
+            if let Some(udp) = n.job.take().and_then(|j| j.udp) {
+                drop(self.sockets.remove(udp));
+            }
             n.tries += 1;
             if n.tries >= ntp::TRIES {
-                eprintln!(
-                    "net: no answer from the time servers ({}); keeping the RTC's time",
-                    n.servers.join(" ")
-                );
+                if !n.synced {
+                    eprintln!(
+                        "net: no answer from the time servers ({}); keeping the RTC's time",
+                        list.join(" ")
+                    );
+                }
+                n.next_sync = at + ntp::RESYNC_US;
+                n.deadline = 0;
+                self.ntp = Some(n);
                 return;
             }
-            n.server = n.servers[n.tries as usize % n.servers.len()].clone();
-            (n.addr, n.query) = (n.server.parse().ok(), None);
+            n.server = list[n.tries as usize % list.len()].clone();
+            n.addr = n.server.parse().ok();
             n.deadline = at + (ntp::FIRST_WAIT_US << n.tries);
         }
         if n.addr.is_none() {
-            n.addr = n.server.parse().ok();
-        }
-        if n.addr.is_none() && self.info.dns != 0 {
-            let iface = self.iface.as_mut().unwrap();
-            let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
-            match n.query {
-                None => {
-                    n.query = socket
-                        .start_query(iface.context(), &n.server, DnsQueryType::A)
-                        .ok()
+            let mut job = n
+                .job
+                .take()
+                .unwrap_or_else(|| resolver::Job::new(&n.server, &[], false));
+            match self.resolve_step(&mut job) {
+                None => n.job = Some(job),
+                Some(Ok(addrs)) => {
+                    n.addr = addrs.iter().find_map(|a| match a {
+                        IpAddress::Ipv4(a) => Some(*a),
+                        IpAddress::Ipv6(_) => None,
+                    })
                 }
-                Some(q) => match socket.get_query_result(q) {
-                    Ok(addrs) => {
-                        n.addr = addrs.iter().find_map(|a| match a {
-                            IpAddress::Ipv4(a) => Some(*a),
-                            IpAddress::Ipv6(_) => None,
-                        })
-                    }
-                    Err(dns::GetQueryResultError::Pending) => {}
-                    Err(_) => n.query = None, // asked again at the next pump
-                },
+                Some(Err(_)) => {} // the next attempt asks again
             }
         }
         let Some(addr) = n.addr else {
@@ -1452,22 +1945,34 @@ impl Net {
                 continue;
             };
             let wall = ntp::now(times, n.sent, now_us());
-            let before = libos::wall_clock().unwrap_or(0) as i64;
             let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
-            match devices.call(
-                Op::Control,
-                abi::devices::SET_WALL_CLOCK,
-                wall,
-                abi::devices::clock::NTP,
-            ) {
-                Ok(_) => println!(
+            let local = devices.control(abi::devices::WALL_CLOCK_US, 0).unwrap_or(0);
+            let off = wall as i64 - local as i64;
+            let set = if n.synced && off.unsigned_abs() <= ntp::SLEW_MAX_US {
+                devices.call(Op::Control, abi::devices::ADJUST_WALL_CLOCK, off as u64, 0)
+            } else {
+                devices.call(
+                    Op::Control,
+                    abi::devices::SET_WALL_CLOCK,
+                    wall,
+                    abi::devices::clock::NTP,
+                )
+            };
+            match set {
+                Ok(_) if !n.synced => println!(
                     "net: time from {} ({addr}); the RTC was {} s off",
                     n.server,
-                    (wall / 1_000_000) as i64 - before
+                    off / 1_000_000
                 ),
+                Ok(_) => {}
                 Err(e) => eprintln!("net: cannot set the clock: {e:?}"),
             }
+            n.synced = true;
+            n.next_sync = at + ntp::RESYNC_US;
+            n.deadline = 0;
             drop(self.sockets.remove(udp));
+            n.udp = None;
+            self.ntp = Some(n);
             return;
         }
         self.ntp = Some(n);
@@ -1531,6 +2036,7 @@ impl Net {
         self.dhcp_events();
         self.icmp_copies();
         self.note_ipv6();
+        self.mdns_answer();
         self.sntp();
         self.echo_replies(ctx);
         let at = now_us();
@@ -1571,6 +2077,11 @@ impl Net {
 
     /// A connect that failed or timed out frees its socket.
     fn finish(&mut self, p: &Pending, r: &Response) {
+        if let Wait::Resolve { job } = &p.wait
+            && let Some(udp) = job.udp
+        {
+            drop(self.sockets.remove(udp));
+        }
         if let Wait::Connect { more, .. } = &p.wait {
             for &(s, c) in more {
                 self.sockets.get_mut::<tcp::Socket>(s).abort();
@@ -1613,11 +2124,25 @@ impl Net {
                 _ => None,
             }))
             .chain(self.closing.iter().map(|c| Some(c.2)))
+            // The clock: an attempt's deadline, else the hourly sync; its name lookup's deadline.
+            .chain(self.ntp.as_ref().map(|n| {
+                Some(if n.deadline != 0 {
+                    n.deadline
+                } else {
+                    n.next_sync
+                })
+                .filter(|&d| d != 0)
+            }))
             .chain(
                 self.ntp
                     .as_ref()
-                    .map(|n| Some(n.deadline).filter(|&d| d != 0)),
+                    .and_then(|n| n.job.as_ref())
+                    .map(|j| Some(j.deadline).filter(|&d| d != 0)),
             )
+            .chain(self.pending.iter().map(|p| match &p.wait {
+                Wait::Resolve { job } if job.deadline != 0 => Some(job.deadline),
+                _ => None,
+            }))
             .flatten()
             .min();
         let Some(next) = next else { return };
@@ -1669,8 +2194,11 @@ impl Handler for Net {
             && let Some(nic) = &self.nic
         {
             // Clear the card's interrupt before acknowledging the line (it may be shared).
-            nic.card.borrow_mut().ack_interrupt();
+            let status = nic.card.borrow_mut().ack_interrupt();
             ipc_buffer().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
+            if status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
+                self.link_changed();
+            }
         }
         if bits & abi::NOTIFY_TIMER != 0 {
             self.alarm = None;
@@ -1698,6 +2226,55 @@ fn settings() -> (Option<Static>, Option<String>) {
     (static_config(&text), ntp)
 }
 
+/// `/etc/resolver`: `nameserver = <address>` (up to 3, first), `search = <domain>...`,
+/// `timeout = <seconds>`.
+fn resolver_settings() -> resolver::Settings {
+    let mut r = resolver::Settings::default();
+    let text = libos::fs::read_to_string("/etc/resolver").unwrap_or_default();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+            continue;
+        };
+        match key {
+            "nameserver" => match value.parse::<core::net::IpAddr>() {
+                Ok(core::net::IpAddr::V4(a)) => r.servers.push(IpAddress::Ipv4(a)),
+                Ok(core::net::IpAddr::V6(a)) => r.servers.push(IpAddress::Ipv6(a)),
+                Err(_) => eprintln!("net: /etc/resolver: bad nameserver {value:?}"),
+            },
+            "search" => r.search.extend(value.split_whitespace().map(String::from)),
+            "timeout" => {
+                if let Ok(s) = value.parse::<u64>() {
+                    r.timeout_us = s.clamp(1, 30) * 1_000_000;
+                }
+            }
+            _ => eprintln!("net: /etc/resolver: unknown key {key:?}"),
+        }
+    }
+    r.servers.truncate(3);
+    r
+}
+
+/// `/etc/hostname`: one line, the machine's name (`seos` if none).
+fn hostname_setting() -> String {
+    let text = libos::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let name = text.lines().next().unwrap_or("").trim();
+    if valid_hostname(name) {
+        name.into()
+    } else {
+        String::from("seos")
+    }
+}
+
+/// A host name: 1-63 letters, digits and hyphens, not starting or ending with a hyphen.
+fn valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
 fn static_config(text: &str) -> Option<Static> {
     let mut cidr = None;
     let (mut gw, mut dns) = (None, None);
@@ -1723,7 +2300,7 @@ fn static_config(text: &str) -> Option<Static> {
 }
 
 /// Finds the virtio-net card, maps it, and starts the driver.
-fn start_card() -> Result<(nic::Card, u8, u16), String> {
+fn start_card() -> Result<(nic::Card, u8, u16, usize), String> {
     let mut list = [abi::PciInfo::default(); 32];
     let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
     let dev = list[..n]
@@ -1756,6 +2333,12 @@ fn start_card() -> Result<(nic::Card, u8, u16), String> {
         .filter(|&&va| va != 0)
         .ok_or_else(|| String::from("virtio: common configuration in an unmapped BAR"))?
         + offset as usize;
+    // The device configuration (link status), when the card has one we mapped.
+    let device_cfg = virtio_net::device_cfg(&virtio_net::Config { va: config })
+        .and_then(|(bar, off)| {
+            Some(*bar_va.get(bar as usize).filter(|&&va| va != 0)? + off as usize)
+        })
+        .unwrap_or(0);
     let transport = virtio_net::Transport {
         inner: PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
             .map_err(|e| alloc::format!("virtio: {e:?}"))?,
@@ -1767,7 +2350,7 @@ fn start_card() -> Result<(nic::Card, u8, u16), String> {
     // there to answer (the line may be shared with the disk, ADR-24).
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
     let card = nic::Card::new(transport, nic::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
-    Ok((card, (status & 1) as u8, dev.irq))
+    Ok((card, (status & 1) as u8, dev.irq, device_cfg))
 }
 
 fn main(_args: libos::Args) -> i64 {
@@ -1779,11 +2362,9 @@ fn main(_args: libos::Args) -> i64 {
 /// takes tens of KiB of stack, which the loop must not keep (net has 64 KiB).
 #[inline(never)]
 fn setup() -> Box<Net> {
-    let dns = dns::Socket::new(&[], Vec::<Option<dns::DnsQuery>>::new());
     let icmp_buffer =
         || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0; 2 * PING_MAX]);
     let mut sockets = SocketSet::new(vec![]);
-    let dns = sockets.add(dns);
     let ident = (now_us() as u16) | 1;
     let mut icmp_socket = icmp::Socket::new(icmp_buffer(), icmp_buffer());
     let _ = icmp_socket.bind(icmp::Endpoint::Ident(ident));
@@ -1801,6 +2382,12 @@ fn setup() -> Box<Net> {
         raw_buffer(),
         raw_buffer(),
     ));
+    let mdns = {
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        let _ = socket.bind(resolver::MDNS_PORT);
+        sockets.add(socket)
+    };
     let chunks = (abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF);
     let mut net = Net {
         nic: None,
@@ -1814,7 +2401,10 @@ fn setup() -> Box<Net> {
         closing: Vec::new(),
         pending: Vec::new(),
         dhcp: None,
-        dns,
+        resolver: resolver::Settings::default(),
+        cache: resolver::Cache::default(),
+        dhcp_domain: None,
+        hostname: String::from("seos"),
         icmp,
         ident,
         info: abi::NetInfo::default(),
@@ -1825,16 +2415,20 @@ fn setup() -> Box<Net> {
         raw4,
         raw6,
         addrs: Vec::new(),
+        mdns,
     };
     // Read before taking the interrupt line: from then on net must never wait for fs, which may
     // be waiting for the disk's interrupt on the same line, that net would have to acknowledge.
     let (settings, ntp_server) = settings();
     net.ntp = ntp_server.and_then(|s| ntp::Ntp::new(&s));
+    net.resolver = resolver_settings();
+    net.hostname = hostname_setting();
     match start_card() {
-        Ok((mut card, link, irq)) => {
+        Ok((mut card, link, irq, device_cfg)) => {
             let mac = card.mac_address();
             card.enable_interrupts();
             let mut nic = Nic::new(card, mac);
+            nic.device_cfg = device_cfg;
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);
@@ -1846,6 +2440,9 @@ fn setup() -> Box<Net> {
                 let _ = a.push(IpCidr::Ipv6(link_local(mac)));
                 let _ = a.push(IpCidr::Ipv6(LOOPBACK6));
             });
+            for group in [MDNS_V4, MDNS_V6] {
+                let _ = iface.join_multicast_group(group);
+            }
             net.info.mac = mac;
             net.info.link = link;
             println!(
@@ -1862,7 +2459,20 @@ fn setup() -> Box<Net> {
                     net.set_addresses(cidr, gw, dns);
                     println!("net: {cidr} (static)");
                 }
-                None => net.dhcp = Some(net.sockets.add(dhcpv4::Socket::new())),
+                None => {
+                    // Ask for the MTU, NTP servers and the domain too; tell our name (12).
+                    let mut dhcp = dhcpv4::Socket::new();
+                    dhcp.set_parameter_request_list(&[1, 3, 6, 15, 26, 42]);
+                    let name: &'static [u8] =
+                        Box::leak(net.hostname.clone().into_bytes().into_boxed_slice());
+                    let options: &'static [smoltcp::wire::DhcpOption<'static>] =
+                        Box::leak(Box::new([smoltcp::wire::DhcpOption {
+                            kind: 12,
+                            data: name,
+                        }]));
+                    dhcp.set_outgoing_options(options);
+                    net.dhcp = Some(net.sockets.add(dhcp));
+                }
             }
             // The first run of the stack (DHCP starts) comes with this alarm.
             let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
