@@ -46,6 +46,66 @@ pub struct Nic {
     pub neighbours: RefCell<Vec<Neighbour>>,
     /// `capture`: frames in and out that match, as pcap records.
     pub capture: RefCell<Option<Capture>>,
+    /// The packet filter.
+    pub fw: RefCell<Fw>,
+}
+
+/// The packet filter's state: the rules, the UDP flows sent out, the rate-limited log.
+#[derive(Default)]
+pub struct Fw {
+    pub config: firewall::Config,
+    pub flows: firewall::Flows,
+    pub blocked: u64,
+    /// The log: lines in the current 10 s window, and lines not printed in it.
+    window: u64,
+    logged: u32,
+    quiet: u32,
+}
+
+/// At most this many blocked packets logged each `LOG_WINDOW_US`.
+const LOG_LINES: u32 = 10;
+const LOG_WINDOW_US: u64 = 10_000_000;
+
+impl Fw {
+    /// Counts a blocked packet or call, and logs it unless 10 were logged in the last 10 s.
+    pub fn note(&mut self, what: core::fmt::Arguments) {
+        self.blocked += 1;
+        if !self.config.log {
+            return;
+        }
+        let now = libos::now().as_micros() as u64;
+        if now >= self.window + LOG_WINDOW_US {
+            if self.quiet > 0 {
+                libos::eprintln!("net: fw: {} more blocked", self.quiet);
+            }
+            (self.window, self.logged, self.quiet) = (now, 0, 0);
+        }
+        if self.logged < LOG_LINES {
+            self.logged += 1;
+            libos::eprintln!("net: fw: blocked {what}");
+        } else {
+            self.quiet += 1;
+        }
+    }
+
+    /// Whether an outbound call is allowed (`uid` is the caller's).
+    pub fn out(
+        &mut self,
+        proto: firewall::Proto,
+        remote: core::net::IpAddr,
+        port: u16,
+        uid: u32,
+    ) -> bool {
+        let ok = self
+            .config
+            .check(firewall::Dir::Out, proto, remote, port, Some(uid));
+        if !ok {
+            self.note(format_args!(
+                "out {proto} to {remote} port {port} (uid {uid})"
+            ));
+        }
+        ok
+    }
 }
 
 /// Captured frames: pcap records (16-byte header, then the frame) in a ring of `RING` bytes;
@@ -186,6 +246,50 @@ impl Nic {
             device_cfg: 0,
             neighbours: RefCell::new(Vec::new()),
             capture: RefCell::new(None),
+            fw: RefCell::new(Fw::default()),
+        }
+    }
+
+    /// A received frame the filter blocks: it opens a connection, or is a datagram no flow
+    /// sent out asked for, and the rules say no. Loopback never comes this way.
+    fn blocked(&self, frame: &[u8]) -> bool {
+        let Some(p) = firewall::inspect(frame) else {
+            return false;
+        };
+        if !p.opens {
+            return false;
+        }
+        let mut fw = self.fw.borrow_mut();
+        if p.proto == firewall::Proto::Udp {
+            let now = libos::now().as_micros() as u64;
+            // DHCP's answers, and answers to what we sent.
+            if (p.sport, p.dport) == (67, 68) || fw.flows.answers(p.dport, p.src, p.sport, now) {
+                return false;
+            }
+        }
+        if fw
+            .config
+            .check(firewall::Dir::In, p.proto, p.src, p.dport, None)
+        {
+            return false;
+        }
+        fw.note(format_args!(
+            "in {} from {} to port {}",
+            p.proto, p.src, p.dport
+        ));
+        true
+    }
+
+    /// A frame going to the card: a UDP datagram becomes a flow its answers may use.
+    fn sent(&self, frame: &[u8]) {
+        if let Some(p) = firewall::inspect(frame)
+            && p.proto == firewall::Proto::Udp
+        {
+            let now = libos::now().as_micros() as u64;
+            self.fw
+                .borrow_mut()
+                .flows
+                .sent(p.sport, p.dst, p.dport, now);
         }
     }
 
@@ -370,11 +474,18 @@ impl Device for Nic {
         if let Some(frame) = self.looped.get_mut().pop_front() {
             return Some((Rx::Looped(frame), Tx { nic: self }));
         }
-        let buf = self.card.get_mut().receive().ok()?;
-        self.rx.set(self.rx.get() + 1);
-        self.learn(buf.packet());
-        self.captured(buf.packet());
-        Some((Rx::Card { nic: self, buf }, Tx { nic: self }))
+        loop {
+            let buf = self.card.get_mut().receive().ok()?;
+            self.rx.set(self.rx.get() + 1);
+            self.learn(buf.packet());
+            self.captured(buf.packet());
+            if self.blocked(buf.packet()) {
+                // Dropped, as if never received; its buffer goes back to the card.
+                let _ = self.card.get_mut().recycle_rx_buffer(buf);
+                continue;
+            }
+            return Some((Rx::Card { nic: self, buf }, Tx { nic: self }));
+        }
     }
 
     /// Only while the card has room: a frame for the card is never dropped here (smoltcp
@@ -431,8 +542,11 @@ impl TxToken for Tx<'_> {
             if looped.len() < LOOPED {
                 looped.push_back(buf.packet().to_vec());
             }
-        } else if card.send(buf).is_ok() {
-            self.nic.tx.set(self.nic.tx.get() + 1);
+        } else {
+            self.nic.sent(buf.packet());
+            if card.send(buf).is_ok() {
+                self.nic.tx.set(self.nic.tx.get() + 1);
+            }
         }
         r
     }

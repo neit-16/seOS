@@ -11,3 +11,4 @@ server.workspace = true
 virtio-net.workspace = true
 smoltcp.workspace = true
 dns.workspace = true
+firewall.workspace = true

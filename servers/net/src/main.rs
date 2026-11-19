@@ -644,6 +644,19 @@ impl Net {
         self.armed = armed;
     }
 
+    /// whether the rules let this caller send to `to` (`port`: theirs). Loopback and
+    /// our own addresses are never filtered.
+    fn allowed_out(&self, badge: u64, proto: firewall::Proto, to: IpAddress, port: u16) -> bool {
+        let ip: core::net::IpAddr = to.into();
+        if ip.is_loopback() || self.iface.as_ref().is_some_and(|i| i.has_ip_addr(to)) {
+            return true;
+        }
+        let uid = ipc::badge_uid(badge) as u32;
+        self.nic
+            .as_ref()
+            .is_none_or(|n| n.fw.borrow_mut().out(proto, ip, port, uid))
+    }
+
     fn control(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Result<Reply, Status> {
         let shm = session(badge);
         let root = ipc::badge_uid(badge) == 0;
@@ -656,6 +669,14 @@ impl Net {
                 let remotes = (0..n)
                     .map(|i| read_addr_at(shm, i * size))
                     .collect::<Result<Vec<_>, _>>()?;
+                // the addresses the rules let this caller reach.
+                let remotes: Vec<IpEndpoint> = remotes
+                    .into_iter()
+                    .filter(|r| self.allowed_out(badge, firewall::Proto::Tcp, r.addr, r.port))
+                    .collect();
+                if remotes.is_empty() {
+                    return Err(Status::NotPermitted);
+                }
                 let (handle, chunk) = self.new_tcp()?;
                 let h = match self.add_sock(Sock::new(client_of(badge), Kind::Tcp(handle, chunk))) {
                     Ok(h) => h,
@@ -742,6 +763,9 @@ impl Net {
                 if matches!(to.addr, IpAddress::Ipv6(_)) && n > UDP_MAX_V6 {
                     return Err(Status::TooLarge);
                 }
+                if !self.allowed_out(badge, firewall::Proto::Udp, to.addr, to.port) {
+                    return Err(Status::NotPermitted);
+                }
                 let sock = self.sock(badge, h)?;
                 let Kind::Udp(handle) = sock.kind else {
                     return Err(Status::BadHandle);
@@ -791,6 +815,9 @@ impl Net {
             abi::net::PING => {
                 let size = ((req.len >> 16) & 0xffff) as usize;
                 let addr = read_addr(shm)?.addr;
+                if !self.allowed_out(badge, firewall::Proto::Icmp, addr, 0) {
+                    return Err(Status::NotPermitted);
+                }
                 let max = match addr {
                     IpAddress::Ipv4(_) => PING_MAX,
                     IpAddress::Ipv6(_) => PING_MAX_V6,
@@ -1099,6 +1126,14 @@ impl Net {
             }
             abi::net::TRACE => {
                 let dst = read_addr(shm)?;
+                let proto = if dst.port == 0 {
+                    firewall::Proto::Icmp
+                } else {
+                    firewall::Proto::Udp
+                };
+                if !self.allowed_out(badge, proto, dst.addr, dst.port) {
+                    return Err(Status::NotPermitted);
+                }
                 let ttl = req.len.clamp(1, 64) as u8;
                 let probe = if dst.port == 0 {
                     self.trace_seq = self.trace_seq.wrapping_add(1) | 0x8000;
@@ -1114,6 +1149,40 @@ impl Net {
                     sent: None,
                 };
                 Ok(self.defer(ctx, badge, wait, Some(3_000_000)))
+            }
+            abi::net::FW_LOAD | abi::net::FW_LIST if !root => Err(Status::NotPermitted),
+            abi::net::FW_LOAD => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                let text =
+                    core::str::from_utf8(shm.get(..req.len as usize).ok_or(Status::TooLarge)?)
+                        .map_err(|_| Status::BadRequest)?;
+                let config = firewall::parse(text).map_err(|e| {
+                    eprintln!("net: fw: /etc/firewall: {e}");
+                    Status::BadRequest
+                })?;
+                let n = config.rules.len();
+                nic.fw.borrow_mut().config = config;
+                eprintln!("net: fw: {n} rules loaded");
+                now(Reply::Now(Response::ok(n as u64)))
+            }
+            abi::net::FW_LIST => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                let fw = nic.fw.borrow();
+                let c = &fw.config;
+                let word = |a: bool| if a { "allow" } else { "deny" };
+                let mut text = alloc::format!(
+                    "in = {}\nout = {}\nlog = {}\n",
+                    word(c.allow_in),
+                    word(c.allow_out),
+                    if c.log { "on" } else { "off" }
+                );
+                for (i, r) in c.rules.iter().enumerate() {
+                    text.push_str(&alloc::format!("{:3}  {r}  ({} hits)\n", i + 1, r.hits));
+                }
+                text.push_str(&alloc::format!("blocked: {}\n", fw.blocked));
+                let n = text.len().min(shm.len());
+                shm[..n].copy_from_slice(&text.as_bytes()[..n]);
+                now(Reply::Now(Response::ok(n as u64)))
             }
             abi::net::CAPTURE | abi::net::CAPTURE_READ if !root => Err(Status::NotPermitted),
             abi::net::CAPTURE => {
@@ -2418,6 +2487,18 @@ fn settings() -> (Option<Static>, Option<String>) {
     (static_config(&text), ntp)
 }
 
+/// `/etc/firewall`; without it, or if it does not parse (logged), the defaults:
+/// new inbound connections blocked, everything out allowed.
+fn firewall_setting() -> firewall::Config {
+    match libos::fs::read_to_string("/etc/firewall") {
+        Ok(text) => firewall::parse(&text).unwrap_or_else(|e| {
+            eprintln!("net: /etc/firewall: {e}; inbound connections blocked");
+            firewall::Config::default()
+        }),
+        Err(_) => firewall::Config::default(),
+    }
+}
+
 /// `/etc/resolver`: `nameserver = <address>` (up to 3, first), `search = <domain>...`,
 /// `timeout = <seconds>`.
 fn resolver_settings() -> resolver::Settings {
@@ -2531,13 +2612,21 @@ fn start_card() -> Result<(nic::Card, u8, u16, usize), String> {
             Some(*bar_va.get(bar as usize).filter(|&&va| va != 0)? + off as usize)
         })
         .unwrap_or(0);
-    let transport = virtio_net::Transport {
+    let mut transport = virtio_net::Transport {
         inner: PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
             .map_err(|e| alloc::format!("virtio: {e:?}"))?,
         common,
     };
-    // virtio_net_config: mac[6], then status (bit 0: link up).
-    let status: u16 = transport.read_config_space(6).unwrap_or(1);
+    // virtio_net_config: mac[6], then status (bit 0: link up). The status means something
+    // only if the card offers VIRTIO_NET_F_STATUS (bit 16): VirtualBox's does not (its field
+    // reads 0), so without it the link is up and no change is ever seen.
+    let has_status = transport.read_device_features() & (1 << 16) != 0;
+    let status: u16 = if has_status {
+        transport.read_config_space(6).unwrap_or(1)
+    } else {
+        1
+    };
+    let device_cfg = if has_status { device_cfg } else { 0 };
     // The line first, then the card's queues: once the card can interrupt, its driver must be
     // there to answer (the line may be shared with the disk, ADR-24).
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
@@ -2617,12 +2706,14 @@ fn setup() -> Box<Net> {
     net.ntp = ntp_server.and_then(|s| ntp::Ntp::new(&s));
     net.resolver = resolver_settings();
     net.hostname = hostname_setting();
+    let fw = firewall_setting();
     match start_card() {
         Ok((mut card, link, irq, device_cfg)) => {
             let mac = card.mac_address();
             card.enable_interrupts();
             let mut nic = Nic::new(card, mac);
             nic.device_cfg = device_cfg;
+            nic.fw.borrow_mut().config = fw;
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);

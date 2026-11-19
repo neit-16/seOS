@@ -491,3 +491,20 @@ pub fn capture_read(out: &mut [u8], wait: Duration) -> Result<usize> {
 pub(crate) fn arm(h: u64, events: u64) -> Result<u64> {
     control(abi::poll::ARM, events, h)
 }
+
+/// Root (`fw reload`): the text of `/etc/firewall` becomes `net`'s rules; how many.
+/// `BadRequest` if it does not parse (`net` logs why).
+pub fn fw_load(text: &str) -> Result<usize> {
+    let shm = shm();
+    if text.len() > shm.len() {
+        return Err(Error::TooLarge);
+    }
+    shm[..text.len()].copy_from_slice(text.as_bytes());
+    control(abi::net::FW_LOAD, 0, text.len() as u64).map(|n| n as usize)
+}
+
+/// Root (`fw list`): the rules in force, with their hits, as text.
+pub fn fw_list() -> Result<alloc::string::String> {
+    let n = control(abi::net::FW_LIST, 0, 0)? as usize;
+    Ok(alloc::string::String::from_utf8_lossy(&shm()[..n.min(shm().len())]).into_owned())
+}

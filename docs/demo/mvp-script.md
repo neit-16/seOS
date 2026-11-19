@@ -30,11 +30,11 @@ Expected: the desktop.
 
 ## Step 3 — The desktop
 
-Expected: a taskbar at the bottom with **▦ Ứng dụng** (the application menu), the user's name, the clock (UTC) and **○ Thoát**.
+Expected: a taskbar at the bottom with **▦ Applications** (the application menu), the user's name, the clock (UTC) and **○ Power**.
 
 ## Step 4 — Terminal
 
-**▦ Ứng dụng → Terminal**. Type:
+**▦ Applications → Terminal**. Type:
 
 ```
 mkdir work; cd work; echo hi > a.txt; cp a.txt b.txt; mv b.txt c.txt; ls; rm c.txt; ls
@@ -48,10 +48,10 @@ Expected: `a.txt c.txt`, then `a.txt`; `a.txt`; `hi`; the process list (with `se
 
 ## Step 5 — Text Editor and File Manager
 
-**▦ Ứng dụng → Text Editor**. Type `xin chao seOS`, press **Ctrl+S**, type the name `ghichu.txt`, Enter.
+**▦ Applications → Text Editor**. Type `xin chao seOS`, press **Ctrl+S**, type the name `ghichu.txt`, Enter.
 Expected: the dialog closes; the file is saved in `/home/alice`.
 
-**▦ Ứng dụng → File Manager**.
+**▦ Applications → File Manager**.
 Expected: `/home/alice` lists `ghichu.txt` and `work/`. A double click on `ghichu.txt` opens it in the editor.
 
 ## Step 6 — The network
@@ -87,15 +87,15 @@ Expected: `cat: /home/bob/notes.txt: permission denied`.
 
 ## Step 9 — System Info, and responsiveness
 
-**▦ Ứng dụng → System Info**.
-Expected: "RAM: đã dùng" about 32 MB (budget: 64 MB), and the process list, refreshed every second. `free` in the Terminal says the same.
+**▦ Applications → System Info**.
+Expected: "RAM: … MB used" about 32 MB (budget: 64 MB), and the process list, refreshed every second. `free` in the Terminal says the same.
 
 Drag System Info around by its title bar, type in the Terminal, open and close applications.
 Expected: no delay you can notice. Measured: a window move redraws in at most 3 ms, a key reaches the screen in under 1 ms, an application opens in about 11 ms.
 
 ## Step 10 — Power off, start again, the files are still there
 
-**○ Thoát → Tắt máy**. Expected: the VM is *Powered Off* in VirtualBox (within a second).
+**○ Power → Shut down**. Expected: the VM is *Powered Off* in VirtualBox (within a second).
 
 **Start** again, log in as `alice` with `alice-pw`, open a Terminal:
 

@@ -158,6 +158,12 @@ pub fn wait(pid: Pid) -> Result<i64> {
     init().control(abi::init::WAIT, pid).map(|c| c as i64)
 }
 
+/// Waits for any child of this program to end; its PID (`wait(pid)` then gives its code).
+/// `NotFound` when it has no child.
+pub fn wait_any() -> Result<Pid> {
+    init().control(abi::init::WAIT, abi::init::ANY_CHILD)
+}
+
 pub fn getpid() -> Pid {
     init().control(abi::init::GETPID, 0).unwrap_or(0)
 }

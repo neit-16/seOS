@@ -230,7 +230,10 @@ pub enum Popup {
     Power(usize),
 }
 
-pub const POWER_ITEMS: [&str; 3] = ["Đăng xuất", "Khởi động lại", "Tắt máy"];
+/// On the login screen: seOS stands on the seL4 microkernel.
+pub const THANKS: &str = "Built on the seL4 microkernel. Thank you to the seL4 developers.";
+
+pub const POWER_ITEMS: [&str; 3] = ["Log out", "Restart", "Shut down"];
 
 /// The arrow: `#` outline, `o` fill.
 const POINTER: [&[u8; 11]; 19] = [
@@ -486,7 +489,7 @@ impl Display {
             },
         );
         let title = if w.stuck {
-            format!("{} — không phản hồi: bấm × để buộc tắt", w.title)
+            format!("{} — not responding: click × to close it", w.title)
         } else {
             w.title.clone()
         };
@@ -575,7 +578,7 @@ impl Display {
             let a = self.apps_button();
             let open = matches!(self.popup, Popup::Apps(_));
             self.fill(a, clip, if open { TASK_ACTIVE } else { TASK_BUTTON });
-            self.text(a.x + 12, a.y + 5, "▦ Ứng dụng", WHITE, 1, clip);
+            self.text(a.x + 12, a.y + 5, "▦ Applications", WHITE, 1, clip);
             let top = self.focused();
             for (r, i) in self.task_buttons() {
                 let w = &self.windows[i];
@@ -592,7 +595,7 @@ impl Display {
             let p = self.power_button();
             let open = matches!(self.popup, Popup::Power(_));
             self.fill(p, clip, if open { TASK_ACTIVE } else { TASK_BUTTON });
-            self.text(p.x + 12, p.y + 5, "○ Thoát", WHITE, 1, clip);
+            self.text(p.x + 12, p.y + 5, "○ Power", WHITE, 1, clip);
             let status = format!("{}   {}", self.user, self.clock);
             let x = p.x - 16 - text_width(&status);
             self.text(x, bar.y + 9, &status, WHITE, 1, clip);
@@ -633,22 +636,27 @@ impl Display {
 
     fn greeter(&self, clip: Rect) {
         let p = self.login_panel();
+        // Below the panel, centred; drawn whatever the clip, so a pointer passing over it
+        // does not erase it.
+        let thanks = THANKS;
+        let x = (self.width as i32 - text_width(thanks)) / 2;
+        self.text(x, p.bottom() + 24, thanks, TEXT, 1, clip);
         if p.intersect(clip).is_empty() {
             return;
         }
         self.fill(Rect::new(p.x - 1, p.y - 1, p.w + 2, p.h + 2), clip, FRAME);
         self.fill(p, clip, PANEL);
         self.text(p.x + 32, p.y + 24, "seOS", ACCENT, 3, clip);
-        self.text(p.x + 32, p.y + 80, "Đăng nhập", MUTED, 1, clip);
+        self.text(p.x + 32, p.y + 80, "Log in", MUTED, 1, clip);
         let g = &self.greeter;
         let asking_name = g.asker.is_some() && !g.secret;
         let name = if asking_name { &g.text } else { &g.user };
         let second = if g.secret && g.label.is_empty() {
-            "Mật khẩu"
+            "Password"
         } else if g.secret {
             g.label.as_str()
         } else {
-            "Mật khẩu"
+            "Password"
         };
         let dots: String = if g.secret && g.asker.is_some() {
             g.text.chars().map(|_| '•').collect()
@@ -656,7 +664,7 @@ impl Display {
             String::new()
         };
         let fields = [
-            ("Tên đăng nhập", name.as_str(), asking_name),
+            ("User name", name.as_str(), asking_name),
             (second, dots.as_str(), g.secret && g.asker.is_some()),
         ];
         for (i, (label, value, active)) in fields.into_iter().enumerate() {
@@ -679,11 +687,11 @@ impl Display {
             }
         }
         let (msg, colour) = if g.asker.is_none() && !g.user.is_empty() {
-            ("Đang đăng nhập…", MUTED)
+            ("Logging in…", MUTED)
         } else if !g.message.is_empty() {
             (g.message.as_str(), ERROR)
         } else {
-            ("Nhấn Enter để tiếp tục", MUTED)
+            ("Press Enter to continue", MUTED)
         };
         self.text(p.x + 32, p.y + p.h - 34, msg, colour, 1, clip);
     }

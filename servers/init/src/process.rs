@@ -356,7 +356,8 @@ pub struct Processes {
     foreground: [Option<usize>; abi::TTYS],
     /// The process whose window has the focus (`FOCUS`), running a step above the others.
     focused: Option<usize>,
-    exited: Vec<(Pid, i64)>,
+    /// Ended processes nobody waited for yet: pid, exit code, parent's pid (0: none).
+    exited: Vec<(Pid, i64, Pid)>,
     waiters: Vec<Waiter>,
     /// RAM at boot, for `MEMINFO`.
     total_ram: u64,
@@ -1810,12 +1811,21 @@ impl Processes {
             self.waiters.drain(..).partition(|w| w.caller == index);
         mine.iter()
             .for_each(|w| res::delete(w.reply).expect("drop reply slot"));
-        let (waiting, rest): (Vec<Waiter>, Vec<Waiter>) =
-            rest.into_iter().partition(|w| w.target == p.pid);
+        // Waiting for this one (its code), or for any child of theirs (its pid; the code stays
+        // in `exited` for the WAIT that follows).
+        let (waiting, rest): (Vec<Waiter>, Vec<Waiter>) = rest.into_iter().partition(|w| {
+            w.target == p.pid || (w.target == abi::init::ANY_CHILD && Some(w.caller) == p.parent)
+        });
         self.waiters = rest;
-        let woke = !waiting.is_empty();
+        let mut woke = false;
         for w in waiting {
-            let (label, [value]) = Response::ok(code as u64).encode();
+            let value = if w.target == p.pid {
+                woke = true;
+                code as u64
+            } else {
+                p.pid
+            };
+            let (label, [value]) = Response::ok(value).encode();
             // Sending on a saved reply cap delivers the reply and empties the slot.
             cap::<sel4::cap_type::Endpoint>(w.reply)
                 .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
@@ -1825,7 +1835,11 @@ impl Processes {
             if self.exited.len() == EXITED_KEPT {
                 self.exited.remove(0);
             }
-            self.exited.push((p.pid, code));
+            let parent = p
+                .parent
+                .and_then(|i| self.procs[i].as_ref())
+                .map_or(0, |q| q.pid);
+            self.exited.push((p.pid, code, parent));
         }
         let tty = p.tty as usize;
         if self.foreground[tty] == Some(index) {
@@ -1930,8 +1944,8 @@ impl Processes {
     #[cfg(feature = "selftest")]
     pub fn wait(&mut self, pid: Pid) -> Exit {
         loop {
-            if let Some(i) = self.exited.iter().position(|&(p, _)| p == pid) {
-                let (_, code) = self.exited.remove(i);
+            if let Some(i) = self.exited.iter().position(|&(p, ..)| p == pid) {
+                let (_, code, _) = self.exited.remove(i);
                 return if code == abi::init::KILLED {
                     Exit::Fault
                 } else {
@@ -2053,7 +2067,7 @@ impl Processes {
                     Err(e) => Response::err(e.status()),
                 }
             }
-            // From `devices` (the power button), or `ui` (Tắt máy in the desktop's menu: whoever
+            // From `devices` (the power button), or `ui` (Shut down in the desktop's menu: whoever
             // sits at the screen may power off, as they may press the VM's power button).
             abi::init::POWER_BUTTON if Some(index) == self.devices || Some(index) == self.ui => {
                 match self.fs_power {
@@ -2250,9 +2264,19 @@ impl Processes {
             },
             abi::init::WAIT => {
                 let target = req.offset;
-                if let Some(i) = self.exited.iter().position(|&(p, _)| p == target) {
+                let me = p.pid;
+                let child_alive = || self.procs.iter().flatten().any(|q| q.parent == Some(index));
+                if target == abi::init::ANY_CHILD {
+                    if let Some(&(pid, ..)) = self.exited.iter().find(|e| e.2 == me) {
+                        return Some(Response::ok(pid));
+                    }
+                    if !child_alive() {
+                        return Some(Response::err(Status::NotFound));
+                    }
+                }
+                if let Some(i) = self.exited.iter().position(|&(p, ..)| p == target) {
                     Response::ok(self.exited.remove(i).1 as u64)
-                } else if self.find(target).is_some() {
+                } else if target == abi::init::ANY_CHILD || self.find(target).is_some() {
                     let reply = res::with(|r| r.alloc_slot()).ok()?;
                     if abs(reply).save_caller().is_err() {
                         res::with(|r| r.free_slot(reply));

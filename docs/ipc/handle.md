@@ -36,7 +36,7 @@ Each server documents only its `open` and its `control` sub-codes. The server lo
 
 | Server | Handle (client cap slot) | Operations |
 |---|---|---|
-| `init` | process services (`CAP_INIT`) | `control`: `SPAWN` (arguments in the session page), `WAIT` (deferred until the process ends), `KILL`, `EXIT`, `GROW` (heap), `GETPID`, `PS`, `MEMINFO`, `PROGRAMS`, `INTERRUPT` |
+| `init` | process services (`CAP_INIT`) | `control`: `SPAWN` (arguments in the session page), `WAIT` (deferred until the process ends; `ANY_CHILD`: until any child ends, its PID), `KILL`, `EXIT`, `GROW` (heap), `GETPID`, `PS`, `MEMINFO`, `PROGRAMS`, `INTERRUPT` |
 | `ui` | stdin (`CAP_STDIN`), stdout, stderr | `write` on stdout/stderr: printed at once (lines never mix); `read` on stdin: one line, only for the foreground program; `control` `RAW` on stdin: every byte as typed, no echo (the shell) |
 | `devices` | time, power, PCI (`CAP_DEVICES`) | `control`: `SLEEP` (microseconds, deferred), `WALL_CLOCK` (seconds since the epoch), `SET_WALL_CLOCK` (µs since the epoch and its source; system processes and root), `CLOCK_SOURCE` (`rtc`, `ntp` or by hand), `READY_AT` (µs: signals the caller's `CAP_READY`, `poll`'s timeout), `SHUTDOWN`, `REBOOT`, `PCI_COUNT`, `PCI_INFO` (bus 0), `ALARM` (signals `fs`) |
 | `fs` | files (`CAP_FS`) | `open` (path in the session region) returns a handle number in the client's table; `read`, `write`, `stat`, `close` on it; `control`: `SEEK`, `TRUNCATE`, `SYNC`, `MKDIR`, `RMDIR`, `UNLINK`, `RENAME`, `STATFS`, `STAT_PATH`. Details: `docs/ipc/fs.md` |

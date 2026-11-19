@@ -59,7 +59,7 @@ impl Editor {
             find: None,
             dialog: None,
             picker: None,
-            status: "Ctrl+S lưu · Ctrl+O mở · Ctrl+F tìm · Ctrl+C/X/V sao chép, cắt, dán".into(),
+            status: "Ctrl+S save · Ctrl+O open · Ctrl+F find · Ctrl+C/X/V copy, cut, paste".into(),
         };
         if let Some(p) = path {
             e.load(&libos::absolute(p));
@@ -71,14 +71,14 @@ impl Editor {
         match fs::read_to_string(path) {
             Ok(text) => {
                 self.area = TextArea::new(&text);
-                self.status = format!("Đã mở {path}");
+                self.status = format!("Opened {path}");
             }
             // A new file: saved where asked.
             Err(libos::Error::NotFound) => {
                 self.area = TextArea::default();
-                self.status = format!("{path} (file mới)");
+                self.status = format!("{path} (new file)");
             }
-            Err(e) => return self.message(format!("Không mở được {path}: {e:?}")),
+            Err(e) => return self.message(format!("Cannot open {path}: {e:?}")),
         }
         self.path = Some(path.into());
     }
@@ -90,9 +90,9 @@ impl Editor {
         match fs::write(&path, self.area.text().as_bytes()) {
             Ok(()) => {
                 self.area.modified = false;
-                self.status = format!("Đã lưu {path}");
+                self.status = format!("Saved {path}");
             }
-            Err(e) => self.message(format!("Không lưu được {path}: {e:?}")),
+            Err(e) => self.message(format!("Cannot save {path}: {e:?}")),
         }
     }
 
@@ -108,8 +108,8 @@ impl Editor {
             .and_then(|p| p.rsplit('/').next())
             .unwrap_or("");
         let title = match what {
-            Picking::Open => "Mở file",
-            Picking::SaveAs => "Lưu thành",
+            Picking::Open => "Open file",
+            Picking::SaveAs => "Save as",
         };
         let mut d = FileDialog::new(title, &dir, name);
         d.list(&dir, listing(&dir));
@@ -131,7 +131,7 @@ impl App for Editor {
             return true;
         }
         self.dialog = Some((
-            Dialog::confirm("Chưa lưu", "Văn bản chưa được lưu. Thoát không lưu?"),
+            Dialog::confirm("Not saved", "The text is not saved. Quit without saving?"),
             Pending::Discard,
         ));
         false
@@ -152,7 +152,7 @@ impl App for Editor {
             0,
             &[Size::Px(28), Size::Px(find_h), Size::Fill, Size::Px(24)],
         );
-        let mut action = menu_bar(c, bi, parts[0], &["Mở", "Lưu", "Lưu thành", "Tìm"]);
+        let mut action = menu_bar(c, bi, parts[0], &["Open", "Save", "Save as", "Find"]);
         let key = bi.key;
         action = action.or(match key {
             Some(Key::Ctrl('o')) => Some(0),
@@ -164,14 +164,14 @@ impl App for Editor {
         let mut text_input = *bi;
         if let Some(f) = self.find.as_mut() {
             let field = row(parts[1].inset(2), 8, &[Size::Px(40), Size::Fill]);
-            c.text_in(field[0], "Tìm:", theme::TEXT);
+            c.text_in(field[0], "Find:", theme::TEXT);
             let enter = f.show(c, bi, field[1], true);
             if enter {
                 let q = f.text.clone();
                 self.status = if self.area.find(&q) {
-                    format!("Tìm thấy \"{q}\"")
+                    format!("Found \"{q}\"")
                 } else {
-                    format!("Không thấy \"{q}\"")
+                    format!("Not found: \"{q}\"")
                 };
             }
             if key == Some(Key::Esc) {
@@ -204,15 +204,15 @@ impl App for Editor {
             parts[2].inset(4),
             !modal && self.find.is_none(),
         );
-        let name = self.path.as_deref().unwrap_or("(chưa đặt tên)");
+        let name = self.path.as_deref().unwrap_or("(untitled)");
         let flag = if self.area.modified {
-            " • chưa lưu"
+            " • not saved"
         } else {
             ""
         };
         let (l, col) = self.area.cursor;
         let line = format!(
-            "{name}{flag}   dòng {}, cột {}   {}",
+            "{name}{flag}   line {}, column {}   {}",
             l + 1,
             col + 1,
             self.status

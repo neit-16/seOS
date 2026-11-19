@@ -7,4 +7,5 @@ edition = "2024"
 abi.workspace = true
 cmdline.workspace = true
 dns.workspace = true
+firewall.workspace = true
 libos.workspace = true

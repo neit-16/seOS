@@ -39,13 +39,15 @@ Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `
 | `TRACE` 26 | a `SockAddr` at offset 0 (port 0: an ICMP echo, else a UDP probe to that port); `len` = hop limit | `kind << 48 \| µs`, kind `trace::HOP` 1 (time exceeded), `REACHED` 2 (echo reply or port unreachable), `UNREACHABLE` 3; who answered as a `SockAddr` at offset 0; `TimedOut` after 3 s. `traceroute` |
 | `CAPTURE` 27 | an `abi::CaptureFilter` at offset 0 (protocol `capture::TCP` 1, `UDP` 2, `ICMP` 3, `ARP` 4, port, host; 0 fields match anything); `len` = 0 stops | 0; root only. Frames in and out of the card that match go into a 256 KiB ring (the oldest dropped when full), as pcap records (time, lengths, up to 1514 bytes) |
 | `CAPTURE_READ` 28 | `offset` = how long to wait in ms | how many bytes of whole pcap records from `DATA`; 0 when none came in time; root only |
+| `FW_LOAD` 29 | the text of `/etc/firewall` at offset 0, `len` bytes | how many rules; root only; `BadRequest` if it does not parse (`net` logs the line). The UDP flows stay (ADR-32) |
+| `FW_LIST` 30 | — | the rules as text at offset 0 (defaults, one rule a line with its hits, blocked count); root only |
 | `poll::ARM` 32 | `offset` = events (`READ` 1, `WRITE` 2), `len` = handle | what is ready now (`HUP` 4 too); if nothing, `net` signals the caller's `CAP_READY` once when something is (ADR-30) |
 
 Reusing a port that was just closed is always allowed (`SO_REUSEADDR` is always on). A TCP socket is readable when data arrived or the peer closed its side, writable when its send buffer has room; a listening socket is readable when a connection is ready to `ACCEPT`; a UDP socket when a datagram waits.
 
 Calls that wait use deferred replies (`crates/server`): at most 32 at a time for all clients (`WouldBlock` beyond). Calls made before the address is known (DHCP still running) wait for it within their timeout.
 
-Errors: `BadHandle`, `NotPermitted` (low port), `Exists`, `NoMemory` (no socket or TCP buffer left), `TooLarge`, `TimedOut`, `Refused`, `Closed`, `NotFound` (no network card, unknown host).
+Errors: `BadHandle`, `NotPermitted` (low port, or the firewall's `out` rules:), `Exists`, `NoMemory` (no socket or TCP buffer left), `TooLarge`, `TimedOut`, `Refused`, `Closed`, `NotFound` (no network card, unknown host).
 
 ## Inside `net`
 

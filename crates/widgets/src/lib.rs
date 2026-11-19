@@ -368,7 +368,7 @@ impl Dialog {
         let buttons = Rect::new(r.x + r.w - 220, r.y + r.h - 44, 204, 30);
         let parts = row(buttons, 12, &[Size::Fill, Size::Fill]);
         let ok = button(c, i, parts[1], "OK");
-        let cancel = self.kind != DialogKind::Message && button(c, i, parts[0], "Hủy");
+        let cancel = self.kind != DialogKind::Message && button(c, i, parts[0], "Cancel");
         match i.key {
             Some(Key::Enter) if self.kind != DialogKind::Input => return Some(DialogResult::Ok),
             Some(Key::Esc) => return Some(DialogResult::Cancel),
@@ -432,7 +432,7 @@ mod tests {
     fn dialog_answers() {
         let mut px = alloc::vec![0u32; 400 * 300];
         let mut c = Canvas::new(&mut px, 400, 300);
-        let mut d = Dialog::input("Tên", "Tên mới:", "a");
+        let mut d = Dialog::input("Name", "New name:", "a");
         let typed = Input {
             key: Some(Key::Char('b')),
             ..Input::default()
@@ -446,7 +446,7 @@ mod tests {
             d.show(&mut c, &enter),
             Some(DialogResult::Text("ab".into()))
         );
-        let mut q = Dialog::confirm("Xóa", "Xóa a.txt?");
+        let mut q = Dialog::confirm("Delete", "Delete a.txt?");
         let esc = Input {
             key: Some(Key::Esc),
             ..Input::default()

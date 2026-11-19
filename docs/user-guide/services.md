@@ -34,6 +34,22 @@ memory = 8192        # budget in KiB, 512 to 65536
 
 Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory change applies when the service next starts.
 
+## Daemons
+
+Programs that run in the background from boot, like the HTTPS server, are *daemons*. `svcd` (started by the login screen at boot, as root) runs the `[daemon name]` blocks of `/etc/services`:
+
+```
+[daemon httpd]
+binary = /bin/httpd
+args = --tls 8443
+user = root          # a user from /etc/names
+restart = always     # always | never
+```
+
+A daemon's output goes to `/var/log/<name>.log`. When it ends, `svcd` starts it again with the same delays as for a service (at once, 100 ms, 400 ms, 1.6 s, 3.2 s). The 5th end within a minute stops it, and `svcd` prints why on the console. `svc list` shows each daemon as `daemon` with its process (or `stopped`). `kill httpd` ends it, and `svcd` starts it again. Changes to `/etc/services` apply at the next boot.
+
+Daemons are ordinary programs: their memory counts as a program's, not a service's.
+
 ## The system log
 
 `logs` prints `/var/log/system.log` (and the previous file, `system.log.1`, before it). Root and members of the `admin` group can read it. It holds `init`'s messages (service starts and crashes, programs killed after a fault), logins, failed logins and `sudo` use, each line starting with the time since boot:

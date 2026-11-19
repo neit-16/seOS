@@ -57,9 +57,9 @@ impl App for SysInfo {
                 let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
                 let name = core::str::from_utf8(&p.name[..len]).unwrap_or("?");
                 let state = match p.state {
-                    abi::state::WAITING => "chờ",
-                    abi::state::SERVER => "dịch vụ",
-                    _ => "chạy",
+                    abi::state::WAITING => "waiting",
+                    abi::state::SERVER => "service",
+                    _ => "running",
                 };
                 format!(
                     "{:>6}  {:<16} {:>8} KiB  {:<8} uid {}",
@@ -96,51 +96,46 @@ impl App for SysInfo {
         label(
             c,
             parts[1],
-            &format!(
-                "Thời gian chạy: {}:{:02}:{:02}",
-                up / 3600,
-                up / 60 % 60,
-                up % 60
-            ),
+            &format!("Uptime: {}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60),
         );
-        label(c, parts[2], "CPU: 1 nhân ARMv8 (64-bit)");
+        label(c, parts[2], "CPU: 1 ARMv8 core (64-bit)");
         label(
             c,
             parts[3],
             &format!(
-                "RAM: đã dùng {:.1} MB / {} MB",
+                "RAM: {:.1} MB used of {} MB",
                 used as f64 / 1_000_000.0,
                 mem.total / 1_000_000
             ),
         );
         let net = match libos::sys::net_info() {
             Ok(n) if n.ip != 0 => format!(
-                "Mạng: {}/{} qua {}, nhận {} gói, gửi {} gói",
+                "Network: {}/{} via {}, {} packets in, {} out",
                 ip(n.ip),
                 n.prefix,
                 ip(n.gateway),
                 n.rx_packets,
                 n.tx_packets
             ),
-            Ok(_) => "Mạng: chưa có địa chỉ".into(),
-            Err(_) => "Mạng: không có".into(),
+            Ok(_) => "Network: no address yet".into(),
+            Err(_) => "Network: none".into(),
         };
         label(c, parts[4], &net);
         c.text_in(
             parts[5],
-            "   PID  Tên                    RAM  Trạng thái",
+            "   PID  Name                   RAM  State",
             theme::MUTED,
         );
         self.list.show(c, i, parts[6], &self.rows, true);
         let bottom = row(parts[7], 12, &[Size::Fill, Size::Px(160)]);
         c.text_in(bottom[0], &self.status, theme::MUTED);
-        if button(c, i, bottom[1], "Kết thúc process")
+        if button(c, i, bottom[1], "End process")
             && let Some(p) = self.procs.get(self.list.selected)
         {
             let pid = p.pid;
             self.status = match libos::sys::kill(pid) {
-                Ok(()) => format!("Đã kết thúc process {pid}"),
-                Err(e) => format!("Không kết thúc được {pid}: {e:?}"),
+                Ok(()) => format!("Ended process {pid}"),
+                Err(e) => format!("Cannot end {pid}: {e:?}"),
             };
             self.tick();
         }

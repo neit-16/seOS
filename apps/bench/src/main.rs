@@ -401,18 +401,40 @@ fn netbench() -> i64 {
         }
         Ok((total, (libos::now() - start).as_micros() as u64))
     };
-    match run() {
-        Ok((bytes, us)) => {
-            let mbps = bytes * 1_000_000 / us.max(1) / (1 << 20);
-            println!("METRIC net_tcp_mbps={mbps}");
-            println!("netbench: {bytes} bytes in {} ms: done", us / 1000);
-            0
-        }
+    let mbps = |(bytes, us): (u64, u64)| bytes * 1_000_000 / us.max(1) / (1 << 20);
+    let plain = match run() {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("netbench: {e:?}");
-            1
+            return 1;
+        }
+    };
+    println!("METRIC net_tcp_mbps={}", mbps(plain));
+    // the same download with 50 more rules in front (none matching it); then the
+    // rules of /etc/firewall again. Root only (bench runs as root).
+    let text = libos::fs::read_to_string("/etc/firewall").unwrap_or_default();
+    let mut many = alloc::string::String::new();
+    for i in 0..50 {
+        many.push_str(&alloc::format!(
+            "deny = in udp port {} from 192.0.2.{i}\n",
+            40000 + i
+        ));
+    }
+    many.push_str(&text);
+    if libos::net::fw_load(&many).is_ok() {
+        let with = run();
+        let _ = libos::net::fw_load(&text);
+        if let Ok(with) = with {
+            let (a, b) = (mbps(plain), mbps(with));
+            println!("METRIC net_tcp_fw_mbps={b}");
+            println!(
+                "METRIC net_fw_slowdown_pct={}",
+                a.saturating_sub(b) * 100 / a.max(1)
+            );
         }
     }
+    println!("netbench: {} bytes in {} ms: done", plain.0, plain.1 / 1000);
+    0
 }
 
 /// the network service ends while a connection is open (root: `svc restart net`).

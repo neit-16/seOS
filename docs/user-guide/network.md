@@ -11,7 +11,7 @@ seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU
 | `ss [-t] [-u] [-l] [-a]` | Open sockets: protocol, state, local and remote address, process. Default: connections; `-l` listening; `-a` all |
 | `ip addr` / `ip link` / `ip route` / `ip neigh` | Addresses (with `lo`), links, routes, neighbours, as on Linux. Root: `ip addr add|del 10.0.2.99/24`, `ip route add|del 192.0.2.0/24 via 10.0.2.2`, `ip route add default via …` (until `net` starts again; `/etc/network` keeps settings) |
 | `hostname [name]` | The machine's name; root renames it (now, and in `/etc/hostname`). Other machines on the network can reach it as `<name>.local` (mDNS) |
-| `httpd [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, root only below 1024). One line per request; Ctrl+C stops it |
+| `httpd [--tls] [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, or 8443 with `--tls`; root only below 1024). `--tls`: HTTPS with `/etc/ssl/httpd.pem`, a self-signed certificate made at the first start (below). One line per request; Ctrl+C stops it. Its own program, `/bin/httpd` |
 | `dig [@server] name [type]` | Asks a DNS server straight (not through the cache; the resolver's first server by default): A, AAAA, CNAME, MX, TXT, NS, SOA, PTR, SRV, ANY. Prints the status (`NOERROR`, `NXDOMAIN`), the answer and authority records, the time and the server |
 | `traceroute [-4] [-6] [-I] [-m hops] host` | The routers on the way: probes with hop limits 1, 2, … (UDP from port 33434; `-I`: ICMP echo), three a hop with their round trips, `*` when nothing answers, `!H` when unreachable. QEMU's NAT does not count hops (the destination answers at hop 1); VirtualBox's does, so the real routers show |
 | `capture [-c N] [-t seconds] [-w file.pcap] [tcp\|udp\|icmp\|arp] [host addr] [port n]` | Root: the packets in and out of the card that match (filters joined with `and`), one line each, or into a pcap file for `tcpdump -r` or Wireshark (send it to the Mac with `nc`). Ctrl+C, `-c` or `-t` stops |
@@ -47,6 +47,58 @@ seOS has IPv6 beside IPv4: a link-local address (`fe80::…`), and an address fr
 
 - **QEMU** (`cargo xtask run`): guest port 80 is the host's port 8080. Run `httpd 80` as root, then open `http://localhost:8080/` in a browser on the host.
 - **VirtualBox:** `cargo xtask vbox-create` and `vbox-run` set a NAT port forward from the host's 8080 to the guest's 80 (*Settings → Network → Port Forwarding*, rule `http`). Same address.
+
+## The HTTPS server
+
+`httpd --tls` runs at boot as a daemon (`/etc/services`, see `services.md`) on port 8443, which the host reaches as `https://localhost:8443/`:
+- **QEMU:** `cargo xtask run` forwards 8443.
+- **VirtualBox:** the port forward is named `https`.
+
+At its first start it makes a self-signed certificate. `/etc/ssl/httpd.pem` is the certificate, which anyone may read. `/etc/ssl/httpd.key` is the private key, root only. The certificate is ECDSA P-256 and covers `localhost`, the host name, `<hostname>.local` and the machine's addresses.
+
+A browser warns once that it is self-signed. To trust it instead, copy the certificate to the Mac and give it to curl:
+
+```
+/root> nc 10.0.2.2 9000 < /etc/ssl/httpd.pem        # with `nc -l 9000 > httpd.pem` on the Mac
+mac$ curl --cacert httpd.pem https://localhost:8443/
+/root> fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/
+```
+
+Delete both files and restart `httpd` (`kill httpd`: `svcd` starts it again) to make a new certificate, for example after renaming the machine.
+
+## The firewall
+
+New connections from outside are blocked, except to the ports `/etc/firewall` allows. These are open by default:
+- the web servers (80, 8443);
+- mDNS (5353);
+- ping.
+
+These always pass:
+- answers to what this machine sent (connections it opened, DNS, NTP);
+- DHCP;
+- ICMP errors;
+- IPv6 neighbour discovery;
+- loopback (`127.0.0.1`, `::1`).
+
+```
+in = deny                           # new inbound connections no rule allows
+out = allow                         # what this machine may send without a rule
+log = on                            # blocked packets in the log, at most 10 lines in 10 s
+allow = in tcp port 80
+allow = in tcp port 22 from 10.0.2.0/24
+deny = out tcp port 25 uid 1001     # bob may not send mail directly
+```
+
+The first matching rule decides.
+- **Words:** `in` or `out`; `tcp`, `udp`, `icmp` or `any`; `port N` (ours for `in`, theirs for `out`); `from`/`to` an address or network (IPv4 or IPv6); `uid N` (only `out`: packets coming in have no user).
+- **Outbound:** a call the rules block fails at once with "permission denied".
+- **Inbound:** a blocked packet is dropped without an answer, and logged as `net: fw: blocked in tcp from 10.0.2.2 to port 81`.
+
+| Command (root) | Does |
+|---|---|
+| `fw list` | The rules in force, each with how many times it matched, and how many packets were blocked |
+| `fw allow …`, `fw deny …` | Adds a rule at the end of `/etc/firewall` and loads it, e.g. `fw allow in tcp port 81` |
+| `fw reload` | Loads `/etc/firewall` again after editing it. A mistake is reported with its line, and the rules in force stay |
 
 ## HTTPS errors
 

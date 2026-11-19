@@ -14,14 +14,14 @@ env	print the environment
 false	do nothing, unsuccessfully
 find	find files by name: find [dir] [-name pattern]
 free	memory: total, used, free
+fw	the packet filter (root): fw list | fw reload | fw allow|deny in|out tcp|udp|icmp [port N] [from|to addr] [uid N]
 grep	print lines containing a text: grep [-i] [-n] <text> [file]...
 head	first lines: head [-n N] [file]...
 hostname	the machine's name: hostname [name]
-httpd	serve the files of a directory: httpd [port] [dir]
 id	your user and groups
 ifconfig	network address, gateway, DNS, counters
 ip	network addresses, routes, links, neighbours: ip addr|route|link|neigh
-kill	end a process: kill <pid>
+kill	end a process: kill <pid>|<name>
 logs	the system log (root and the admin group)
 ls	list a directory: ls [-l] [path]
 lspci	list PCI devices

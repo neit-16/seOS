@@ -114,6 +114,9 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     // ping to the NAT gateway; TCP download at least 20 MB/s (a minimum: `_mbps`).
     ("ping_gateway_us", 1_000),
     ("net_tcp_mbps", 20),
+    ("net_tcp_fw_mbps", 20),
+    // TCP at most 5 % slower with 50 firewall rules.
+    ("net_fw_slowdown_pct", 5),
     // TCP connect and TLS handshake to the test host; an HTTPS download.
     ("tls_connect_us", 100_000),
     ("https_mbps", 20),
@@ -150,6 +153,7 @@ const BUDGETS: &[(&str, u64)] = &[
     ("core_bytes", 512 << 10),
     // a program with TLS may be 1 MB, as a server (ADR-29).
     ("fetch_bytes", 1 << 20),
+    ("httpd_bytes", 1 << 20),
     // /bin may be 4 MiB (programs with crypto).
     ("bin_bytes", 4 << 20),
     // 80,000 lines.
@@ -641,6 +645,10 @@ fn cargo_app(subcommand: &str) -> Command {
             "net",
             "-p",
             "fetch",
+            "-p",
+            "httpd",
+            "-p",
+            "svcd",
         ])
         .args([
             "--release",
@@ -765,7 +773,7 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             "user,id=n0"
         } else {
             // UDP 5353 for asking the guest's mDNS responder from the host.
-            "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=udp:127.0.0.1:15353-:5353"
+            "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::8443-:8443,hostfwd=tcp:127.0.0.1:18481-:81,hostfwd=tcp:127.0.0.1:18482-:82,hostfwd=udp:127.0.0.1:15353-:5353"
         })
         .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
@@ -1190,21 +1198,115 @@ fn diag_servers() -> Result {
             top = top.max(seq as u64 + 1);
         }
     });
-    let sink = bind(18091)?;
-    std::thread::spawn(move || {
-        for mut conn in sink.incoming().flatten() {
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
-            let mut got = Vec::new();
-            let _ = conn.read_to_end(&mut got);
-            // The run's log directory is made when its first log is written: maybe not yet.
-            let saved = fs::create_dir_all(log_dir()).and_then(|()| fs::write(pcap_file(), &got));
-            let _ = match saved {
-                Ok(()) => write!(conn, "pcap-saved {} bytes", got.len()),
-                Err(e) => write!(conn, "pcap-not-saved: {e}"),
-            };
-        }
-    });
+    // What `nc` sends: 18091 the capture file, 18092 httpd's certificate (18).
+    for (port, file, what) in [
+        (18091, pcap_file(), "pcap"),
+        (18092, log_dir().join("httpd.pem"), "cert"),
+    ] {
+        let sink = bind(port)?;
+        std::thread::spawn(move || {
+            for mut conn in sink.incoming().flatten() {
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut got = Vec::new();
+                let _ = conn.read_to_end(&mut got);
+                // The run's log directory is made when its first log is written: maybe not yet.
+                let saved = fs::create_dir_all(log_dir()).and_then(|()| fs::write(&file, &got));
+                let _ = match saved {
+                    Ok(()) => write!(conn, "{what}-saved {} bytes", got.len()),
+                    Err(e) => write!(conn, "{what}-not-saved: {e}"),
+                };
+            }
+        });
+    }
     Ok(())
+}
+
+/// a connection from the host to the guest's `port` (through the NAT's forward
+/// from 18400 + port): a line, then the end of data.
+fn tcp_probe(port: u16, line: &str) -> Result {
+    use std::io::{Read, Write};
+    std::thread::sleep(Duration::from_secs(1));
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", 18400 + port))
+        .map_err(|e| format!("port {}: {e}", 18400 + port))?;
+    let _ = s.write_all(format!("{line}\n").as_bytes());
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = s.read_to_end(&mut Vec::new());
+    Ok(())
+}
+
+/// the host's curl fetches the guest's `httpd --tls` (8443, forwarded), trusting
+/// the certificate the guest sent; the page must be seOS's.
+fn https_from_host() -> Result {
+    let pem = log_dir().join("httpd.pem");
+    let out = Command::new("curl")
+        .args(["-sS", "--max-time", "20", "--cacert"])
+        .arg(&pem)
+        .arg("https://localhost:8443/")
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let page = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && page.contains("Hello from seOS") {
+        println!("host curl: https://localhost:8443/ verified with the guest's certificate");
+        Ok(())
+    } else {
+        Err(format!(
+            "curl --cacert {} https://localhost:8443/: {page}{}",
+            pem.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+/// the firewall (inbound blocked, then allowed; outbound by uid) and the daemon
+/// (`httpd --tls` from `/etc/services`, reached from the guest and from the host's curl,
+/// started again after `kill`).
+fn firewall_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send("fw list\r"),
+        Step::Expect("allow = in tcp port 80"),
+        Step::Expect("blocked: "),
+        // nc first in the line: it has the keyboard, so Ctrl+C ends it.
+        Step::Send("nc -l 81\r"),
+        Step::Do(&|| tcp_probe(81, "blocked-probe")),
+        Step::Expect("net: fw: blocked in tcp from 10.0.2.2 to port 81"),
+        Step::Send("\x03"),
+        Step::Expect("> "),
+        Step::Send("fw allow in tcp port 82\r"),
+        Step::Expect("fw: 5 rules loaded"),
+        Step::Send("echo | nc -l 82\r"),
+        Step::Do(&|| tcp_probe(82, "allowed-probe")),
+        Step::Expect("allowed-probe"),
+        Step::Expect("> "),
+        Step::Send("fw deny out tcp port 25 uid 0; fw deny out tcp port 26 uid 1001\r"),
+        Step::Expect("fw: 7 rules loaded"),
+        Step::Send("echo x | nc -w 2 10.0.2.2 25\r"),
+        Step::Expect("permission denied"),
+        // Another user's rule does not apply to root: the host refuses instead.
+        Step::Send("echo x | nc -w 2 10.0.2.2 26\r"),
+        Step::Expect("connection refused"),
+        Step::Send("fw list | grep 'port 25'\r"),
+        Step::Expect("uid 0  (1 hits)"),
+        // The daemon: running, reached from here and from the host, back after a kill.
+        Step::Send("svc list\r"),
+        Step::Expect("httpd      daemon"),
+        Step::Send("fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/\r"),
+        Step::Expect("Hello from seOS"),
+        Step::Send("nc 10.0.2.2 18092 < /etc/ssl/httpd.pem\r"),
+        Step::Expect("cert-saved "),
+        Step::Expect(" bytes"),
+        Step::Do(&https_from_host),
+        Step::Send("kill httpd\r"),
+        Step::Expect("svcd: httpd ended (killed)"),
+        Step::Expect("svcd: started httpd"),
+        Step::Send(
+            "sleep 1; fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/ | grep Hello\r",
+        ),
+        Step::Expect("<h1>Hello from seOS</h1>"),
+        Step::Send("ls -l /etc/ssl\r"),
+        Step::Expect("-rw------- root"),
+        Step::Expect("httpd.key"),
+    ]
 }
 
 /// TCP connections from the host to the guest's port 80 (through 8080), for
@@ -1990,7 +2092,7 @@ fn pointer(x: i32, y: i32, dz: i32, buttons: u32) -> Step<'static> {
 /// this goes through the Python API that ships inside VirtualBox (`IMouse`): no new host tool.
 /// `x`, `y` are pixels of the VM's screen; `dz` > 0 turns the wheel towards the user.
 fn vbox_mouse(x: i32, y: i32, dz: i32, buttons: u32) -> Result {
-    // No console: the VM already powered off (a press on "Tắt máy" ends it before the release).
+    // No console: the VM already powered off (a press on "Shut down" ends it before the release).
     vbox_python(&format!(
         "if s.console: s.console.mouse.putMouseEventAbsolute({x}, {y}, {dz}, 0, {buttons})"
     ))
@@ -2569,6 +2671,8 @@ fn demo_steps<'a>(
         Step::Send("HTTPS_STEPS"),
         // diagnostics and fetch like curl.
         Step::Send("DIAG_STEPS"),
+        // the firewall, HTTPS server and daemons.
+        Step::Send("FW_STEPS"),
         // poll, loopback, the socket API (nettest), and nc both ways with the host.
         Step::Send("nettest\r"),
         Step::Expect("LISTEN"),
@@ -2640,6 +2744,11 @@ fn demo_steps<'a>(
         .position(|s| matches!(s, Step::Send("DIAG_STEPS")))
         .unwrap();
     steps.splice(at..=at, diag_steps());
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("FW_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, firewall_steps());
     let at = steps
         .iter()
         .position(|s| matches!(s, Step::Send("IPV6_STEPS")))
@@ -2715,6 +2824,16 @@ fn mdns_from_host() -> Result {
     Err("mDNS: no answer for seos-test.local".into())
 }
 
+/// Whether this Mac reaches the IPv6 Internet now (some networks have no IPv6).
+fn host_has_ipv6() -> bool {
+    let addr: std::net::SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+    let ok = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
+    if !ok {
+        println!("note: the host has no IPv6 route; example.com is checked over either family");
+    }
+    ok
+}
+
 /// earlier, on QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
 /// VirtualBox's NAT has none): addresses, ping over IPv6, fragments, a fetch through fec0::2,
 /// example.com over IPv6, and UDP's "port unreachable".
@@ -2736,7 +2855,12 @@ fn ipv6_steps() -> Vec<Step<'static>> {
         Step::Send("fetch -o /tmp/v6 http://[fec0::2]:18081/bytes/100\r"),
         Step::Expect("fetch: HTTP/1.1 200 OK (100 bytes)"),
         Step::Send("fetch -v -o /tmp/ex https://example.com\r"),
-        Step::Expect("fetch: connected to example.com:443 (["),
+        // Over IPv6 when the host has an IPv6 route (QEMU borrows it); else IPv4 (happy eyeballs).
+        Step::Expect(if host_has_ipv6() {
+            "fetch: connected to example.com:443 (["
+        } else {
+            "fetch: connected to example.com:443 ("
+        }),
         Step::Expect("fetch: HTTP/1.1 200 OK"),
         Step::Send("echo x | nc -u -w 2 127.0.0.1 9\r"),
         Step::Expect("nc: read: connection refused"),
@@ -2980,6 +3104,7 @@ fn budget(save: bool) -> Result {
         ("shell_bytes", size(&app_elf("shell"))?),
         ("core_bytes", size(&app_elf("coreutils"))?),
         ("fetch_bytes", size(&app_elf("fetch"))?),
+        ("httpd_bytes", size(&app_elf("httpd"))?),
         (
             "bin_bytes",
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
@@ -3223,7 +3348,11 @@ fn bench(runs: usize, save: bool) -> Result {
             m.push(("boot_to_prompt_us".into(), prompt.saturating_sub(tests)));
         }
         for (k, v) in m.into_iter().filter(|(k, _)| {
-            k.ends_with("_us") || k.ends_with("_ns") || k.ends_with("_ms") || k.ends_with("_mbps")
+            k.ends_with("_us")
+                || k.ends_with("_ns")
+                || k.ends_with("_ms")
+                || k.ends_with("_mbps")
+                || k.ends_with("_pct")
         }) {
             match samples.iter_mut().find(|(n, _)| *n == k) {
                 Some((_, vs)) => vs.push(v),
@@ -3418,6 +3547,31 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
          Paint | paint-demo | ◆\n"
             .as_bytes(),
     )?;
+    // new inbound connections blocked, except the web servers', mDNS and
+    // ping. `fw allow …` adds rules; `fw reload` after editing.
+    write(
+        "etc/firewall",
+        b"# The packet filter. First matching rule wins; see `fw` and the user guide.\n\
+          in = deny\n\
+          out = allow\n\
+          log = on\n\
+          allow = in tcp port 80      # httpd\n\
+          allow = in tcp port 8443    # httpd --tls\n\
+          allow = in udp port 5353    # mDNS (<hostname>.local)\n\
+          allow = in icmp             # ping\n",
+    )?;
+    // the daemons svcd runs at boot.
+    write(
+        "etc/services",
+        b"# Changes to the system services (restart, memory; see services.md) and the daemons\n\
+          # that svcd starts at boot and again when they end.\n\
+          \n\
+          [daemon httpd]\n\
+          binary = /bin/httpd\n\
+          args = --tls 8443\n\
+          user = root\n\
+          restart = always\n",
+    )?;
     write(
         "etc/shrc",
         b"# Run by the shell when it starts, one command per line.\nexport EDITOR=edit\n",
@@ -3538,10 +3692,12 @@ fn install_programs(tree: &Path) -> Result {
     copy("desk", "bin/desk")?;
     copy("bench", "bin/bench")?;
     copy("fetch", "bin/fetch")?;
+    copy("httpd", "bin/httpd")?;
     copy("sample", "home/sample")?;
     copy("login", "bin/login")?;
     fs::create_dir_all(tree.join("sbin")).map_err(|e| e.to_string())?;
     copy("net", "sbin/net")?;
+    copy("svcd", "sbin/svcd")?;
     let commands = fs::read_to_string(root().join("apps/coreutils/commands.txt"))
         .map_err(|e| e.to_string())?;
     let core = commands
@@ -3643,6 +3799,8 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
                 "/etc/users" | "/var/lib/random-seed" | "/home/bob/notes.txt" => 0o100600,
                 // The network service's image: init starts it, nobody else needs it.
                 "/sbin/net" => 0o100700,
+                // The daemons' supervisor: login starts it as root.
+                "/sbin/svcd" => 0o100700,
                 "/root" => 0o40700,
                 "/tmp" => 0o41777,
                 _ if is_dir => 0o40755,
@@ -3934,6 +4092,7 @@ fn ovf_descriptor(vmdk: &str, nvram: &str, capacity: u64) -> String {
           <Adapter slot="0" enabled="true" type="virtio">
             <NAT localhost-reachable="true">
               <Forwarding name="http" proto="1" hostip="127.0.0.1" hostport="8080" guestport="80"/>
+              <Forwarding name="https" proto="1" hostip="127.0.0.1" hostport="8443" guestport="8443"/>
             </NAT>
           </Adapter>
         </Network>
@@ -4131,8 +4290,16 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
         VBOX_SERIAL_PORT,
     ])?;
     // VMs made have no port forwarding for httpd (host 8080 -> guest 80).
-    vbox_quiet(&["modifyvm", VM, "--natpf1", "delete", "http"]);
-    vbox(&["modifyvm", VM, "--natpf1", "http,tcp,127.0.0.1,8080,,80"])?;
+    // 8443 for httpd --tls; 18481 and 18482 for the firewall test.
+    for (name, rule) in [
+        ("http", "http,tcp,127.0.0.1,8080,,80"),
+        ("https", "https,tcp,127.0.0.1,8443,,8443"),
+        ("fwtest", "fwtest,tcp,127.0.0.1,18481,,81"),
+        ("fwtest2", "fwtest2,tcp,127.0.0.1,18482,,82"),
+    ] {
+        vbox_quiet(&["modifyvm", VM, "--natpf1", "delete", name]);
+        vbox(&["modifyvm", VM, "--natpf1", rule])?;
+    }
     vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
     println!("serial console: nc 127.0.0.1 {VBOX_SERIAL_PORT}");
     Ok(())
@@ -4187,7 +4354,7 @@ fn vbox_test() -> Result {
 /// makes its own again).
 /// 1. As shipped (no serial port): Start to the login screen (budget 5 s), the screen against
 ///    its reference, then the power button: the VM is Powered Off.
-/// 2. With the serial port on (to drive and check it): the ten steps, ending with Tắt máy in
+/// 2. With the serial port on (to drive and check it): the ten steps, ending with Shut down in
 ///    the desktop's menu; started again, the saved files are there.
 fn vbox_ova_test(ova: &Path) -> Result {
     host_server()?;
@@ -4360,7 +4527,7 @@ fn mvp_steps(t: Target) -> Vec<Step<'static>> {
     const AROUND: &[(u32, u32)] = &[(500, 155), (800, 400), (1100, 600), (500, 155)];
     steps.extend([
         drag(t, AROUND),
-        // 10. Tắt máy from the menu: the VM powers off.
+        // 10. Shut down from the menu: the VM powers off.
         click(t, 1870, 1063),
         click(t, 1750, 1025),
         Step::Off,
@@ -4588,7 +4755,7 @@ fn stress(fuzz_secs: u64) -> Result {
             failed.push(format!("fuzz {name}"));
         }
     }
-    // -m 128M, text only (README's "nên có"): demo steps 2, 4, 7, 8, 10 on the serial console.
+    // -m 128M, text only (the README's "should have"): demo steps 2, 4, 7, 8, 10 on the serial console.
     QEMU_MIB.store(128, Ordering::Relaxed);
     let small = build(Platform::Qemu, true, false);
     disk_image(&qemu_disk(), None)?;

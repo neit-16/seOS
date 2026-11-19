@@ -163,9 +163,9 @@ unsafe impl Sync for Message {}
 static MESSAGE: Message = Message(RefCell::new(String::new()));
 
 /// A message: `text` on the terminal, `screen` (Vietnamese) on the login screen.
-fn say(text: &str, screen: &str) {
+fn say(text: &str) {
     eprintln!("{text}");
-    *MESSAGE.0.borrow_mut() = screen.into();
+    *MESSAGE.0.borrow_mut() = text.into();
 }
 
 /// Asks on the login screen; the message shown goes with it.
@@ -177,9 +177,9 @@ fn ask(label: &str, secret: bool) -> Option<String> {
 /// The screen's label for each terminal prompt.
 fn label_of(prompt: &str) -> &'static str {
     match prompt {
-        "New password: " => "Mật khẩu mới",
-        "Retype new password: " => "Nhập lại mật khẩu mới",
-        _ => "Mật khẩu",
+        "New password: " => "New password",
+        "Retype new password: " => "Retype new password",
+        _ => "Password",
     }
 }
 
@@ -223,22 +223,16 @@ fn read_secret(prompt: &str) -> Option<String> {
 fn new_password(old: Option<&str>) -> Option<String> {
     let first = read_secret("New password: ")?;
     if first.chars().count() < 4 {
-        say(
-            "The password must have at least 4 characters.",
-            "Mật khẩu phải có ít nhất 4 ký tự.",
-        );
+        say("The password must have at least 4 characters.");
         return None;
     }
     if old == Some(first.as_str()) {
-        say(
-            "The new password must differ from the old one.",
-            "Mật khẩu mới phải khác mật khẩu cũ.",
-        );
+        say("The new password must differ from the old one.");
         return None;
     }
     let second = read_secret("Retype new password: ")?;
     if first != second {
-        say("The passwords do not match.", "Hai lần nhập không khớp.");
+        say("The passwords do not match.");
         return None;
     }
     Some(first)
@@ -329,7 +323,24 @@ fn screen_mode() {
     }
 }
 
+/// the daemons' supervisor, once: at boot (login starts again after each logout, and
+/// `svcd` keeps running).
+fn start_daemons() {
+    let mut procs = [abi::ProcInfo::default(); 64];
+    let n = libos::sys::ps(&mut procs).unwrap_or(0);
+    let running = procs[..n]
+        .iter()
+        .any(|p| p.name.starts_with(b"svcd\0") || &p.name[..] == b"svcd");
+    if running || libos::fs::metadata("/sbin/svcd").is_err() {
+        return;
+    }
+    if let Err(e) = Command::new("/sbin/svcd").focus(false).cwd("/").spawn() {
+        eprintln!("cannot start svcd: {e:?}");
+    }
+}
+
 fn login(metrics: bool) -> i64 {
+    start_daemons();
     let mut failures = 0;
     let mut first = true;
     // With a screen, the login screen asks; the serial console still sees the same
@@ -348,7 +359,7 @@ fn login(metrics: bool) -> i64 {
         first = false;
         let mut buf = [0u8; 64];
         let name = if screen {
-            match ask("Tên đăng nhập", false) {
+            match ask("User name", false) {
                 Some(n) => String::from(n.trim()),
                 None => continue,
             }
@@ -384,7 +395,7 @@ fn login(metrics: bool) -> i64 {
         let Some(a) = account.filter(|_| ok) else {
             failures += 1;
             audit(format_args!("login: failed for {name:?}"));
-            say("Login incorrect", "Sai tên đăng nhập hoặc mật khẩu.");
+            say("Login incorrect");
             if failures >= LOCK_AFTER {
                 println!(
                     "Too many failed attempts: wait {} seconds.",
@@ -398,10 +409,7 @@ fn login(metrics: bool) -> i64 {
         failures = 0;
         audit(format_args!("login: {} (uid {})", a.name, a.uid));
         if a.flags.contains("change") {
-            say(
-                "You must choose a new password.",
-                "Lần đầu đăng nhập: hãy chọn mật khẩu mới.",
-            );
+            say("You must choose a new password.");
             let changed = loop {
                 match new_password(Some(&password)) {
                     Some(p) => break set_password(&a.name, &p),

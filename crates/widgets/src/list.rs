@@ -221,7 +221,7 @@ impl FileDialog {
         }
         let entered = self.name.show(c, &key_free, parts[3], self.name_focused);
         let buttons = row(parts[4], 12, &[Size::Fill, Size::Px(110), Size::Px(110)]);
-        let cancel = button(c, i, buttons[1], "Hủy") || i.key == Some(Key::Esc);
+        let cancel = button(c, i, buttons[1], "Cancel") || i.key == Some(Key::Esc);
         let ok = button(c, i, buttons[2], "OK");
         if let Some(k) = opened {
             let name = &items[k];

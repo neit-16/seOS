@@ -217,7 +217,10 @@ pub mod init {
     /// `ARGS` page, NUL-separated. Reply: the PID.
     pub const SPAWN: u64 = 1;
     /// `offset` = PID. Reply when it ends: its exit code, or `KILLED` after a fault.
+    /// `offset` = `ANY_CHILD` (`svcd`): reply when any child of the caller has ended:
+    /// its PID (a `WAIT` for that PID then gives its code at once); `NotFound` if it has none.
     pub const WAIT: u64 = 2;
+    pub const ANY_CHILD: u64 = u64::MAX;
     /// `offset` = PID.
     pub const KILL: u64 = 3;
     /// `offset` = exit code. No reply.
@@ -506,6 +509,12 @@ pub mod net {
     /// Root: waits (at most `offset` ms) for captured frames; reply: bytes of pcap records
     /// (header, then the frame) from offset 0, as many as fit; 0 after the time.
     pub const CAPTURE_READ: u64 = 28;
+    /// Root (`fw`): the text of `/etc/firewall` at offset 0, `len` bytes, becomes the
+    /// rules (the UDP flows stay); reply: how many rules; `BadRequest` if it does not parse.
+    pub const FW_LOAD: u64 = 29;
+    /// Root: the rules as text (defaults, then one rule a line with its hits, then how many
+    /// packets and calls were blocked) at offset 0; reply: its length.
+    pub const FW_LIST: u64 = 30;
 
     pub mod trace {
         /// A router on the way (ICMP time exceeded).

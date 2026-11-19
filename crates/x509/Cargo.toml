@@ -1,0 +1,9 @@
+[package]
+name = "x509"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+ring = { version = "0.17.14" }

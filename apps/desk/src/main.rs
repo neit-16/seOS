@@ -60,13 +60,13 @@ impl app::App for Hello {
 
     fn draw(&mut self, c: &mut Canvas, i: &Input) -> bool {
         c.fill(c.bounds(), theme::WINDOW);
-        if button(c, i, Rect::new(20, 60, 120, LINE), "Bấm tôi") {
+        if button(c, i, Rect::new(20, 60, 120, LINE), "Click me") {
             self.clicks += 1;
         }
         label(
             c,
             Rect::new(20, 20, 280, LINE),
-            &format!("Đã bấm {} lần", self.clicks),
+            &format!("Clicked {} times", self.clicks),
         );
         true
     }

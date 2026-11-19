@@ -29,7 +29,7 @@ pub fn paint_demo() -> i64 {
         s.text(
             6,
             2,
-            "paint-demo: vẽ bằng chuột trái, chuột phải xóa, Ctrl+C thoát",
+            "paint-demo: left button draws, right button erases, Ctrl+C quits",
             0xffffff,
             None,
         );

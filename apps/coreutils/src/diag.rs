@@ -18,6 +18,7 @@ pub fn run(name: &str, args: &[&str]) -> i64 {
         "traceroute" => traceroute(args),
         "capture" => capture(args),
         "netperf" => netperf(args),
+        "fw" => fw(args),
         _ => 127,
     }
 }
@@ -635,5 +636,61 @@ fn udp_server(port: u16) -> i64 {
         last = Some(transit);
         got += 1;
         top = top.max(seq as u64 + 1);
+    }
+}
+
+const FW_USAGE: &str = "fw list | fw reload | fw allow|deny in|out tcp|udp|icmp|any [port N] [from|to addr[/prefix]] [uid N]";
+const FW_FILE: &str = "/etc/firewall";
+
+/// `fw` (root): the packet filter's rules in force (`list`), `/etc/firewall` loaded
+/// again (`reload`), or a rule added at its end and loaded (`allow`, `deny`). The file is
+/// checked here first, so a mistake is reported with its line and the rules in force stay.
+fn fw(args: &[&str]) -> i64 {
+    match args {
+        ["list"] => match libos::net::fw_list() {
+            Ok(text) => {
+                libos::print!("{text}");
+                0
+            }
+            Err(e) => fail("fw", "list", e),
+        },
+        ["reload"] => fw_reload(),
+        [action @ ("allow" | "deny"), rule @ ..] if !rule.is_empty() => {
+            let rule = match firewall::parse_rule(*action == "allow", &rule.join(" ")) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("fw: {e}");
+                    return usage(FW_USAGE);
+                }
+            };
+            let mut text = fs::read_to_string(FW_FILE).unwrap_or_default();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{rule}\n"));
+            if let Err(e) = fs::write(FW_FILE, text.as_bytes()) {
+                return fail("fw", FW_FILE, e);
+            }
+            fw_reload()
+        }
+        _ => usage(FW_USAGE),
+    }
+}
+
+fn fw_reload() -> i64 {
+    let text = match fs::read_to_string(FW_FILE) {
+        Ok(t) => t,
+        Err(e) => return fail("fw", FW_FILE, e),
+    };
+    if let Err(e) = firewall::parse(&text) {
+        eprintln!("fw: {FW_FILE}: {e}; the rules in force stay");
+        return 1;
+    }
+    match libos::net::fw_load(&text) {
+        Ok(n) => {
+            println!("fw: {n} rules loaded");
+            0
+        }
+        Err(e) => fail("fw", "reload", e),
     }
 }

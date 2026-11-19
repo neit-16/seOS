@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased — diagnostics, `fetch` like `curl`
+## Unreleased — firewall, HTTPS server, daemons
+
+- The firewall (ADR-32):
+  - `/etc/firewall` has defaults per direction and `allow|deny = in|out proto [port] [from|to net] [uid]` rules;
+  - new inbound connections are blocked by default, except 80, 8443, mDNS and ping;
+  - answers to what we sent, DHCP, ICMP errors, NDP and loopback always pass;
+  - `out` rules are checked per call and can name a user (`NotPermitted`);
+  - blocked packets are logged, at most 10 lines in 10 s;
+  - `fw list|reload|allow|deny` manages it.
+- `httpd` is its own program `/bin/httpd`, with `--tls`: HTTPS on 8443 with a self-signed ECDSA P-256 certificate it makes at the first start (`/etc/ssl/httpd.pem`, key `/etc/ssl/httpd.key` root only). New crates `x509` (the DER encoder) and `firewall`; the `tls` crate gains its server side.
+- Daemons:
+  - `/sbin/svcd` (started by the login screen at boot) runs the `[daemon …]` blocks of `/etc/services` and starts them again when they end (backoff, the 5th end in a minute stops it);
+  - their output goes to `/var/log/<name>.log`;
+  - `httpd --tls` is one by default;
+  - `svc list` shows them;
+  - `init::WAIT` takes `ANY_CHILD`.
+- `kill` takes a program name.
+- The whole user interface is in English: the login screen, taskbar, power menu, Text Editor, File Manager, System Info, Paint and dialogs. The login screen thanks the seL4 developers.
+- Fixed: on VirtualBox, `ifconfig` said `link down`; the card has no link status (VIRTIO_NET_F_STATUS), and the link is now taken as up.
+- Fixed: `svcd` printed a killed daemon's status as a raw number.
+
+## diagnostics, `fetch` like `curl`
 
 - New commands: `dig` (DNS straight to a server), `traceroute` (UDP or ICMP, `-6`), `capture` (root; pcap files `tcpdump -r` reads), `netperf` (TCP and UDP speed, loss, jitter).
 - `fetch`: `-X`, `-d data|@file`, `-H`, `-I`, `-C -` (resume with `Range`), `http_proxy`/`https_proxy` (`CONNECT`), up to 20 redirects.

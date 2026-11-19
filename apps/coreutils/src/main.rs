@@ -64,8 +64,8 @@ fn main(args: libos::Args) -> i64 {
         }
         "grep" | "head" | "tail" | "wc" | "sort" | "uniq" => text::run(name, rest),
         "chmod" | "chown" | "id" | "whoami" => users::run(name, rest),
-        "ifconfig" | "ping" | "httpd" | "nc" | "ss" | "ip" | "hostname" => net::run(name, rest),
-        "dig" | "traceroute" | "capture" | "netperf" => diag::run(name, rest),
+        "ifconfig" | "ping" | "nc" | "ss" | "ip" | "hostname" => net::run(name, rest),
+        "dig" | "traceroute" | "capture" | "netperf" | "fw" => diag::run(name, rest),
         "edit" => edit::run(rest),
         _ => sys::run(name, rest),
     }

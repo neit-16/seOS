@@ -80,15 +80,38 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             Err(e) => fail("free", "memory", e),
         },
         "ps" => ps(),
-        "kill" => match args.first().and_then(|p| p.parse().ok()) {
-            Some(pid) => match libos::sys::kill(pid) {
-                Ok(()) => 0,
-                Err(_) => {
-                    eprintln!("kill: no such process: {pid}");
-                    1
+        "kill" => match args {
+            [arg] => {
+                // A PID, or a program's name: every process of that name.
+                let pids: alloc::vec::Vec<u64> = match arg.parse() {
+                    Ok(pid) => alloc::vec![pid],
+                    Err(_) => {
+                        let mut procs = [abi::ProcInfo::default(); 64];
+                        let n = libos::sys::ps(&mut procs).unwrap_or(0);
+                        procs[..n]
+                            .iter()
+                            .filter(|p| {
+                                let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
+                                &p.name[..len] == arg.as_bytes()
+                            })
+                            .map(|p| p.pid)
+                            .collect()
+                    }
+                };
+                if pids.is_empty() {
+                    eprintln!("kill: no such process: {arg}");
+                    return 1;
                 }
-            },
-            None => usage("kill <pid>"),
+                let mut code = 0;
+                for pid in pids {
+                    if libos::sys::kill(pid).is_err() {
+                        eprintln!("kill: no such process: {pid}");
+                        code = 1;
+                    }
+                }
+                code
+            }
+            _ => usage("kill <pid>|<name>"),
         },
         "sync" => libos::fs::sync().map_or_else(|e| fail("sync", "/", e), |()| 0),
         "shutdown" => {
@@ -127,6 +150,47 @@ fn ps() -> i64 {
     0
 }
 
+/// the daemons of `/etc/services` (`svcd`'s), each with its process if it runs.
+fn daemons() {
+    let text = libos::fs::read_to_string("/etc/services").unwrap_or_default();
+    let mut procs = [abi::ProcInfo::default(); 64];
+    let n = libos::sys::ps(&mut procs).unwrap_or(0);
+    let mut name: Option<&str> = None;
+    for line in text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+    {
+        if let Some(block) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            name = block.strip_prefix("daemon ").map(str::trim);
+            continue;
+        }
+        let (Some(d), Some(("binary", bin))) = (
+            name,
+            line.split_once('=').map(|(k, v)| (k.trim(), v.trim())),
+        ) else {
+            continue;
+        };
+        let base = bin.rsplit('/').next().unwrap_or(bin).as_bytes();
+        let running = procs[..n].iter().find(|p| {
+            let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
+            &p.name[..len] == base
+        });
+        match running {
+            Some(p) => println!(
+                "{d:<10} {:<10} {:>6} {:>8} {:>6} KiB",
+                "daemon",
+                p.pid,
+                "-",
+                p.ram / 1024
+            ),
+            None => println!(
+                "{d:<10} {:<10} {:>6} {:>8} {:>10}",
+                "stopped", "-", "-", "-"
+            ),
+        }
+    }
+}
+
 /// `svc list`, `svc restart <name>`.
 fn svc(args: &[&str]) -> i64 {
     let mut list = [abi::ServiceInfo::default(); 8];
@@ -159,6 +223,7 @@ fn svc(args: &[&str]) -> i64 {
                     s.memory_kib
                 );
             }
+            daemons();
             0
         }
         ["restart", which] => match list[..n].iter().position(|s| name(s) == *which) {

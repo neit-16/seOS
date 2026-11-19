@@ -57,7 +57,7 @@ impl Files {
                     }
                 }
             }
-            Err(e) => self.status = format!("Không mở được {}: {e:?}", self.dir),
+            Err(e) => self.status = format!("Cannot open {}: {e:?}", self.dir),
         }
         dirs.sort();
         files.sort();
@@ -81,8 +81,8 @@ impl Files {
         match libos::which("editor")
             .and_then(|e| libos::Command::new(&e).arg(&path).focus(false).spawn())
         {
-            Ok(_) => self.status = format!("Mở {path} bằng Text Editor"),
-            Err(e) => self.status = format!("Không mở được {path}: {e:?}"),
+            Ok(_) => self.status = format!("Opening {path} in Text Editor"),
+            Err(e) => self.status = format!("Cannot open {path}: {e:?}"),
         }
     }
 
@@ -92,17 +92,17 @@ impl Files {
 
     fn paste(&mut self) {
         let Some(from) = self.copied.clone() else {
-            self.status = "Chưa sao chép file nào".into();
+            self.status = "Nothing copied yet".into();
             return;
         };
         let name = from.rsplit('/').next().unwrap_or("copy");
         let mut to = join(&self.dir, name);
         if to == from || fs::metadata(&to).is_ok() {
-            to = join(&self.dir, &format!("bản sao {name}"));
+            to = join(&self.dir, &format!("copy of {name}"));
         }
         match fs::read(&from).and_then(|data| fs::write(&to, &data)) {
-            Ok(()) => self.status = format!("Đã dán {to}"),
-            Err(e) => self.message(format!("Không dán được: {e:?}")),
+            Ok(()) => self.status = format!("Pasted {to}"),
+            Err(e) => self.message(format!("Cannot paste: {e:?}")),
         }
         self.reload();
     }
@@ -126,7 +126,7 @@ impl Files {
             _ => Ok(()),
         };
         if let Err(e) = result {
-            self.message(format!("Không làm được: {e:?}"));
+            self.message(format!("Failed: {e:?}"));
         }
         self.reload();
     }
@@ -167,13 +167,13 @@ impl App for Files {
             ],
         );
         let names = [
-            "Lên",
-            "Mở",
-            "Thư mục mới",
-            "Đổi tên",
-            "Xóa",
-            "Sao chép",
-            "Dán",
+            "Up",
+            "Open",
+            "New folder",
+            "Rename",
+            "Delete",
+            "Copy",
+            "Paste",
         ];
         let mut clicked = None;
         for (k, n) in names.iter().enumerate() {
@@ -210,7 +210,7 @@ impl App for Files {
             }
             Some(2) => {
                 self.dialog = Some((
-                    Dialog::input("Thư mục mới", "Tên thư mục:", ""),
+                    Dialog::input("New folder", "Folder name:", ""),
                     Pending::NewDir,
                 ))
             }
@@ -218,7 +218,7 @@ impl App for Files {
                 if let Some(name) = self.selected().cloned() {
                     let old = name.trim_end_matches('/');
                     self.dialog = Some((
-                        Dialog::input("Đổi tên", &format!("Tên mới cho {old}:"), old),
+                        Dialog::input("Rename", &format!("New name for {old}:"), old),
                         Pending::Rename(old.into()),
                     ));
                 }
@@ -226,7 +226,7 @@ impl App for Files {
             Some(4) => {
                 if let Some(name) = self.selected().cloned() {
                     self.dialog = Some((
-                        Dialog::confirm("Xóa", &format!("Xóa {name}?")),
+                        Dialog::confirm("Delete", &format!("Delete {name}?")),
                         Pending::Delete(name),
                     ));
                 }
@@ -235,7 +235,7 @@ impl App for Files {
                 if let Some(name) = self.selected().filter(|n| !n.ends_with('/')).cloned() {
                     let path = join(&self.dir, &name);
                     let _ = libos::gfx::copy(path.as_bytes());
-                    self.status = format!("Đã sao chép {path}");
+                    self.status = format!("Copied {path}");
                     self.copied = Some(path);
                 }
             }

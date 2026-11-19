@@ -116,6 +116,7 @@ pub fn table() -> Vec<Service> {
 /// `restart` and `memory`.
 pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), String> {
     let mut current: Option<usize> = None;
+    let mut daemon = false;
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -123,11 +124,21 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
         }
         let err = |what: &str| alloc::format!("line {}: {what}", n + 1);
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            // `[daemon <name>]`: `svcd`'s, not a system service; skipped here.
+            if name.starts_with("daemon ") && !built_in {
+                current = None;
+                daemon = true;
+                continue;
+            }
+            daemon = false;
             current = Some(
                 list.iter()
                     .position(|s| s.name == name)
                     .ok_or_else(|| err("unknown service"))?,
             );
+            continue;
+        }
+        if daemon {
             continue;
         }
         let (key, value) = line
@@ -223,6 +234,16 @@ pub fn check() {
     assert!(list[2].memory_kib == 4096 && !list[2].restart);
     assert!(apply(&mut list, "[fs]\ncaps = console\n", false).is_err());
     assert!(apply(&mut list, "[nope]\nrestart = always\n", false).is_err());
+    // Daemons' blocks are svcd's: skipped, and the system services' after them still apply.
+    assert!(
+        apply(
+            &mut list,
+            "[daemon httpd]\nbinary = /bin/httpd\nargs = --tls\n[fs]\nmemory = 5120\n",
+            false
+        )
+        .is_ok()
+    );
+    assert!(list[2].memory_kib == 5120);
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
     log::info!("services: policy self-check passed");

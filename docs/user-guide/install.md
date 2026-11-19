@@ -12,7 +12,7 @@ You need a Mac with Apple Silicon (M1 or later) and Oracle VirtualBox 7.2 or lat
 
 Log in as `alice` with the password `alice`; you then choose a new password. The other accounts are `bob` / `bob` and `root` / `root` (`accounts.md`). The rest of this guide starts at `desktop.md`.
 
-To power off: **○ Thoát → Tắt máy** on the taskbar, or `shutdown` in a Terminal. Your files stay on the VM's disk for the next start.
+To power off: **○ Power → Shut down** on the taskbar, or `shutdown` in a Terminal. Your files stay on the VM's disk for the next start.
 
 To remove seOS: right-click **seOS** in VirtualBox → **Remove… → Delete all files**.
 

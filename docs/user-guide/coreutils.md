@@ -22,13 +22,14 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `nc [-l] [-u] [-v] [-w seconds] [host] port` | TCP/UDP client or server (see `network.md`) |
 | `ss [-t] [-u] [-l] [-a]` | Open sockets |
 | `dig [@server] name [type]` | DNS question to a server (see `network.md`) |
+| `fw list\|reload\|allow …\|deny …` | The firewall, root only (see `network.md`) |
 | `traceroute [-6] [-I] [-m hops] host` | Routers on the way to a host |
 | `capture [-c N] [-t s] [-w file.pcap] [filter]` | Packet capture, root only |
 | `netperf -s \| -c host [-u]` | Network speed |
-| `httpd [port] [dir]` | Web server for a directory (see `network.md`) |
+| `httpd [--tls] [port] [dir]` | Web server for a directory, HTTP or HTTPS; its own program `/bin/httpd` (see `network.md`) |
 | `id` | Your user id, group id and groups |
 | `ifconfig` | Network address, gateway, DNS (see `network.md`) |
-| `kill <pid>` | End a process (your own; root: any) |
+| `kill <pid>\|<name>` | End a process, or every process of that name (your own; root: any) |
 | `logs` | The system log (root and `admin`), see `services.md` |
 | `ls [-l] [path]...` | List directories (`-l`: permissions, owner, group, size, date); directories end with `/` |
 | `lspci` | PCI devices |

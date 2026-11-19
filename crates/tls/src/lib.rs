@@ -1,5 +1,5 @@
-//! TLS for applications (ADR-29): a client connection over `libos::net::TcpStream`,
-//! in the application's own process. rustls (TLS 1.3 and 1.2, AEAD suites only) with ring;
+//! TLS for applications (ADR-29): client and server connections over
+//! `libos::net::TcpStream`, in the application's own process. rustls (TLS 1.3 and 1.2, AEAD suites only) with ring;
 //! certificates checked against Mozilla's root list (`webpki-roots`) and the wall clock, which
 //! `net` sets by SNTP. There is no way to skip the check.
 #![no_std]
@@ -15,10 +15,11 @@ use core::time::Duration;
 use libos::net::TcpStream;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::UnbufferedServerConnection;
 use rustls::time_provider::TimeProvider;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, InsufficientSizeError};
-use rustls::{CertificateError, ClientConfig, RootCertStore};
+use rustls::{CertificateError, ClientConfig, RootCertStore, ServerConfig};
 
 /// Release images' file times (2026-11-17): a clock before this is surely wrong.
 const CLOCK_FLOOR: u64 = 1_794_873_600;
@@ -134,11 +135,21 @@ enum Next {
     Closed,
 }
 
-/// A TLS client connection. Data is checked and decrypted as it is read.
+/// A TLS connection, client or server. Data is checked and decrypted as it is read.
 pub struct TlsStream {
-    conn: UnbufferedClientConnection,
+    conn: Side,
+    io: Io,
+}
+
+#[allow(clippy::large_enum_variant)] // one per connection
+enum Side {
+    Client(UnbufferedClientConnection),
+    Server(UnbufferedServerConnection),
+}
+
+struct Io {
     tcp: TcpStream,
-    /// Bytes from the server not yet processed: `incoming[..filled]`.
+    /// Bytes from the peer not yet processed: `incoming[..filled]`.
     incoming: Vec<u8>,
     filled: usize,
     outgoing: Vec<u8>,
@@ -146,6 +157,58 @@ pub struct TlsStream {
     plain: Vec<u8>,
     taken: usize,
     eof: bool,
+}
+
+/// A server's certificate and key, ready for `TlsStream::accept`.
+pub struct Server(Arc<ServerConfig>);
+
+impl Server {
+    /// From PEM texts: the certificate chain (the server's first) and its private key
+    /// (PKCS#8, as `self_signed` makes it).
+    pub fn new(cert_pem: &[u8], key_pem: &[u8]) -> Result<Server> {
+        let certs = certificates(cert_pem)?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| Error::BadCertificateFile)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_details(provider, Arc::new(Clock))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        Ok(Server(Arc::new(config)))
+    }
+}
+
+/// A new ECDSA P-256 key and a certificate for it signed by itself, valid from a day ago for
+/// 397 days (what browsers accept), for these names and addresses: (certificate PEM, key PEM).
+pub fn self_signed(
+    common_name: &str,
+    dns_names: &[&str],
+    ips: &[core::net::IpAddr],
+) -> Result<(alloc::string::String, alloc::string::String)> {
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    let fail = |what: &str| Error::Tls(rustls::Error::General(what.into()));
+    let rng = ring::rand::SystemRandom::new();
+    let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| fail("key generation"))?;
+    let key = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).map_err(|_| fail("key"))?;
+    let mut serial = [0u8; 16];
+    libos::random(&mut serial)?;
+    let now = libos::wall_clock().unwrap_or(CLOCK_FLOOR).max(CLOCK_FLOOR);
+    let params = x509::Params {
+        common_name,
+        dns_names,
+        ips,
+        serial,
+        not_before: now - 86_400,
+        not_after: now + 397 * 86_400,
+        public_key: key.public_key().as_ref(),
+    };
+    let tbs = x509::tbs(&params);
+    let sig = key.sign(&rng, &tbs).map_err(|_| fail("signing"))?;
+    let cert = x509::certificate(&tbs, sig.as_ref());
+    Ok((
+        x509::pem("CERTIFICATE", &cert),
+        x509::pem("PRIVATE KEY", pkcs8.as_ref()),
+    ))
 }
 
 impl TlsStream {
@@ -185,15 +248,28 @@ impl TlsStream {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let conn = UnbufferedClientConnection::new(Arc::new(config), name)?;
+        TlsStream::handshake(Side::Client(conn), tcp)
+    }
+
+    /// The server side of a connection just accepted: the handshake with `server`'s
+    /// certificate. `tcp`'s read timeout bounds a client that stalls.
+    pub fn accept(tcp: TcpStream, server: &Server) -> Result<TlsStream> {
+        let conn = UnbufferedServerConnection::new(server.0.clone())?;
+        TlsStream::handshake(Side::Server(conn), tcp)
+    }
+
+    fn handshake(conn: Side, tcp: TcpStream) -> Result<TlsStream> {
         let mut stream = TlsStream {
             conn,
-            tcp,
-            incoming: vec![0; 2 * RECORD],
-            filled: 0,
-            outgoing: Vec::new(),
-            plain: Vec::new(),
-            taken: 0,
-            eof: false,
+            io: Io {
+                tcp,
+                incoming: vec![0; 2 * RECORD],
+                filled: 0,
+                outgoing: Vec::new(),
+                plain: Vec::new(),
+                taken: 0,
+                eof: false,
+            },
         };
         loop {
             match stream.turn(&[])? {
@@ -205,25 +281,25 @@ impl TlsStream {
         }
     }
 
-    /// The server's address (which of its addresses answered).
+    /// The peer's address (for a client: which of the server's addresses answered).
     pub fn peer_addr(&self) -> Result<core::net::SocketAddr> {
-        Ok(self.tcp.peer_addr()?)
+        Ok(self.io.tcp.peer_addr()?)
     }
 
     /// Reads decrypted data, waiting for at least one byte; 0 once the server closed.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         loop {
-            if self.taken < self.plain.len() {
-                let n = buf.len().min(self.plain.len() - self.taken);
-                buf[..n].copy_from_slice(&self.plain[self.taken..self.taken + n]);
-                self.taken += n;
-                if self.taken == self.plain.len() {
-                    self.plain.clear();
-                    self.taken = 0;
+            if self.io.taken < self.io.plain.len() {
+                let n = buf.len().min(self.io.plain.len() - self.io.taken);
+                buf[..n].copy_from_slice(&self.io.plain[self.io.taken..self.io.taken + n]);
+                self.io.taken += n;
+                if self.io.taken == self.io.plain.len() {
+                    self.io.plain.clear();
+                    self.io.taken = 0;
                 }
                 return Ok(n);
             }
-            if self.eof {
+            if self.io.eof {
                 return Ok(0);
             }
             match self.turn(&[])? {
@@ -231,9 +307,9 @@ impl TlsStream {
                 Next::Read | Next::Ready => {
                     // A server that closes TCP without TLS's close_notify: the end of the data
                     // (HTTP's own framing tells a cut-off body).
-                    self.eof = !self.receive()?;
+                    self.io.eof = !self.receive()?;
                 }
-                Next::Closed | Next::Sent(_) => self.eof = true,
+                Next::Closed | Next::Sent(_) => self.io.eof = true,
             }
         }
     }
@@ -264,68 +340,90 @@ impl TlsStream {
 
     /// One step of rustls's state machine; `send` is encrypted and sent if it may be.
     fn turn(&mut self, send: &[u8]) -> Result<Next> {
-        let status = self
-            .conn
-            .process_tls_records(&mut self.incoming[..self.filled]);
-        let mut discard = status.discard;
-        let next = match status.state? {
-            ConnectionState::EncodeTlsData(mut s) => {
-                fill(&mut self.outgoing, |out| {
-                    s.encode(out).map_err(|e| match e {
-                        EncodeError::InsufficientSize(InsufficientSizeError { required_size }) => {
-                            Ok(required_size)
-                        }
-                        e => Err(Error::Tls(rustls::Error::General(alloc::format!("{e}")))),
-                    })
-                })?;
-                Next::Again
+        let io = &mut self.io;
+        let incoming = &mut io.incoming[..io.filled];
+        let (tcp, outgoing, plain) = (&mut io.tcp, &mut io.outgoing, &mut io.plain);
+        let (next, discard) = match &mut self.conn {
+            Side::Client(c) => {
+                let status = c.process_tls_records(incoming);
+                step(status.state, status.discard, tcp, outgoing, plain, send)?
             }
-            ConnectionState::TransmitTlsData(s) => {
-                self.tcp.write_all(&self.outgoing)?;
-                self.outgoing.clear();
-                s.done();
-                Next::Again
+            Side::Server(c) => {
+                let status = c.process_tls_records(incoming);
+                step(status.state, status.discard, tcp, outgoing, plain, send)?
             }
-            ConnectionState::BlockedHandshake => Next::Read,
-            ConnectionState::ReadTraffic(mut r) => {
-                while let Some(record) = r.next_record() {
-                    let record = record?;
-                    discard += record.discard;
-                    self.plain.extend_from_slice(record.payload);
-                }
-                Next::Again
-            }
-            ConnectionState::WriteTraffic(mut w) if !send.is_empty() => {
-                fill(&mut self.outgoing, |out| {
-                    w.encrypt(send, out).map_err(|e| match e {
-                        EncryptError::InsufficientSize(InsufficientSizeError { required_size }) => {
-                            Ok(required_size)
-                        }
-                        e => Err(Error::Tls(rustls::Error::General(alloc::format!("{e}")))),
-                    })
-                })?;
-                self.tcp.write_all(&self.outgoing)?;
-                self.outgoing.clear();
-                Next::Sent(send.len())
-            }
-            ConnectionState::WriteTraffic(_) => Next::Ready,
-            ConnectionState::PeerClosed | ConnectionState::Closed => Next::Closed,
-            _ => Next::Read, // early data: a client never gets it
         };
-        self.incoming.copy_within(discard..self.filled, 0);
-        self.filled -= discard;
+        io.incoming.copy_within(discard..io.filled, 0);
+        io.filled -= discard;
         Ok(next)
     }
 
-    /// Reads more bytes from the server; false once it closed.
+    /// Reads more bytes from the peer; false once it closed.
     fn receive(&mut self) -> Result<bool> {
-        if self.filled == self.incoming.len() {
-            self.incoming.resize(self.incoming.len() + RECORD, 0);
+        let io = &mut self.io;
+        if io.filled == io.incoming.len() {
+            io.incoming.resize(io.incoming.len() + RECORD, 0);
         }
-        let n = self.tcp.read(&mut self.incoming[self.filled..])?;
-        self.filled += n;
+        let n = io.tcp.read(&mut io.incoming[io.filled..])?;
+        io.filled += n;
         Ok(n > 0)
     }
+}
+
+/// What to do in `state` (client or server alike); also how many incoming bytes are done with.
+fn step<Data>(
+    state: core::result::Result<ConnectionState<'_, '_, Data>, rustls::Error>,
+    mut discard: usize,
+    tcp: &mut TcpStream,
+    outgoing: &mut Vec<u8>,
+    plain: &mut Vec<u8>,
+    send: &[u8],
+) -> Result<(Next, usize)> {
+    let next = match state? {
+        ConnectionState::EncodeTlsData(mut s) => {
+            fill(outgoing, |out| {
+                s.encode(out).map_err(|e| match e {
+                    EncodeError::InsufficientSize(InsufficientSizeError { required_size }) => {
+                        Ok(required_size)
+                    }
+                    e => Err(Error::Tls(rustls::Error::General(alloc::format!("{e}")))),
+                })
+            })?;
+            Next::Again
+        }
+        ConnectionState::TransmitTlsData(s) => {
+            tcp.write_all(outgoing)?;
+            outgoing.clear();
+            s.done();
+            Next::Again
+        }
+        ConnectionState::BlockedHandshake => Next::Read,
+        ConnectionState::ReadTraffic(mut r) => {
+            while let Some(record) = r.next_record() {
+                let record = record?;
+                discard += record.discard;
+                plain.extend_from_slice(record.payload);
+            }
+            Next::Again
+        }
+        ConnectionState::WriteTraffic(mut w) if !send.is_empty() => {
+            fill(outgoing, |out| {
+                w.encrypt(send, out).map_err(|e| match e {
+                    EncryptError::InsufficientSize(InsufficientSizeError { required_size }) => {
+                        Ok(required_size)
+                    }
+                    e => Err(Error::Tls(rustls::Error::General(alloc::format!("{e}")))),
+                })
+            })?;
+            tcp.write_all(outgoing)?;
+            outgoing.clear();
+            Next::Sent(send.len())
+        }
+        ConnectionState::WriteTraffic(_) => Next::Ready,
+        ConnectionState::PeerClosed | ConnectionState::Closed => Next::Closed,
+        _ => Next::Read, // early data: never offered here
+    };
+    Ok((next, discard))
 }
 
 /// Appends what `encode` writes to `out`, growing it to the size it asks for.
