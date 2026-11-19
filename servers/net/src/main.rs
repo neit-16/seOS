@@ -300,6 +300,17 @@ enum Wait {
     Resolve {
         job: resolver::Job,
     },
+    /// `traceroute`: one probe with hop limit `ttl`; `probe` names what ICMP quotes
+    /// back (our UDP port, or the echo's sequence number).
+    Trace {
+        dst: IpEndpoint,
+        ttl: u8,
+        probe: Probe,
+        udp: Option<SocketHandle>,
+        sent: Option<u64>,
+    },
+    /// `capture`: frames to hand over (deferred while none are there).
+    CaptureRead,
     Ping {
         addr: IpAddress,
         seq: u16,
@@ -308,6 +319,13 @@ enum Wait {
         ttl: Option<u8>,
         sent: Option<u64>,
     },
+}
+
+/// What an ICMP error or echo reply quotes back for a `traceroute` probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Udp(u16),
+    Echo(u16),
 }
 
 struct Pending {
@@ -352,6 +370,10 @@ struct Net {
     addrs: Vec<IpCidr>,
     /// mDNS: the responder's socket on port 5353, in 224.0.0.251 and ff02::fb.
     mdns: SocketHandle,
+    /// Answers to `traceroute` probes (from the raw ICMP copies): probe, kind, who, when (µs).
+    traces: Vec<(Probe, u64, IpAddress, u64)>,
+    /// The sequence number of the next ICMP `traceroute` probe.
+    trace_seq: u16,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -1067,6 +1089,56 @@ impl Net {
                 self.hostname = name.into();
                 now(Reply::Now(Response::ok(0)))
             }
+            abi::net::DNS_SERVERS => {
+                let size = core::mem::size_of::<abi::SockAddr>();
+                let servers = self.dns_servers();
+                for (i, a) in servers.iter().enumerate() {
+                    write_addr(shm, i * size, IpEndpoint::new(*a, 53));
+                }
+                now(Reply::Now(Response::ok(servers.len() as u64)))
+            }
+            abi::net::TRACE => {
+                let dst = read_addr(shm)?;
+                let ttl = req.len.clamp(1, 64) as u8;
+                let probe = if dst.port == 0 {
+                    self.trace_seq = self.trace_seq.wrapping_add(1) | 0x8000;
+                    Probe::Echo(self.trace_seq)
+                } else {
+                    Probe::Udp(self.port())
+                };
+                let wait = Wait::Trace {
+                    dst,
+                    ttl,
+                    probe,
+                    udp: None,
+                    sent: None,
+                };
+                Ok(self.defer(ctx, badge, wait, Some(3_000_000)))
+            }
+            abi::net::CAPTURE | abi::net::CAPTURE_READ if !root => Err(Status::NotPermitted),
+            abi::net::CAPTURE => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                if req.len == 0 {
+                    *nic.capture.borrow_mut() = None;
+                    return now(Reply::Now(Response::ok(0)));
+                }
+                // SAFETY: CaptureFilter is plain repr(C) data; the region is larger.
+                let filter = unsafe { shm.as_ptr().cast::<abi::CaptureFilter>().read_unaligned() };
+                let wall = libos::Handle::from_slot(abi::CAP_DEVICES)
+                    .control(abi::devices::WALL_CLOCK_US, 0)
+                    .unwrap_or(0);
+                *nic.capture.borrow_mut() = Some(nic::Capture {
+                    filter,
+                    base_us: wall.saturating_sub(now_us()),
+                    ring: Default::default(),
+                    dropped: 0,
+                });
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::CAPTURE_READ => {
+                let ms = req.offset.clamp(1, 10_000);
+                Ok(self.defer(ctx, badge, Wait::CaptureRead, Some(ms * 1000)))
+            }
             abi::net::SET_TIMEOUT => {
                 let sock = self.sock(badge, req.len)?;
                 sock.timeout = (req.offset != 0).then_some(req.offset * 1000);
@@ -1320,6 +1392,62 @@ impl Net {
                 }
                 Err(e) => Some(Response::err(e)),
             },
+            Wait::Trace {
+                dst,
+                ttl,
+                probe,
+                udp,
+                sent,
+            } => {
+                if sent.is_none() {
+                    let payload = [0x40u8; 32];
+                    match *probe {
+                        Probe::Udp(port) => {
+                            let buffer = || {
+                                udp::PacketBuffer::new(
+                                    vec![udp::PacketMetadata::EMPTY; 2],
+                                    vec![0; 256],
+                                )
+                            };
+                            let mut socket = udp::Socket::new(buffer(), buffer());
+                            if socket.bind(port).is_err() {
+                                return Some(Response::err(Status::NoMemory));
+                            }
+                            socket.set_hop_limit(Some(*ttl));
+                            let _ = socket.send_slice(&payload, *dst);
+                            *udp = Some(self.sockets.add(socket));
+                        }
+                        Probe::Echo(seq) => {
+                            let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp);
+                            socket.set_hop_limit(Some(*ttl));
+                            let kind = if matches!(dst.addr, IpAddress::Ipv4(_)) {
+                                8
+                            } else {
+                                128
+                            };
+                            if let Ok(buf) = socket.send(8 + payload.len(), dst.addr) {
+                                buf[..8].copy_from_slice(&[kind, 0, 0, 0, 0, 0, 0, 0]);
+                                buf[4..6].copy_from_slice(&self.ident.to_be_bytes());
+                                buf[6..8].copy_from_slice(&seq.to_be_bytes());
+                                buf[8..].copy_from_slice(&payload);
+                            }
+                        }
+                    }
+                    *sent = Some(now_us());
+                    return None;
+                }
+                let i = self.traces.iter().position(|t| t.0 == *probe)?;
+                let (_, kind, from, at) = self.traces.remove(i);
+                write_addr(shm, 0, IpEndpoint::new(from, 0));
+                Some(Response::ok(kind << 48 | (at - sent.unwrap())))
+            }
+            Wait::CaptureRead => {
+                let nic = self.nic.as_ref()?;
+                let mut c = nic.capture.borrow_mut();
+                let c = c.as_mut()?;
+                let n = c.take(shm);
+                (n > 0).then(|| Response::ok(n as u64))
+            }
             Wait::Ping {
                 addr,
                 seq,
@@ -1493,6 +1621,10 @@ impl Net {
             // IPv4 header, then ICMP 3/3 (port unreachable) quoting our IPv4 + UDP headers.
             let p = &packet[..n];
             let ihl = (p.first().copied().unwrap_or(0) & 15) as usize * 4;
+            if p.len() >= 20 {
+                let from = IpAddress::Ipv4(Ipv4Addr::new(p[12], p[13], p[14], p[15]));
+                self.trace_answer(p.get(ihl..).unwrap_or(&[]), from, false);
+            }
             let Some(icmp) = p.get(ihl..).filter(|i| i.len() >= 8 + 20 + 8) else {
                 continue;
             };
@@ -1519,6 +1651,8 @@ impl Net {
             let Some(icmp) = p.get(40..).filter(|i| i.len() >= 8) else {
                 continue;
             };
+            let from = IpAddress::Ipv6(Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).unwrap()));
+            self.trace_answer(icmp, from, true);
             match (icmp[0], icmp[1]) {
                 (1, 4) if icmp.len() >= 8 + 40 + 8 => {
                     // Port unreachable, quoting our IPv6 + UDP headers.
@@ -1551,6 +1685,60 @@ impl Net {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// An ICMP message (`v6`: ICMPv6) from `from` that answers a `traceroute` probe: time
+    /// exceeded (a hop), unreachable (port unreachable: the destination), or an echo reply.
+    fn trace_answer(&mut self, icmp: &[u8], from: IpAddress, v6: bool) {
+        use abi::net::trace::*;
+        if icmp.len() < 8 {
+            return;
+        }
+        let (exceeded, unreachable, echo_reply, port_code) =
+            if v6 { (3, 1, 129, 4) } else { (11, 3, 0, 3) };
+        let echo = |b: &[u8]| -> Option<Probe> {
+            let ident = u16::from_be_bytes([*b.get(4)?, *b.get(5)?]);
+            let seq = u16::from_be_bytes([*b.get(6)?, *b.get(7)?]);
+            (ident == self.ident && seq & 0x8000 != 0).then_some(Probe::Echo(seq))
+        };
+        let (probe, kind) = if icmp[0] == echo_reply {
+            (echo(icmp), REACHED)
+        } else if icmp[0] == exceeded || icmp[0] == unreachable {
+            // The packet it quotes: its IP header, then our UDP header or echo request.
+            let inner = &icmp[8..];
+            let (proto, at) = if v6 {
+                (inner.get(6).copied(), 40)
+            } else {
+                (
+                    inner.get(9).copied(),
+                    (inner.first().copied().unwrap_or(0) & 15) as usize * 4,
+                )
+            };
+            let quoted = inner.get(at..).unwrap_or(&[]);
+            let probe = match proto {
+                Some(17) if quoted.len() >= 2 => {
+                    Some(Probe::Udp(u16::from_be_bytes([quoted[0], quoted[1]])))
+                }
+                Some(1 | 58) => echo(quoted),
+                _ => None,
+            };
+            let kind = if icmp[0] == exceeded {
+                HOP
+            } else if icmp[1] == port_code {
+                REACHED
+            } else {
+                UNREACHABLE
+            };
+            (probe, kind)
+        } else {
+            (None, 0)
+        };
+        if let Some(probe) = probe {
+            if self.traces.len() >= 32 {
+                self.traces.remove(0);
+            }
+            self.traces.push((probe, kind, from, now_us()));
         }
     }
 
@@ -2043,9 +2231,10 @@ impl Net {
         let mut pending = core::mem::take(&mut self.pending);
         pending.retain_mut(|p| {
             let done = self.progress(p.badge, &mut p.wait).or_else(|| {
-                p.deadline
-                    .is_some_and(|d| d <= at)
-                    .then(|| Response::err(Status::TimedOut))
+                p.deadline.is_some_and(|d| d <= at).then(|| match p.wait {
+                    Wait::CaptureRead => Response::ok(0), // nothing in that time
+                    _ => Response::err(Status::TimedOut),
+                })
             });
             match done {
                 Some(r) => {
@@ -2080,6 +2269,9 @@ impl Net {
         if let Wait::Resolve { job } = &p.wait
             && let Some(udp) = job.udp
         {
+            drop(self.sockets.remove(udp));
+        }
+        if let Wait::Trace { udp: Some(udp), .. } = p.wait {
             drop(self.sockets.remove(udp));
         }
         if let Wait::Connect { more, .. } = &p.wait {
@@ -2416,6 +2608,8 @@ fn setup() -> Box<Net> {
         raw6,
         addrs: Vec::new(),
         mdns,
+        traces: Vec::new(),
+        trace_seq: 0x8000,
     };
     // Read before taking the interrupt line: from then on net must never wait for fs, which may
     // be waiting for the disk's interrupt on the same line, that net would have to acknowledge.

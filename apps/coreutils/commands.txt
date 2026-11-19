@@ -1,11 +1,13 @@
 # Commands of /bin/core (one per line: name, then a one-line description). xtask makes a stub
 # /bin/<name> holding "#!/bin/core" for each.
+capture	capture packets (root): capture [-c count] [-t seconds] [-w file.pcap] [tcp|udp|icmp|arp] [host <addr>] [port <n>]
 cat	print files (or stdin)
 chmod	change permissions: chmod <octal mode> <path>...
 chown	change owner (root only): chown <user>[:<group>] <path>...
 cp	copy a file: cp <from> <to>
 date	current date and time (UTC)
 df	disk size and free space
+dig	ask a DNS server: dig [@server] name [A|AAAA|CNAME|MX|TXT|NS|SOA|PTR|SRV|ANY]
 echo	print its arguments
 edit	edit a text file: edit <file>
 env	print the environment
@@ -13,9 +15,9 @@ false	do nothing, unsuccessfully
 find	find files by name: find [dir] [-name pattern]
 free	memory: total, used, free
 grep	print lines containing a text: grep [-i] [-n] <text> [file]...
+head	first lines: head [-n N] [file]...
 hostname	the machine's name: hostname [name]
 httpd	serve the files of a directory: httpd [port] [dir]
-head	first lines: head [-n N] [file]...
 id	your user and groups
 ifconfig	network address, gateway, DNS, counters
 ip	network addresses, routes, links, neighbours: ip addr|route|link|neigh
@@ -26,6 +28,7 @@ lspci	list PCI devices
 mkdir	create directories: mkdir <dir>...
 mv	move or rename: mv <from> <to>
 nc	send and receive over TCP or UDP: nc [-l] [-u] [-v] [-w seconds] [host] port
+netperf	measure network speed: netperf -s [-u] [-p port] | netperf -c host [-u] [-t seconds] [-b Mbit/s]
 ping	send ICMP echo requests: ping [-c count] <host>
 ps	list processes: PID, state, memory, name
 reboot	restart the machine
@@ -38,6 +41,7 @@ svc	system services: svc list | svc restart <name>
 sync	write cached file data to the disk
 tail	last lines: tail [-n N] [file]...
 touch	create empty files: touch <file>...
+traceroute	the routers on the way to a host: traceroute [-4] [-6] [-I] [-m hops] host
 true	do nothing, successfully
 uniq	drop repeated adjacent lines
 uptime	time since boot

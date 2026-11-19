@@ -16,7 +16,7 @@ use libos::{Error, eprintln, fs};
 
 libos::entry!(main);
 
-const USAGE: &str = "fetch [-v] [--cacert file.pem] [-o file] <url>";
+const USAGE: &str = "fetch [-v] [-I] [-X method] [-d data|@file] [-H 'Name: value']... [--cacert file.pem] [-o file [-C -]] <url>";
 
 fn main(args: libos::Args) -> i64 {
     let args: Vec<&str> = args.iter().skip(1).collect();
@@ -29,6 +29,11 @@ fn main(args: libos::Args) -> i64 {
             "to stderr. --cacert also trusts the CA certificates in that PEM file; -v prints"
         );
         eprintln!("the time to connect (TLS handshake included) and the download speed.");
+        eprintln!(
+            "-X: the method; -d: a body (POST unless -X; @file: from the file); -H: a header;"
+        );
+        eprintln!("-I: HEAD, the headers to stdout; -C -: carry on into the -o file (Range).");
+        eprintln!("http_proxy and https_proxy (host:port) are used if set.");
         return 0;
     }
     fetch(args)
@@ -199,20 +204,116 @@ impl Sink {
     }
 }
 
-/// `fetch [--cacert file.pem] [-o file] <url>`: HTTP/1.1 GET over TCP or TLS; follows up to 5
-/// redirects; the status goes to stderr, the body to stdout or the file. `--cacert`: trust the
-/// CA certificates in that file too.
+/// What to send, from the options.
+struct Request<'a> {
+    method: String,
+    body: Option<Vec<u8>>,
+    headers: Vec<&'a str>,
+    head_only: bool,
+}
+
+impl Request<'_> {
+    fn has(&self, name: &str) -> bool {
+        self.headers.iter().any(|h| {
+            h.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        })
+    }
+}
+
+/// `host:port` of `http_proxy` (http URLs) or `https_proxy` (https), either case.
+fn proxy(https: bool) -> Option<(String, u16)> {
+    let name = if https { "https_proxy" } else { "http_proxy" };
+    let value = libos::var(name).or_else(|| libos::var(&name.to_ascii_uppercase()))?;
+    let url = if value.contains("://") {
+        value.into()
+    } else {
+        format!("http://{value}")
+    };
+    let (_, host, port, _) = parse_url(&url).ok()?;
+    Some((host, port))
+}
+
+/// The connection to the server, directly or through the proxy: plain HTTP is sent to the
+/// proxy as is (`GET http://…`), HTTPS goes through a tunnel (`CONNECT host:port`).
+fn open(
+    https: bool,
+    host: &str,
+    port: u16,
+    roots: &[tls::Certificate],
+    via: Option<&(String, u16)>,
+) -> tls::Result<Conn> {
+    let Some((phost, pport)) = via else {
+        return connect(https, host, port, roots);
+    };
+    let mut c = connect(false, phost, *pport, roots)?;
+    if !https {
+        return Ok(c);
+    }
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())?;
+    let mut buf = Vec::new();
+    let n = read_head(&mut c, &mut buf)?;
+    let status = String::from_utf8_lossy(&buf[..n]);
+    if status.split_whitespace().nth(1) != Some("200") {
+        eprintln!(
+            "fetch: proxy {phost}:{pport}: {}",
+            status.lines().next().unwrap_or("").trim()
+        );
+        return Err(Error::Refused.into());
+    }
+    let Conn::Plain(tcp) = c else { unreachable!() };
+    Ok(Conn::Tls(tls::TlsStream::over(tcp, host, roots)?))
+}
+
+/// The value after `flag` (removed from `args` with it). `Err`: the flag without a value.
+fn take<'a>(args: &mut Vec<&'a str>, flag: &str) -> Result<Option<&'a str>, ()> {
+    match args.iter().position(|&a| a == flag) {
+        Some(i) if i + 1 < args.len() => Ok(args.drain(i..i + 2).nth(1)),
+        Some(_) => Err(()),
+        None => Ok(None),
+    }
+}
+
+/// `fetch [-v] [-I] [-X method] [-d data|@file] [-H 'Name: value']... [--cacert file.pem]
+/// [-o file [-C -]] <url>`: HTTP/1.1 over TCP or TLS, through `http_proxy`/`https_proxy` if
+/// set; follows up to 20 redirects; the status goes to stderr, the body to stdout or the file.
 fn fetch(mut args: Vec<&str>) -> i64 {
-    let verbose = args
-        .iter()
-        .position(|&a| a == "-v")
-        .map(|i| args.remove(i))
-        .is_some();
+    let flag = |args: &mut Vec<&str>, f: &str| {
+        args.iter()
+            .position(|&a| a == f)
+            .map(|i| args.remove(i))
+            .is_some()
+    };
+    let verbose = flag(&mut args, "-v");
+    let head_only = flag(&mut args, "-I");
     let mut roots = Vec::new();
-    if let Some(i) = args.iter().position(|&a| a == "--cacert") {
-        let Some(&file) = args.get(i + 1) else {
-            return usage();
-        };
+    let mut headers = Vec::new();
+    let (Ok(cacert), Ok(out), Ok(method), Ok(data), Ok(resume)) = (
+        take(&mut args, "--cacert"),
+        take(&mut args, "-o"),
+        take(&mut args, "-X"),
+        take(&mut args, "-d"),
+        take(&mut args, "-C"),
+    ) else {
+        return usage();
+    };
+    loop {
+        match take(&mut args, "-H") {
+            Ok(Some(h)) if h.contains(':') => headers.push(h),
+            Ok(None) => break,
+            _ => return usage(),
+        }
+    }
+    // `-C -`: carry on from the end of the `-o` file.
+    if resume.is_some_and(|r| r != "-") || (resume.is_some() && out.is_none()) {
+        return usage();
+    }
+    if let Some(file) = cacert {
         let pem = match fs::read(file) {
             Ok(p) => p,
             Err(e) => return fail(file, e),
@@ -224,18 +325,37 @@ fn fetch(mut args: Vec<&str>) -> i64 {
                 return 1;
             }
         };
-        args.drain(i..i + 2);
     }
-    let out = match args.iter().position(|&a| a == "-o") {
-        Some(i) if i + 1 < args.len() => Some(args.drain(i..i + 2).nth(1).unwrap()),
-        Some(_) => return usage(),
+    let body = match data {
+        Some(d) => match d.strip_prefix('@') {
+            Some(file) => match fs::read(file) {
+                Ok(b) => Some(b),
+                Err(e) => return fail(file, e),
+            },
+            None => Some(d.as_bytes().to_vec()),
+        },
         None => None,
+    };
+    let mut req = Request {
+        method: match (method, head_only, &body) {
+            (Some(m), _, _) => m.into(),
+            (None, true, _) => "HEAD".into(),
+            (None, false, Some(_)) => "POST".into(),
+            (None, false, None) => "GET".into(),
+        },
+        body,
+        headers,
+        head_only,
     };
     let [url] = args[..] else {
         return usage();
     };
+    let offset = match (resume, out) {
+        (Some(_), Some(path)) => fs::metadata(path).map_or(0, |m| m.size),
+        _ => 0,
+    };
     let mut url = url.to_string();
-    for _ in 0..=5 {
+    for _ in 0..=20 {
         let (https, host, port, path) = match parse_url(&url) {
             Ok(u) => u,
             Err(e) => {
@@ -243,8 +363,9 @@ fn fetch(mut args: Vec<&str>) -> i64 {
                 return 1;
             }
         };
+        let via = proxy(https);
         let start = libos::now();
-        let mut stream = match connect(https, &host, port, &roots) {
+        let mut stream = match open(https, &host, port, &roots, via.as_ref()) {
             Ok(s) => s,
             Err(e) => return report(&host, e),
         };
@@ -254,7 +375,10 @@ fn fetch(mut args: Vec<&str>) -> i64 {
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default();
-            eprintln!("fetch: connected to {host}:{port} ({peer}) in {us} us");
+            let through = via
+                .as_ref()
+                .map_or(String::new(), |(h, p)| format!(" via proxy {h}:{p}"));
+            eprintln!("fetch: connected to {host}:{port} ({peer}){through} in {us} us");
         }
         // An IPv6 address goes in brackets, in `Host` and in URLs.
         let name = if host.contains(':') {
@@ -262,10 +386,41 @@ fn fetch(mut args: Vec<&str>) -> i64 {
         } else {
             host.clone()
         };
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {name}\r\nUser-Agent: seOS-fetch/0.13\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        );
-        if let Err(e) = stream.write_all(request.as_bytes()) {
+        let scheme = if https { "https" } else { "http" };
+        // A plain HTTP proxy is given the whole URL.
+        let target = if via.is_some() && !https {
+            format!("{scheme}://{name}:{port}{path}")
+        } else {
+            path.clone()
+        };
+        let mut request = format!("{} {target} HTTP/1.1\r\n", req.method);
+        for (k, v) in [
+            ("Host", name.as_str()),
+            ("User-Agent", "seOS-fetch/0.17"),
+            ("Accept", "*/*"),
+        ] {
+            if !req.has(k) {
+                request.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        if offset > 0 {
+            request.push_str(&format!("Range: bytes={offset}-\r\n"));
+        }
+        if let Some(b) = &req.body {
+            if !req.has("content-type") {
+                request.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            }
+            request.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        for h in &req.headers {
+            request.push_str(&format!("{}\r\n", h.trim()));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        let mut sent = stream.write_all(request.as_bytes());
+        if let (Ok(()), Some(b)) = (&sent, &req.body) {
+            sent = stream.write_all(b);
+        }
+        if let Err(e) = sent {
             return report(&host, e);
         }
         let mut buf = Vec::new();
@@ -284,15 +439,37 @@ fn fetch(mut args: Vec<&str>) -> i64 {
             && let Some(location) = header(&head, "location")
         {
             eprintln!("fetch: {code} -> {location}");
+            // As browsers and curl do: 303, and a POST moved by 301/302, become a GET.
+            if code == 303 || (matches!(code, 301 | 302) && req.method == "POST") {
+                if !req.head_only {
+                    req.method = "GET".into();
+                }
+                req.body = None;
+            }
             url = if location.starts_with('/') {
-                let scheme = if https { "https" } else { "http" };
                 format!("{scheme}://{name}:{port}{location}")
             } else {
                 location.into()
             };
             continue;
         }
+        if req.head_only {
+            let _ = libos::write_stdout(head.as_bytes());
+            return if (200..400).contains(&code) { 0 } else { 1 };
+        }
+        if code == 416 && offset > 0 {
+            eprintln!(
+                "fetch: {} (the file is already complete)",
+                status_line.trim()
+            );
+            return 0;
+        }
+        // 206: the rest, after what the file has; anything else is the whole thing again.
         let mut sink = match out {
+            Some(path) if code == 206 && offset > 0 => match fs::File::append(path) {
+                Ok(f) => Sink::File(f),
+                Err(e) => return fail(path, e),
+            },
             Some(path) => match fs::File::create(path) {
                 Ok(f) => Sink::File(f),
                 Err(e) => return fail(path, e),
@@ -303,7 +480,9 @@ fn fetch(mut args: Vec<&str>) -> i64 {
             header(&head, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
         let body = buf.split_off(head_len);
         let start = libos::now();
-        let result = if chunked {
+        let result = if req.method == "HEAD" || code == 204 || code == 304 {
+            Ok(0)
+        } else if chunked {
             copy_chunked(&mut stream, body, &mut sink)
         } else {
             let length = header(&head, "content-length").and_then(|l| l.parse().ok());
@@ -324,7 +503,7 @@ fn fetch(mut args: Vec<&str>) -> i64 {
             Err(e) => report(&host, e),
         };
     }
-    eprintln!("fetch: more than 5 redirects");
+    eprintln!("fetch: more than 20 redirects");
     1
 }
 

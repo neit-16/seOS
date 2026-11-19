@@ -429,6 +429,64 @@ pub(crate) fn set_hostname(name: &str) -> Result<()> {
     control(abi::net::SET_HOSTNAME, 0, name.len() as u64).map(drop)
 }
 
+/// The resolver's DNS servers (`dig`'s default).
+pub fn dns_servers() -> Result<alloc::vec::Vec<SocketAddr>> {
+    let n = control(abi::net::DNS_SERVERS, 0, 0)? as usize;
+    let size = core::mem::size_of::<SockAddr>();
+    Ok((0..n).map(|i| get_addr(i * size)).collect())
+}
+
+/// What answered a `traceroute` probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hop {
+    /// A router on the way.
+    Router(IpAddr),
+    /// The destination itself.
+    Reached(IpAddr),
+    /// Someone said the destination cannot be reached.
+    Unreachable(IpAddr),
+}
+
+/// One `traceroute` probe to `dst` (port 0: an ICMP echo, else UDP to that port) with hop
+/// limit `ttl`: who answered and the round trip; `TimedOut` after 3 s.
+pub fn trace(dst: SocketAddr, ttl: u8) -> Result<(Hop, Duration)> {
+    put_addr(dst);
+    let v = control(abi::net::TRACE, 0, ttl as u64)?;
+    let from = get_addr(0).ip();
+    let hop = match v >> 48 {
+        abi::net::trace::HOP => Hop::Router(from),
+        abi::net::trace::REACHED => Hop::Reached(from),
+        _ => Hop::Unreachable(from),
+    };
+    Ok((hop, Duration::from_micros(v & 0xffff_ffff_ffff)))
+}
+
+/// Root (`capture`): starts capturing frames that match `filter`; `None` stops.
+pub fn capture(filter: Option<abi::CaptureFilter>) -> Result<()> {
+    match filter {
+        Some(f) => {
+            // SAFETY: CaptureFilter is plain repr(C) data; the region is larger.
+            unsafe {
+                shm()
+                    .as_mut_ptr()
+                    .cast::<abi::CaptureFilter>()
+                    .write_unaligned(f)
+            };
+            control(abi::net::CAPTURE, 0, 1).map(drop)
+        }
+        None => control(abi::net::CAPTURE, 0, 0).map(drop),
+    }
+}
+
+/// Root: captured frames as pcap records (header and frame each) into `out`, waiting at most
+/// `wait`; how many bytes (0: none came).
+pub fn capture_read(out: &mut [u8], wait: Duration) -> Result<usize> {
+    let n = control(abi::net::CAPTURE_READ, wait.as_millis().max(1) as u64, 0)? as usize;
+    let n = n.min(out.len());
+    out[..n].copy_from_slice(&shm()[..n]);
+    Ok(n)
+}
+
 /// `poll::ARM` on socket `h`.
 pub(crate) fn arm(h: u64, events: u64) -> Result<u64> {
     control(abi::poll::ARM, events, h)

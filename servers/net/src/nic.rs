@@ -44,6 +44,131 @@ pub struct Nic {
     pub device_cfg: usize,
     /// Neighbours seen in ARP and NDP (`ip neigh`).
     pub neighbours: RefCell<Vec<Neighbour>>,
+    /// `capture`: frames in and out that match, as pcap records.
+    pub capture: RefCell<Option<Capture>>,
+}
+
+/// Captured frames: pcap records (16-byte header, then the frame) in a ring of `RING` bytes;
+/// the oldest whole records go when it is full.
+pub struct Capture {
+    pub filter: abi::CaptureFilter,
+    /// The wall clock at counter 0 (µs), for the records' times.
+    pub base_us: u64,
+    pub ring: VecDeque<u8>,
+    pub dropped: u64,
+}
+
+const RING: usize = 256 << 10;
+
+/// A frame's protocol, source and destination address, ports.
+type Fields = (u8, [u8; 16], [u8; 16], Option<(u16, u16)>);
+/// Bytes of a frame kept (a full Ethernet frame).
+const SNAPLEN: usize = 1514;
+
+impl Capture {
+    fn matches(&self, f: &[u8]) -> bool {
+        use abi::capture::*;
+        let filter = &self.filter;
+        if f.len() < 14 {
+            return false;
+        }
+        let ether = u16::from_be_bytes([f[12], f[13]]);
+        // Protocol, source and destination address (16 bytes, IPv4 in the first 4), ports.
+        let (proto, src, dst, ports): Fields = match ether {
+            0x0806 => (ARP, [0; 16], [0; 16], None),
+            0x0800 if f.len() >= 34 => {
+                let ihl = (f[14] & 15) as usize * 4;
+                let mut s4 = [0u8; 16];
+                let mut d4 = [0u8; 16];
+                s4[..4].copy_from_slice(&f[26..30]);
+                d4[..4].copy_from_slice(&f[30..34]);
+                let p = match f[23] {
+                    6 => TCP,
+                    17 => UDP,
+                    1 => ICMP,
+                    _ => 0,
+                };
+                let at = 14 + ihl;
+                let ports = (matches!(p, TCP | UDP) && f.len() >= at + 4).then(|| {
+                    (
+                        u16::from_be_bytes([f[at], f[at + 1]]),
+                        u16::from_be_bytes([f[at + 2], f[at + 3]]),
+                    )
+                });
+                (p, s4, d4, ports)
+            }
+            0x86dd if f.len() >= 54 => {
+                let p = match f[20] {
+                    6 => TCP,
+                    17 => UDP,
+                    58 => ICMP,
+                    _ => 0,
+                };
+                let ports = (matches!(p, TCP | UDP) && f.len() >= 58).then(|| {
+                    (
+                        u16::from_be_bytes([f[54], f[55]]),
+                        u16::from_be_bytes([f[56], f[57]]),
+                    )
+                });
+                (
+                    p,
+                    f[22..38].try_into().unwrap(),
+                    f[38..54].try_into().unwrap(),
+                    ports,
+                )
+            }
+            _ => (0, [0; 16], [0; 16], None),
+        };
+        if filter.proto != 0 && filter.proto != proto {
+            return false;
+        }
+        if filter.port != 0 && !ports.is_some_and(|(a, b)| a == filter.port || b == filter.port) {
+            return false;
+        }
+        if filter.host.family != 0 && filter.host.addr != src && filter.host.addr != dst {
+            return false;
+        }
+        true
+    }
+
+    fn add(&mut self, frame: &[u8]) {
+        if !self.matches(frame) {
+            return;
+        }
+        let len = frame.len().min(SNAPLEN);
+        let at = self.base_us + libos::now().as_micros() as u64;
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&((at / 1_000_000) as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&((at % 1_000_000) as u32).to_le_bytes());
+        header[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        header[12..16].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+        while self.ring.len() + 16 + len > RING && self.ring.len() >= 16 {
+            // The oldest record goes: its length is in its header.
+            let old: [u8; 4] = [self.ring[8], self.ring[9], self.ring[10], self.ring[11]];
+            let old = 16 + u32::from_le_bytes(old) as usize;
+            self.ring.drain(..old.min(self.ring.len()));
+            self.dropped += 1;
+        }
+        self.ring.extend(header);
+        self.ring.extend(&frame[..len]);
+    }
+
+    /// Whole records from the front, as many as fit in `out`; how many bytes.
+    pub fn take(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while self.ring.len() >= 16 {
+            let len: [u8; 4] = [self.ring[8], self.ring[9], self.ring[10], self.ring[11]];
+            let size = 16 + u32::from_le_bytes(len) as usize;
+            if n + size > out.len() {
+                break;
+            }
+            for (o, b) in out[n..n + size].iter_mut().zip(self.ring.drain(..size)) {
+                *o = b;
+            }
+            n += size;
+        }
+        n
+    }
 }
 
 impl Nic {
@@ -60,6 +185,13 @@ impl Nic {
             mtu: Cell::new(1500),
             device_cfg: 0,
             neighbours: RefCell::new(Vec::new()),
+            capture: RefCell::new(None),
+        }
+    }
+
+    fn captured(&self, frame: &[u8]) {
+        if let Some(c) = self.capture.borrow_mut().as_mut() {
+            c.add(frame);
         }
     }
 
@@ -241,6 +373,7 @@ impl Device for Nic {
         let buf = self.card.get_mut().receive().ok()?;
         self.rx.set(self.rx.get() + 1);
         self.learn(buf.packet());
+        self.captured(buf.packet());
         Some((Rx::Card { nic: self, buf }, Tx { nic: self }))
     }
 
@@ -286,6 +419,7 @@ impl TxToken for Tx<'_> {
         let mut card = self.nic.card.borrow_mut();
         let mut buf = card.new_tx_buffer(len);
         let r = f(buf.packet_mut());
+        self.nic.captured(buf.packet());
         self.nic.announce(&mut self.nic.looped.borrow_mut());
         if let Some(advert) = self.nic.advert_for(buf.packet()) {
             let mut looped = self.nic.looped.borrow_mut();

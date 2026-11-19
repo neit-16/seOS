@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — network configuration
+## Unreleased — diagnostics, `fetch` like `curl`
+
+- New commands: `dig` (DNS straight to a server), `traceroute` (UDP or ICMP, `-6`), `capture` (root; pcap files `tcpdump -r` reads), `netperf` (TCP and UDP speed, loss, jitter).
+- `fetch`: `-X`, `-d data|@file`, `-H`, `-I`, `-C -` (resume with `Range`), `http_proxy`/`https_proxy` (`CONNECT`), up to 20 redirects.
+- `net`: `DNS_SERVERS`, `TRACE`, `CAPTURE`, `CAPTURE_READ`; the `tls` crate's `TlsStream::over` (TLS over a connection already made).
+
+## network configuration
 
 - `ip addr|link|route|neigh`, `ip addr|route add|del`; `hostname`.
 - `/etc/hosts`; `/etc/resolver` (nameservers, search domains, timeout); a resolver cache that keeps answers for their TTL and follows CNAMEs (crate `dns`).

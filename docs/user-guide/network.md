@@ -6,12 +6,16 @@ seOS gets its address by DHCP at start: on VirtualBox's default NAT, and on QEMU
 |---|---|
 | `ifconfig` | Link, MAC address, IP address and how it was set (DHCP or static), gateway, DNS, packet counts |
 | `ping [-4] [-6] [-c N] [-s bytes] [-t ttl] <host>` | One echo request a second, with the round trip; Ctrl+C (or `-c N`) stops and prints the statistics. `-6`/`-4`: the host's IPv6 or IPv4 address; `-s`: payload bytes (at most 1472, IPv6 1452); `-t`: hop limit |
-| `fetch [-v] [--cacert ca.pem] [-o file] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1 GET: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 5 redirects. HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
+| `fetch [-v] [-I] [-X method] [-d data\|@file] [-H 'Name: value'] [--cacert ca.pem] [-o file [-C -]] <url>` | Downloads `http://` or `https://` URLs with HTTP/1.1: the page to the screen, or to `file`. Prints the status (`fetch: HTTP/1.1 200 OK (577 bytes)`) and follows up to 20 redirects. `-X`: the method; `-d`: a body (POST unless `-X`; `@file` reads it from a file); `-H`: an extra header (repeatable); `-I`: HEAD, the headers to the screen; `-C -`: carry on a download into the `-o` file where it stopped (`Range`). `http_proxy` and `https_proxy` (`export https_proxy=host:port`) send requests through a proxy (HTTPS with `CONNECT`). HTTPS checks the server's certificate against Mozilla's list of trusted authorities, and `--cacert` adds the ones in a PEM file (a company's own CA, for example); there is no way to skip the check. `-v`: the time to connect and the download speed |
 | `nc [-l] [-u] [-v] [-w seconds] [host] port` | Sends what you type (or stdin) over TCP (`-u`: UDP) and prints what comes back, both at once. `-l` waits for one connection on `port`. Ctrl+D on an empty line (or the end of stdin) ends your side |
 | `ss [-t] [-u] [-l] [-a]` | Open sockets: protocol, state, local and remote address, process. Default: connections; `-l` listening; `-a` all |
 | `ip addr` / `ip link` / `ip route` / `ip neigh` | Addresses (with `lo`), links, routes, neighbours, as on Linux. Root: `ip addr add|del 10.0.2.99/24`, `ip route add|del 192.0.2.0/24 via 10.0.2.2`, `ip route add default via …` (until `net` starts again; `/etc/network` keeps settings) |
 | `hostname [name]` | The machine's name; root renames it (now, and in `/etc/hostname`). Other machines on the network can reach it as `<name>.local` (mDNS) |
 | `httpd [port] [dir]` | A small web server for the files of `dir` (default `/var/www`, which has an `index.html`) on `port` (default 80, root only below 1024). One line per request; Ctrl+C stops it |
+| `dig [@server] name [type]` | Asks a DNS server straight (not through the cache; the resolver's first server by default): A, AAAA, CNAME, MX, TXT, NS, SOA, PTR, SRV, ANY. Prints the status (`NOERROR`, `NXDOMAIN`), the answer and authority records, the time and the server |
+| `traceroute [-4] [-6] [-I] [-m hops] host` | The routers on the way: probes with hop limits 1, 2, … (UDP from port 33434; `-I`: ICMP echo), three a hop with their round trips, `*` when nothing answers, `!H` when unreachable. QEMU's NAT does not count hops (the destination answers at hop 1); VirtualBox's does, so the real routers show |
+| `capture [-c N] [-t seconds] [-w file.pcap] [tcp\|udp\|icmp\|arp] [host addr] [port n]` | Root: the packets in and out of the card that match (filters joined with `and`), one line each, or into a pcap file for `tcpdump -r` or Wireshark (send it to the Mac with `nc`). Ctrl+C, `-c` or `-t` stops |
+| `netperf -s [-u] [-p port]`, `netperf -c host [-u] [-p port] [-t seconds] [-b Mbit/s]` | Network speed: `-s` serves (port 5001), `-c` measures for `-t` seconds (10). TCP: Mbit/s on both sides; UDP (`-u`, at `-b` Mbit/s, 10): Mbit/s, datagrams lost, jitter. Its own protocol, not iperf3's |
 
 Examples:
 
@@ -23,6 +27,11 @@ Examples:
 /root> httpd 80
 /root> nc 10.0.2.2 9000          # with `nc -l 9000` running on the Mac
 /root> ss -a
+/root> dig example.com MX
+/root> traceroute -I 8.8.8.8
+/root> capture -c 10 -w /root/a.pcap tcp     # then: nc 10.0.2.2 9000 < /root/a.pcap
+/root> fetch -d 'name=seos' http://10.0.2.2:8000/form
+/root> fetch -C - -o big.iso http://example.com/big.iso
 ```
 
 `127.0.0.1`, `::1` and `localhost` are this machine (loopback), as are its own addresses.

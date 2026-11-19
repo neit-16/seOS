@@ -952,18 +952,79 @@ fn host_server() -> Result {
                     let _ = conn.write_all(&pem);
                     return;
                 }
-                let n: usize = head
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|p| p.strip_prefix("/bytes/"))
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let method = head.split_whitespace().next().unwrap_or("");
+                // the method, the X-Test header and the body, echoed back.
+                if path == "/echo" {
+                    let len: usize = http_header(&head, "content-length")
+                        .and_then(|l| l.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len.min(1 << 20)];
+                    let _ = conn.read_exact(&mut body);
+                    let text = format!(
+                        "{method} {path} x-test={} {}",
+                        http_header(&head, "x-test").unwrap_or("-"),
+                        String::from_utf8_lossy(&body)
+                    );
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    return;
+                }
+                // /redirect/N sends to /redirect/N-1, then /redirect/0 to /bytes/10: N+1 redirects.
+                if let Some(n) = path
+                    .strip_prefix("/redirect/")
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    let to = if n == 0 {
+                        "/bytes/10".to_string()
+                    } else {
+                        format!("/redirect/{}", n - 1)
+                    };
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
+                let n: usize = path
+                    .strip_prefix("/bytes/")
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(0);
-                let _ = write!(
-                    conn,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
-                );
+                // `Range: bytes=K-` (fetch -C -).
+                let from: Option<usize> = http_header(&head, "range")
+                    .and_then(|r| r.strip_prefix("bytes="))
+                    .and_then(|r| r.strip_suffix('-'))
+                    .and_then(|k| k.parse().ok());
+                let left = match from {
+                    Some(k) if k >= n => {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{n}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    Some(k) => {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {k}-{}/{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            n - 1,
+                            n - k
+                        );
+                        n - k
+                    }
+                    None => {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+                        );
+                        n
+                    }
+                };
                 let block = vec![b'x'; 64 << 10];
-                let mut left = n;
+                let mut left = if method == "HEAD" { 0 } else { left };
                 while left > 0 {
                     let k = left.min(block.len());
                     if conn.write_all(&block[..k]).is_err() {
@@ -989,8 +1050,308 @@ fn host_server() -> Result {
             let _ = write!(conn, "hello-from-host: {}", got.trim());
         }
     });
+    diag_servers()?;
     let _ = STARTED.set(());
     Ok(())
+}
+
+/// A header's value in an HTTP request head.
+fn http_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// how many requests the test proxy has served.
+static PROXY_USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// the guest's capture file, sent with `nc`.
+fn pcap_file() -> PathBuf {
+    log_dir().join("capture.pcap")
+}
+
+/// the earlier host side: an HTTP proxy (18082: `CONNECT` and absolute URLs; the guest's
+/// 10.0.2.2 is this host's 127.0.0.1), the netperf reference server (TCP and UDP 15001), and a
+/// sink that keeps what `nc` sends to 18091 (the capture file).
+fn diag_servers() -> Result {
+    use std::io::{Read, Write};
+    let bind = |port: u16| {
+        std::net::TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("test server on port {port}: {e}"))
+    };
+    let proxy = bind(18082)?;
+    std::thread::spawn(move || {
+        for mut conn in proxy.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let mut words = head.split_whitespace();
+                let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let (authority, rest) = if method == "CONNECT" {
+                    (target, String::new())
+                } else {
+                    let Some(url) = target.strip_prefix("http://") else {
+                        let _ = conn.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                        return;
+                    };
+                    let (a, path) = url.split_at(url.find('/').unwrap_or(url.len()));
+                    // The request as a server wants it: the path only.
+                    (
+                        a,
+                        head.replacen(target, if path.is_empty() { "/" } else { path }, 1),
+                    )
+                };
+                let authority = authority.replace("10.0.2.2", "127.0.0.1");
+                let Ok(mut up) = std::net::TcpStream::connect(&authority) else {
+                    let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    return;
+                };
+                PROXY_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if method == "CONNECT" {
+                    let _ = conn.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                } else {
+                    let _ = up.write_all(rest.as_bytes());
+                }
+                let _ = conn.set_read_timeout(None);
+                let (mut a, mut b) = (conn.try_clone().unwrap(), up.try_clone().unwrap());
+                let t = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut a, &mut b);
+                    let _ = b.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut up, &mut conn);
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+                let _ = t.join();
+            });
+        }
+    });
+    // netperf over TCP: the header line, data until the end, then the result.
+    let tcp = bind(15001)?;
+    std::thread::spawn(move || {
+        for mut conn in tcp.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+                let mut buf = vec![0u8; 64 << 10];
+                let (mut got, mut start, mut header) = (0usize, Instant::now(), true);
+                while let Ok(n) = conn.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if header {
+                        header = false;
+                        start = Instant::now();
+                        got += n - buf[..n]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map_or(n, |i| i + 1);
+                    } else {
+                        got += n;
+                    }
+                }
+                let us = start.elapsed().as_micros();
+                let _ = writeln!(conn, "RESULT {got} {us}");
+            });
+        }
+    });
+    // netperf over UDP: count, track the highest sequence number and the jitter (RFC 3550);
+    // the end marker gets got, lost, jitter (µs) back.
+    let udp = std::net::UdpSocket::bind("127.0.0.1:15001")
+        .map_err(|e| format!("test server on UDP port 15001: {e}"))?;
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let (mut got, mut top, mut jitter, mut last) = (0u64, 0u64, 0i64, None::<i64>);
+        let epoch = Instant::now();
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            if n < 12 {
+                continue;
+            }
+            let seq = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            if seq == u32::MAX {
+                let mut r = Vec::new();
+                for v in [got, top.saturating_sub(got), jitter as u64] {
+                    r.extend_from_slice(&v.to_le_bytes());
+                }
+                let _ = udp.send_to(&r, from);
+                (got, top, jitter, last) = (0, 0, 0, None);
+                continue;
+            }
+            // The clocks differ; only the change in transit time counts.
+            let sent = u64::from_le_bytes(buf[4..12].try_into().unwrap()) as i64;
+            let transit = epoch.elapsed().as_micros() as i64 - sent;
+            if let Some(prev) = last {
+                jitter += ((transit - prev).abs() - jitter) / 16;
+            }
+            last = Some(transit);
+            got += 1;
+            top = top.max(seq as u64 + 1);
+        }
+    });
+    let sink = bind(18091)?;
+    std::thread::spawn(move || {
+        for mut conn in sink.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut got = Vec::new();
+            let _ = conn.read_to_end(&mut got);
+            // The run's log directory is made when its first log is written: maybe not yet.
+            let saved = fs::create_dir_all(log_dir()).and_then(|()| fs::write(pcap_file(), &got));
+            let _ = match saved {
+                Ok(()) => write!(conn, "pcap-saved {} bytes", got.len()),
+                Err(e) => write!(conn, "pcap-not-saved: {e}"),
+            };
+        }
+    });
+    Ok(())
+}
+
+/// TCP connections from the host to the guest's port 80 (through 8080), for
+/// `capture` to see; nothing need listen there.
+fn host_poke() -> Result {
+    std::thread::sleep(Duration::from_millis(1500));
+    for _ in 0..3 {
+        if let Ok(s) = std::net::TcpStream::connect("127.0.0.1:8080") {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = std::io::Read::read(&mut &s, &mut [0u8; 16]);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// the capture file from the guest, read by the host's `tcpdump`.
+fn check_pcap() -> Result {
+    let out = Command::new("tcpdump")
+        .args(["-n", "-r"])
+        .arg(pcap_file())
+        .output()
+        .map_err(|e| format!("tcpdump: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let packets = text.lines().filter(|l| l.contains(".80")).count();
+    println!(
+        "tcpdump -r: {} packets, {packets} on port 80",
+        text.lines().count()
+    );
+    if out.status.success() && packets > 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "tcpdump -r {}: {}{}",
+            pcap_file().display(),
+            text,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+/// the host measures the guest's `netperf -s -p 80` (through 8080).
+fn netperf_from_host() -> Result {
+    use std::io::{Read, Write};
+    std::thread::sleep(Duration::from_secs(1));
+    let mut s =
+        std::net::TcpStream::connect("127.0.0.1:8080").map_err(|e| format!("port 8080: {e}"))?;
+    s.write_all(b"NETPERF tcp 1\n").map_err(|e| e.to_string())?;
+    let block = vec![0u8; 64 << 10];
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        s.write_all(&block).map_err(|e| e.to_string())?;
+    }
+    s.shutdown(std::net::Shutdown::Write)
+        .map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    println!("netperf from the host: {}", reply.trim());
+    if reply.starts_with("RESULT ") {
+        Ok(())
+    } else {
+        Err(format!("netperf -s answered {reply:?}"))
+    }
+}
+
+/// dig, traceroute, capture (its file read by the host's tcpdump),
+/// netperf both ways, and fetch's POST, headers, HEAD, resume, redirects and proxy.
+fn diag_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send("dig example.com\r"),
+        Step::Expect("status: NOERROR"),
+        Step::Expect("ANSWER SECTION"),
+        // QEMU: 10.0.2.3; VirtualBox: the host's own server.
+        Step::Expect(";; SERVER: "),
+        Step::Expect("#53"),
+        Step::Send("dig example.com MX\r"),
+        Step::Expect("IN\tMX\t"),
+        Step::Send("dig no-such-name.invalid\r"),
+        Step::Expect("status: NXDOMAIN"),
+        Step::Send("traceroute -m 3 127.0.0.1\r"),
+        Step::Expect(" 1  127.0.0.1  "),
+        Step::Expect("> "),
+        // QEMU's NAT answers for 8.8.8.8 at hop 1; VirtualBox's shows the real routers.
+        Step::Send("traceroute -I -m 2 8.8.8.8\r"),
+        Step::Expect("traceroute to 8.8.8.8"),
+        Step::Expect(" 1  "),
+        Step::Expect(" ms"),
+        Step::Expect("> "),
+        // Frames the host sends to port 80, as one line each, then into a file for tcpdump.
+        Step::Send("capture -c 2 -t 6 tcp port 80\r"),
+        Step::Do(&host_poke),
+        Step::Expect(".80 [S]"),
+        Step::Expect("capture: 2 packets"),
+        Step::Send("capture -t 5 -w /root/a.pcap tcp port 80\r"),
+        Step::Do(&host_poke),
+        Step::Expect("capture: "),
+        Step::Send("nc 10.0.2.2 18091 < /root/a.pcap\r"),
+        Step::Expect("pcap-saved "),
+        Step::Expect(" bytes"),
+        Step::Do(&check_pcap),
+        Step::Send("netperf -c 10.0.2.2 -p 15001 -t 2\r"),
+        Step::Expect("netperf: the server received"),
+        Step::Send("netperf -c 10.0.2.2 -u -p 15001 -t 2 -b 5\r"),
+        Step::Expect("netperf: the server received"),
+        Step::Expect("jitter"),
+        Step::Send("netperf -s -p 80\r"),
+        Step::Expect("TCP server on port 80"),
+        Step::Do(&netperf_from_host),
+        Step::Expect(" bytes in "),
+        Step::Send("\x03"),
+        Step::Expect("> "),
+        Step::Send("fetch -d hello http://10.0.2.2:18081/echo\r"),
+        Step::Expect("POST /echo x-test=- hello"),
+        Step::Send(
+            "echo filedata > /root/d; fetch -X PUT -H 'X-Test: yes' -d @/root/d http://10.0.2.2:18081/echo\r",
+        ),
+        Step::Expect("PUT /echo x-test=yes filedata"),
+        Step::Send("fetch -I http://10.0.2.2:18081/bytes/100\r"),
+        Step::Expect("Content-Length: 100"),
+        Step::Send(
+            "fetch -o /root/r http://10.0.2.2:18081/bytes/400; fetch -C - -o /root/r http://10.0.2.2:18081/bytes/1000; ls -l /root | grep ' r'\r",
+        ),
+        Step::Expect("206 Partial Content (600 bytes)"),
+        Step::Expect("     1000  2"),
+        Step::Send("fetch -C - -o /root/r http://10.0.2.2:18081/bytes/1000\r"),
+        Step::Expect("already complete"),
+        Step::Send("fetch -o /root/rd http://10.0.2.2:18081/redirect/19\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK (10 bytes)"),
+        Step::Send("fetch -o /root/rd http://10.0.2.2:18081/redirect/20\r"),
+        Step::Expect("more than 20 redirects"),
+        // Through the proxy: the guest's 127.0.0.1 has no server on 18081, the host's has.
+        Step::Send("export http_proxy=10.0.2.2:18082 https_proxy=10.0.2.2:18082\r"),
+        Step::Send("fetch -v http://127.0.0.1:18081/bytes/50 > /root/p\r"),
+        Step::Expect("via proxy 10.0.2.2:18082"),
+        Step::Expect("fetch: HTTP/1.1 200 OK (50 bytes)"),
+        Step::Send("fetch --cacert /tmp/ca.pem https://10.0.2.2:18443/bytes/70 > /root/p\r"),
+        Step::Expect("fetch: HTTP/1.1 200 OK (70 bytes)"),
+        Step::Do(
+            &|| match PROXY_USED.load(std::sync::atomic::Ordering::Relaxed) {
+                n if n >= 2 => Ok(()),
+                n => Err(format!("the test proxy served {n} requests, not 2")),
+            },
+        ),
+        Step::Send("export http_proxy= https_proxy=\r"),
+        Step::Expect("> "),
+    ]
 }
 
 /// the host connects to the guest's `nc -l 80` through port 8080, sends a line and
@@ -2206,6 +2567,8 @@ fn demo_steps<'a>(
         Step::Expect("<title>Example Domain</title>"),
         // the clock from SNTP, and HTTPS.
         Step::Send("HTTPS_STEPS"),
+        // diagnostics and fetch like curl.
+        Step::Send("DIAG_STEPS"),
         // poll, loopback, the socket API (nettest), and nc both ways with the host.
         Step::Send("nettest\r"),
         Step::Expect("LISTEN"),
@@ -2272,6 +2635,11 @@ fn demo_steps<'a>(
         .position(|s| matches!(s, Step::Send("HTTPS_STEPS")))
         .unwrap();
     steps.splice(at..=at, https_steps());
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("DIAG_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, diag_steps());
     let at = steps
         .iter()
         .position(|s| matches!(s, Step::Send("IPV6_STEPS")))

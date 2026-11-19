@@ -158,6 +158,18 @@ impl TlsStream {
         extra_roots: &[CertificateDer<'static>],
         timeout: Option<Duration>,
     ) -> Result<TlsStream> {
+        let tcp = TcpStream::connect_host(host, port, timeout)?;
+        tcp.set_read_timeout(Some(timeout.unwrap_or(Duration::from_secs(30))))?;
+        TlsStream::over(tcp, host, extra_roots)
+    }
+
+    /// The handshake over a connection already made (to `host`, or a tunnel to it through a
+    /// proxy: `CONNECT`).
+    pub fn over(
+        tcp: TcpStream,
+        host: &str,
+        extra_roots: &[CertificateDer<'static>],
+    ) -> Result<TlsStream> {
         let name = ServerName::try_from(host)
             .map_err(|_| Error::Tls(rustls::Error::General("bad host name".into())))?
             .to_owned();
@@ -173,8 +185,6 @@ impl TlsStream {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let conn = UnbufferedClientConnection::new(Arc::new(config), name)?;
-        let tcp = TcpStream::connect_host(host, port, timeout)?;
-        tcp.set_read_timeout(Some(timeout.unwrap_or(Duration::from_secs(30))))?;
         let mut stream = TlsStream {
             conn,
             tcp,

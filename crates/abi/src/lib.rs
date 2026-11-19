@@ -495,6 +495,26 @@ pub mod net {
     pub const HOSTNAME: u64 = 23;
     /// Root: the new host name at offset 0, `len` bytes.
     pub const SET_HOSTNAME: u64 = 24;
+    /// the resolver's servers, `SockAddr`s from offset 0; reply: how many (`dig`).
+    pub const DNS_SERVERS: u64 = 25;
+    /// `traceroute`: a `SockAddr` at offset 0 (the destination; `port` 0 for ICMP echo, else
+    /// the UDP port), `len` = hop limit. Reply when someone answers (or `TimedOut` after 3 s):
+    /// `kind << 48 | µs`; the answerer's `SockAddr` at offset 0. `kind`: `trace::*`.
+    pub const TRACE: u64 = 26;
+    /// Root (`capture`): a `CaptureFilter` at offset 0 starts capturing; `len` = 0 stops.
+    pub const CAPTURE: u64 = 27;
+    /// Root: waits (at most `offset` ms) for captured frames; reply: bytes of pcap records
+    /// (header, then the frame) from offset 0, as many as fit; 0 after the time.
+    pub const CAPTURE_READ: u64 = 28;
+
+    pub mod trace {
+        /// A router on the way (ICMP time exceeded).
+        pub const HOP: u64 = 1;
+        /// The destination (port unreachable or echo reply).
+        pub const REACHED: u64 = 2;
+        /// Someone said it cannot be reached (another unreachable).
+        pub const UNREACHABLE: u64 = 3;
+    }
     /// Where `SEND_TO` and `RECV_FROM` data starts in the session region.
     pub const DATA: usize = core::mem::size_of::<super::SockAddr>();
 
@@ -605,6 +625,26 @@ pub struct NeighInfo {
     pub addr: [u8; 16],
     /// Seconds since it was last heard.
     pub age: u32,
+}
+
+/// `net::CAPTURE`'s filter: every field set must match (`0`: any).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureFilter {
+    /// `capture::*`.
+    pub proto: u8,
+    pub _pad: [u8; 3],
+    pub port: u16,
+    pub _pad2: u16,
+    /// Source or destination (`family` 0: any).
+    pub host: SockAddr,
+}
+
+pub mod capture {
+    pub const TCP: u8 = 1;
+    pub const UDP: u8 = 2;
+    pub const ICMP: u8 = 3;
+    pub const ARP: u8 = 4;
 }
 
 pub mod sock {
