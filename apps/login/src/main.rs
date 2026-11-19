@@ -15,11 +15,12 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
+use accounts::{Account, argon, audit, hex, load, verify};
 use libos::{Command, eprintln, print, println};
 
 libos::entry!(main);
 
-const USERS: &str = "/etc/users";
+use accounts::USERS;
 const NAMES: &str = "/etc/names";
 const GROUPS: &str = "/etc/groups";
 /// Argon2id cost: 8 MiB of memory and 3 passes (about 0.2 s here; the plan's limits are
@@ -28,36 +29,6 @@ const M_COST_KIB: u32 = 8192;
 const T_COST: u32 = 3;
 const LOCK_AFTER: u32 = 5;
 const LOCK_FOR: Duration = Duration::from_secs(30);
-
-#[derive(Clone)]
-struct Account {
-    name: String,
-    uid: u32,
-    gid: u32,
-    home: String,
-    hash: String,
-    /// `change`: a new password must be chosen at the next login.
-    flags: String,
-}
-
-fn load() -> Vec<Account> {
-    libos::fs::read_to_string(USERS)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            Some(Account {
-                name: f.first()?.to_string(),
-                uid: f.get(1)?.parse().ok()?,
-                gid: f.get(2)?.parse().ok()?,
-                home: f.get(3)?.to_string(),
-                hash: f.get(4)?.to_string(),
-                flags: f.get(5).unwrap_or(&"-").to_string(),
-            })
-        })
-        .collect()
-}
 
 /// Writes all accounts: `/etc/users` (mode 600) and `/etc/names`, each through a temporary file
 /// renamed over the old one, so a crash leaves either the old or the new file.
@@ -95,26 +66,6 @@ fn replace(path: &str, data: &[u8], perm: u16) -> libos::Result<()> {
     libos::fs::rename(&tmp, path)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| alloc::format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-fn argon(m: u32, t: u32, password: &str, salt: &[u8]) -> Option<[u8; 32]> {
-    let params = argon2::Params::new(m, t, 1, Some(32)).ok()?;
-    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut out = [0u8; 32];
-    a.hash_password_into(password.as_bytes(), salt, &mut out)
-        .ok()?;
-    Some(out)
-}
-
 /// `argon2id$m=8192,t=3$<salt hex>$<hash hex>` with a fresh random salt.
 fn hash(password: &str) -> Option<String> {
     let mut salt = [0u8; 16];
@@ -125,31 +76,6 @@ fn hash(password: &str) -> Option<String> {
         hex(&salt),
         hex(&out)
     ))
-}
-
-/// Checks `password` against a stored hash, in constant time for the comparison.
-fn verify(stored: &str, password: &str) -> bool {
-    let parts: Vec<&str> = stored.split('$').collect();
-    let [algo, params, salt, want] = parts[..] else {
-        return false;
-    };
-    if algo != "argon2id" {
-        return false;
-    }
-    let get = |key: &str| {
-        params
-            .split(',')
-            .find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
-            .and_then(|v| v.parse::<u32>().ok())
-    };
-    let (Some(m), Some(t), Some(salt), Some(want)) = (get("m"), get("t"), unhex(salt), unhex(want))
-    else {
-        return false;
-    };
-    let Some(got) = argon(m, t, password, &salt) else {
-        return false;
-    };
-    want.len() == got.len() && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 /// The login screen asks the questions: set by `login` when there is a screen;
@@ -282,17 +208,6 @@ fn main(args: libos::Args) -> i64 {
 /// The login screen: forever, as the console's leader (`init` restarts it if it ends).
 /// A line in the system log, if the log exists: `fs` creates it with the right owner
 /// and mode, so a missing one is not created here.
-fn audit(what: core::fmt::Arguments) {
-    const LOG: &str = "/var/log/system.log";
-    if libos::fs::metadata(LOG).is_ok()
-        && let Ok(mut f) = libos::fs::File::append(LOG)
-    {
-        let ms = libos::now().as_millis();
-        let line = alloc::format!("[{:>6}.{:03}] NOTICE {what}\n", ms / 1000, ms % 1000);
-        let _ = f.write_all(line.as_bytes());
-    }
-}
-
 /// The screen size from `/etc/ui` (`width = …`, `height = …`). Without the file or a
 /// screen, nothing changes; the same size again costs nothing.
 fn screen_mode() {

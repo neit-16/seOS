@@ -92,7 +92,11 @@ impl App for SysInfo {
         let up = libos::now().as_secs();
         let mem = libos::sys::meminfo().unwrap_or_default();
         let used = mem.total.saturating_sub(mem.free);
-        label(c, parts[0], "seOS 0.1 · seL4 · aarch64");
+        label(
+            c,
+            parts[0],
+            concat!("seOS ", env!("CARGO_PKG_VERSION"), " · seL4 · aarch64"),
+        );
         label(
             c,
             parts[1],

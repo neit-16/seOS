@@ -81,3 +81,6 @@ VirtualBox's *Machine → ACPI Shutdown* (on ARM VMs, a power button wired to a 
 - A program that crashes is removed (`init` prints the fault) and the shell carries on.
 - If the shell itself ends or crashes, the login screen comes back.
 - If a system service crashes, it starts again on its own (`services.md`).
+
+`shell -c 'command line'` runs one line and exits with its status (`sshd` uses it for `ssh host cmd`).
+

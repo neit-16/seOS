@@ -66,6 +66,28 @@ mac$ curl --cacert httpd.pem https://localhost:8443/
 
 Delete both files and restart `httpd` (`kill httpd`: `svcd` starts it again) to make a new certificate, for example after renaming the machine.
 
+## SSH
+
+`sshd` runs at boot as a daemon (`/etc/services`). It listens on port 22; the firewall allows it by default.
+- **QEMU** (`cargo xtask run`): the host's port 2222 is the guest's 22.
+- **VirtualBox:** the port forward is named `ssh`, also host port 2222.
+
+```
+mac$ ssh -p 2222 root@localhost                 # a shell on seOS
+mac$ ssh -p 2222 root@localhost 'ls /bin | wc -l'
+```
+
+- **Passwords:** the same as at the login screen. An account that must still choose a new password does that at the console first.
+- **Keys** (ed25519): put your public key line (`ssh-ed25519 AAAA… you@mac`) in `~/.ssh/authorized_keys` on seOS:
+  ```
+  /root> mkdir /root/.ssh
+  /root> echo 'ssh-ed25519 AAAA… you@mac' > /root/.ssh/authorized_keys
+  ```
+- **The host key:** made at the first start. Its public line is in `/etc/ssh/ssh_host_ed25519_key.pub`, and it is printed in `/var/log/sshd.log`. Compare it with what your client shows the first time.
+- **Failed logins:** three wrong passwords end the connection. Every attempt is in the system log (`logs | grep sshd:`).
+- **Sessions:** every session gets a terminal: Ctrl+C, `edit` and the shell's line editing work. `ssh host cmd` returns the command's exit status.
+- **Not yet:** copying files (`scp`, `sftp`:), port forwarding, the `ssh` client on seOS.
+
 ## The firewall
 
 New connections from outside are blocked, except to the ports `/etc/firewall` allows. These are open by default:

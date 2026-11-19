@@ -919,7 +919,7 @@ impl Fs {
                     .map_err(to_status)
             }
             api::STATFS => {
-                let (total, free) = self.disk.as_ref().map_or((0, 0), |d| d.statfs());
+                let (total, free) = self.disk.as_ref().map_or((0, 0), Vfs::statfs);
                 put(shm, 0, &abi::FsStat { total, free });
                 Ok(0)
             }

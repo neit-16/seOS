@@ -570,6 +570,10 @@ impl Processes {
         if fw_cfg.is_some() {
             strings.push("fw-cfg");
         }
+        // Latency and redraw METRIC lines: test builds only (not on a user's console).
+        if cfg!(feature = "selftest") {
+            strings.push("metrics");
+        }
         let irq = self.ui_irq;
         let uart = crate::console::uart_frame();
         if uart == 0 {

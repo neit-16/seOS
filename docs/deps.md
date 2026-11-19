@@ -18,9 +18,21 @@ Every third-party dependency is declared **once** in `[workspace.dependencies]` 
 | `rustls` | TLS 1.3/1.2 client for programs (ADR-29). No default features: `ring` and `tls12`; `no_std`, unbuffered API | in `/bin/fetch` only (with the three below: about 750 KB) | Apache-2.0/ISC/MIT |
 | `ring` | rustls's cryptography (ADR-29). Named for its feature `less-safe-getrandom-custom-or-rdrand`, which targets without an OS need; its aarch64 assembly is linked by `crates/tls/build.rs` | about 290 KB of `/bin/fetch` | Apache-2.0 AND ISC |
 | `getrandom` | ring's source of random bytes: the `custom` hook, which `crates/tls` points at `devices` (`libos::random`) | very small | MIT/Apache-2.0 |
+| `sunset` | SSH server for `sshd`: IO-less, `no_std`; its cryptography is RustCrypto (x25519, ed25519, chacha20-poly1305, AES-GCM, SHA-2), not `ring` | in `/bin/sshd` only | 0BSD |
+| `ed25519-dalek` | The SSH host key kept as its 32-byte seed in `/etc/ssh/ssh_host_ed25519_key` (sunset's key type) | in `/bin/sshd` only | BSD-3-Clause |
+| `getrandom04` | getrandom 0.4, which sunset's RustCrypto uses: its `custom` backend (`--cfg getrandom_backend="custom"`), pointed at `devices` by `sshd` | very small | MIT/Apache-2.0 |
 | `webpki-roots` | Mozilla's list of trusted CAs (CCADB), compiled into programs that use TLS | about 70 KB of `/bin/fetch` | CDLA-Permissive-2.0 |
 | `rand_chacha` | ChaCha20 generator behind `devices::RANDOM`, keyed from the entropy pool and re-keyed after every request. No default features | small, `devices` only | MIT/Apache-2.0 |
 
 Both rust-sel4 crates come from `github.com/seL4/rust-sel4`, tag `v6.0.0`, which targets seL4 17.0.0.
 
 Our own crates (declared with `path =`, such as `resource`) do not count toward the budget.
+
+## Patched dependencies
+
+The project uses dependencies as published. An exception is made only for a bug that breaks a feature, with the patch kept small, listed here and offered upstream (posting it needs the maintainer's approval: an outward action). It is dropped once upstream has the fix.
+
+| Crate | Where | Patch | Why |
+|---|---|---|---|
+| `sunset` 0.6.0 | `vendor/sunset`, through `[patch.crates-io]` | <br>• `Channel::handle_eof` no longer answers the peer's EOF with an EOF of its own. <br>• New `Runner::finish_session(chan, status)`: exit-status, EOF and CLOSE from the server | <br>• An EOF ends only the sender's direction (RFC 4254, 5.3). Answering it at once made OpenSSH drop a command's output when the client's stdin was empty (`ssh host cmd < /dev/null`, scripts). <br>• sunset 0.6 had no way for a server to end a session, so `ssh host cmd` never got the command's exit code |
+

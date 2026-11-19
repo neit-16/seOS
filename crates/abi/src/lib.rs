@@ -796,6 +796,24 @@ pub mod ui {
     /// On stdin: the clipboard's length.
     pub const CLIPBOARD_LEN: u64 = 14;
     pub const CLIPBOARD_MAX: usize = 64 << 10;
+    /// On stdin (ADR-33): a pseudo-terminal. `offset` = the uid its programs run
+    /// as (only root may give another uid than its own). Reply: its terminal, for
+    /// `SpawnHeader::tty`. The caller holds its master side: it writes what is typed
+    /// (`PTY_WRITE`, through the line discipline, Ctrl+C included) and reads what programs
+    /// print (`PTY_READ`). It closes with `PTY_CLOSE` or when the caller ends.
+    pub const PTY_OPEN: u64 = 15;
+    /// `offset` = terminal; the `len` bytes at the start of the session region are typed.
+    /// Reply: how many.
+    pub const PTY_WRITE: u64 = 16;
+    /// `offset` = terminal, `len` = room: what programs printed, at the start of the session
+    /// region. Reply: how many (`WouldBlock` if nothing yet).
+    pub const PTY_READ: u64 = 17;
+    /// `offset` = terminal, `len` = events (`poll::READ`): like `poll::ARM` for the master.
+    pub const PTY_ARM: u64 = 18;
+    /// `offset` = terminal.
+    pub const PTY_CLOSE: u64 = 19;
+    /// A pseudo-terminal's output kept for its master, at most (older bytes are dropped).
+    pub const PTY_BUFFER: usize = 256 << 10;
     /// Smallest screen `MODE` accepts.
     pub const MIN_WIDTH: u32 = 640;
     pub const MIN_HEIGHT: u32 = 480;

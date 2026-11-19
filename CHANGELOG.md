@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased — firewall, HTTPS server, daemons
+## Unreleased — pseudo-terminals and `sshd`
+
+- `sshd` (ADR-33) is a daemon on port 22, using `sunset` with RustCrypto.
+  - Logins by password (Argon2id) or by ed25519 key (`~/.ssh/authorized_keys`).
+  - Every session gets a pseudo-terminal: Ctrl+C, `edit`, line editing.
+  - `ssh host cmd` gets the command's exit status.
+  - 3 failed tries end the connection; attempts are in the system log.
+  - Host key in `/etc/ssh`.
+  - QEMU and VirtualBox forward host port 2222.
+- Pseudo-terminals in `ui` (`PTY_*`), `libos::pty`, and `poll` on a master.
+- `shell -c 'line'`.
+- `sunset` is patched (`vendor/sunset`, `docs/deps.md`): it dropped a command's output after the client's EOF, and could not send an exit status.
+- Crate `accounts`, shared by `login` and `sshd`.
+- `cargo xtask fuzz-ssh <secs>`, and `cargo xtask run --platform vbox --selftest`.
+- Fixed:
+  - VirtualBox showed `link down` (its link status is valid only once the card is set up);
+  - `df` printed the number of 4 KiB blocks as KiB;
+  - latency METRIC lines appeared on the console of normal builds;
+  - System Info's version said "earlier";
+  - `sshd` kept running after `net` restarted, with a dead listener.
+- Budgets: 32 dependencies; no limit on lines of code.
+
+## firewall, HTTPS server, daemons
 
 - The firewall (ADR-32):
   - `/etc/firewall` has defaults per direction and `allow|deny = in|out proto [port] [from|to net] [uid]` rules;

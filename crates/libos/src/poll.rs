@@ -19,6 +19,8 @@ pub enum Source {
     Fs(u64),
     /// A socket (`net::TcpStream::source`, ...).
     Net(u64),
+    /// A pseudo-terminal's master (`pty::Pty::source`): readable when its programs printed.
+    Pty(u32),
 }
 
 /// One entry of [`poll`]: what to wait for, and what is ready once it returns.
@@ -50,6 +52,7 @@ fn arm(source: Source, events: u64) -> Result<u64> {
     match source {
         Source::Net(h) => crate::net::arm(h, events),
         Source::Fs(h) => crate::fs::arm(h, events),
+        Source::Pty(t) => crate::pty::arm(t, events),
         Source::Stdin => match stdio::fd(0) {
             Fd::Fs(h) => crate::fs::arm(h, events),
             Fd::Console if stdio::pending() => Ok(READ),

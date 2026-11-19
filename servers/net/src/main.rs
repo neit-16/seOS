@@ -2714,6 +2714,9 @@ fn setup() -> Box<Net> {
             let mut nic = Nic::new(card, mac);
             nic.device_cfg = device_cfg;
             nic.fw.borrow_mut().config = fw;
+            // The status read before the driver set the card up may not be valid yet:
+            // VirtualBox's reads 0 until then (link down at boot, up after a restart of net).
+            let link = nic.link_up().map_or(link, u8::from);
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);

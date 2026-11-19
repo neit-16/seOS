@@ -56,6 +56,22 @@ fn flush(out: &mut Vec<u8>) {
 
 fn main(args: libos::Args) -> i64 {
     let metrics = args.iter().any(|a| a == "--metrics");
+    // `shell -c 'line'` (`ssh host cmd`): runs the line, exits with its status.
+    let argv: Vec<&str> = args.iter().collect();
+    if let Some(i) = argv.iter().position(|&a| a == "-c") {
+        let line = argv[i + 1..].join(" ");
+        let env: Vec<(String, String)> = libos::vars()
+            .map(|(k, v)| (String::from(k), String::from(v)))
+            .collect();
+        let mut shell = Shell {
+            editor: Editor::new("> ", 1024, 100),
+            status: 0,
+            env,
+            metrics: false,
+        };
+        shell.run(&line);
+        return shell.status;
+    }
     if libos::set_raw(true).is_err() {
         eprintln!("shell: no console");
         return 1;

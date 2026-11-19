@@ -87,3 +87,18 @@ Control codes on stdin:
 - otherwise the console.
 
 Alt+Tab, Alt+F4 and Alt+M (the menu) are the desktop's. `ui` tells `init` which program's window has the focus (`init::FOCUS`).
+
+## Pseudo-terminals (ADR-33)
+
+Controls on stdin:
+
+| Code | Arguments | Reply |
+|---|---|---|
+| `PTY_OPEN` 15 | `offset` = the uid its programs run as (root may name any) | its terminal number, for `SpawnHeader::tty` |
+| `PTY_WRITE` 16 | `offset` = terminal; the `len` bytes at the start of the session region | how many were typed (line discipline, Ctrl+C included) |
+| `PTY_READ` 17 | `offset` = terminal, `len` = room | how many bytes programs printed, at the start of the session region; `WouldBlock` if none |
+| `PTY_ARM` 18 | `offset` = terminal, `len` = events | `poll::READ` if output waits; else the caller's `CAP_READY` is signalled when some does |
+| `PTY_CLOSE` 19 | `offset` = terminal | 0. Its programs' reads and writes fail with `Closed` |
+
+Only the process that opened a pseudo-terminal may use its master (`BadHandle` otherwise). It closes when that process ends. Output waiting for the master is capped at `PTY_BUFFER` (256 KiB); older bytes are dropped.
+

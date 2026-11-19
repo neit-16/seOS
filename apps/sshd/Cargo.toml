@@ -1,0 +1,12 @@
+[package]
+name = "sshd"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+abi.workspace = true
+accounts.workspace = true
+libos.workspace = true
+sunset.workspace = true
+ed25519-dalek.workspace = true
+getrandom04.workspace = true

@@ -13,6 +13,7 @@ mod heap;
 pub mod net;
 pub mod poll;
 mod process;
+pub mod pty;
 pub mod stdio;
 pub mod sys;
 

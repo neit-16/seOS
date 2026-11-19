@@ -24,6 +24,7 @@ fn main(args: libos::Args) -> i64 {
         "netbench" => netbench(),
         "netcrash" => netcrash(),
         "nettest" => nettest(),
+        "ptytest" => ptytest(),
         "fsbench" => fsbench(),
         "fscrash" => {
             // Test builds only: fs panics on purpose; init starts it again.
@@ -1016,5 +1017,65 @@ fn nettest() -> i64 {
             println!("nettest: FAIL: {e:?}");
             1
         }
+    }
+}
+
+/// a pseudo-terminal end to end. A shell on a new pty prints a line; its master
+/// reads it (through `poll`); a line typed into the master reaches a second shell's `cat`.
+fn ptytest() -> i64 {
+    use libos::pty::Pty;
+    use libos::{Command, PollFd, Stdio, poll};
+    let pty = match Pty::open(libos::ids().uid) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("ptytest: open: {e:?}");
+            return 1;
+        }
+    };
+    let child = Command::new("/bin/shell")
+        .arg("-c")
+        .arg("echo pty-hello")
+        .tty(pty.tty())
+        .stdin(Stdio::Console)
+        .stdout(Stdio::Console)
+        .stderr(Stdio::Console)
+        .spawn();
+    let pid = match child {
+        Ok(p) => p,
+        Err(e) => {
+            println!("ptytest: spawn: {e:?}");
+            return 1;
+        }
+    };
+    let code = libos::wait(pid);
+    let mut got = alloc::vec::Vec::new();
+    let mut buf = [0u8; 256];
+    for _ in 0..20 {
+        let mut fds = [PollFd::new(pty.source(), poll::READ)];
+        let _ = libos::poll(&mut fds, Some(core::time::Duration::from_millis(100)));
+        match pty.read(&mut buf) {
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(libos::Error::WouldBlock) => {}
+            Err(e) => {
+                println!("ptytest: read: {e:?}");
+                break;
+            }
+        }
+        if got.windows(9).any(|w| w == b"pty-hello") {
+            break;
+        }
+    }
+    let text = alloc::string::String::from_utf8_lossy(&got);
+    println!(
+        "ptytest: shell on tty {} ended {code:?}; master read {:?}",
+        pty.tty(),
+        text
+    );
+    if text.contains("pty-hello") {
+        println!("ptytest: PASS");
+        0
+    } else {
+        println!("ptytest: FAIL");
+        1
     }
 }

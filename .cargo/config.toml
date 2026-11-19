@@ -11,4 +11,5 @@ CFLAGS_aarch64_sel4 = "-ffreestanding -DRING_CORE_NOSTDLIBINC=1"
 rustflags = ["-Zunstable-options"]
 
 [target.aarch64-sel4]
-rustflags = ["-Zunstable-options"]
+# getrandom 0.4 (sunset): random bytes from the program's own hook (`devices`).
+rustflags = ["-Zunstable-options", "--cfg", 'getrandom_backend="custom"']

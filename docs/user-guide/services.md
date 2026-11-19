@@ -46,7 +46,7 @@ user = root          # a user from /etc/names
 restart = always     # always | never
 ```
 
-A daemon's output goes to `/var/log/<name>.log`. When it ends, `svcd` starts it again with the same delays as for a service (at once, 100 ms, 400 ms, 1.6 s, 3.2 s). The 5th end within a minute stops it, and `svcd` prints why on the console. `svc list` shows each daemon as `daemon` with its process (or `stopped`). `kill httpd` ends it, and `svcd` starts it again. Changes to `/etc/services` apply at the next boot.
+Two daemons are configured: `httpd --tls` (port 8443) and `sshd` (port 22). A daemon's output goes to `/var/log/<name>.log`. When it ends, `svcd` starts it again with the same delays as for a service (at once, 100 ms, 400 ms, 1.6 s, 3.2 s). The 5th end within a minute stops it, and `svcd` prints why on the console. `svc list` shows each daemon as `daemon` with its process (or `stopped`). `kill httpd` ends it, and `svcd` starts it again. Changes to `/etc/services` apply at the next boot.
 
 Daemons are ordinary programs: their memory counts as a program's, not a service's.
 

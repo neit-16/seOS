@@ -54,6 +54,18 @@ struct Tty {
     open: bool,
     /// A program that armed this stdin (`poll::ARM`, ADR-30) and waits for input.
     armed: Option<u64>,
+    /// A pseudo-terminal (ADR-33): what its programs printed, for its master
+    /// (the owner), instead of a window.
+    pty: Option<Pty>,
+}
+
+#[derive(Default)]
+struct Pty {
+    out: VecDeque<u8>,
+    /// The owner armed the master (`PTY_ARM`) and waits for output.
+    armed: bool,
+    /// Bytes dropped because the master did not read them in time.
+    dropped: u64,
 }
 
 impl Tty {
@@ -66,6 +78,7 @@ impl Tty {
             reader: None,
             open: true,
             armed: None,
+            pty: None,
         }
     }
 }
@@ -100,6 +113,8 @@ struct Ui {
     screen_t0: Option<u64>,
     /// Measurement lines printed so far, per kind (a few of each per boot).
     printed: Vec<(&'static str, u32)>,
+    /// Test builds: METRIC lines for latencies (`init` passes "metrics").
+    metrics: bool,
     /// The screen; `None`: serial console only.
     display: Option<Display>,
     /// Output bytes of an escape sequence the console's terminal is reading, held back from
@@ -173,6 +188,22 @@ impl Ui {
     /// One byte of output to terminal `tty`: the console goes to the UART and the screen's
     /// console; a Terminal window's to its cells.
     fn put(&mut self, tty: usize, b: u8) {
+        if let Some(Some(t)) = self.ttys.get_mut(tty)
+            && let Some(p) = t.pty.as_mut()
+        {
+            // shortcut: output beyond PTY_BUFFER drops the oldest bytes instead of making the
+            // writer wait; a master (sshd) that keeps up never sees it.
+            if p.out.len() >= abi::ui::PTY_BUFFER {
+                p.out.pop_front();
+                p.dropped += 1;
+            }
+            p.out.push_back(b);
+            if p.armed {
+                p.armed = false;
+                server::ready(t.owner as u64);
+            }
+            return;
+        }
         if tty != 0 {
             if let Some(d) = self.display.as_mut()
                 && let Some(w) = d.windows.iter_mut().find(|w| w.tty() == Some(tty))
@@ -249,6 +280,9 @@ impl Ui {
     }
 
     fn metric(&mut self, what: &'static str, t0: u64) {
+        if !self.metrics {
+            return;
+        }
         let n = match self.printed.iter_mut().find(|(w, _)| *w == what) {
             Some((_, n)) => n,
             None => {
@@ -729,6 +763,75 @@ impl Ui {
                 Reply::Now(Response::ok(0))
             }
             _ => Reply::Now(Response::err(Status::BadRequest)),
+        }
+    }
+
+    /// `ui::PTY_OPEN`: a terminal with no window; the caller is its master.
+    fn open_pty(&mut self, badge: u64, uid: u64) -> Response {
+        let (client, me) = (ipc::badge_client(badge) as usize, ipc::badge_uid(badge));
+        if uid != me && me != 0 {
+            return Response::err(Status::NotPermitted);
+        }
+        let Some(tty) = (1..abi::TTYS).find(|&t| self.ttys[t].is_none()) else {
+            return Response::err(Status::TooLarge);
+        };
+        let mut t = Tty::new(client, uid);
+        t.pty = Some(Pty::default());
+        self.ttys[tty] = Some(t);
+        Response::ok(tty as u64)
+    }
+
+    /// The master side of a pseudo-terminal: only its owner may use it.
+    fn pty_request(
+        &mut self,
+        ctx: &mut Ctx,
+        badge: u64,
+        code: u64,
+        tty: usize,
+        len: usize,
+    ) -> Response {
+        let client = ipc::badge_client(badge) as usize;
+        let owned = self
+            .ttys
+            .get(tty)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| t.owner == client && t.pty.is_some());
+        if !owned {
+            return Response::err(Status::BadHandle);
+        }
+        match code {
+            abi::ui::PTY_WRITE => {
+                let n = len.min(abi::SHM_UI_SIZE);
+                let typed = server::shm(badge)[..n].to_vec();
+                for b in typed {
+                    self.input(tty, b);
+                }
+                self.deliver_all(ctx);
+                self.refresh(ctx);
+                Response::ok(n as u64)
+            }
+            abi::ui::PTY_READ => {
+                let p = self.ttys[tty].as_mut().unwrap().pty.as_mut().unwrap();
+                if p.out.is_empty() {
+                    return Response::err(Status::WouldBlock);
+                }
+                let n = p.out.len().min(len).min(abi::SHM_UI_SIZE);
+                for (o, b) in server::shm(badge)[..n].iter_mut().zip(p.out.drain(..n)) {
+                    *o = b;
+                }
+                Response::ok(n as u64)
+            }
+            abi::ui::PTY_ARM => {
+                let p = self.ttys[tty].as_mut().unwrap().pty.as_mut().unwrap();
+                let ready = if p.out.is_empty() { 0 } else { abi::poll::READ };
+                p.armed = ready == 0;
+                Response::ok(ready)
+            }
+            _ => {
+                self.close_tty(ctx, tty);
+                self.ttys[tty] = None;
+                Response::ok(0)
+            }
         }
     }
 
@@ -1475,6 +1578,22 @@ impl Handler for Ui {
                 self.forget_ended(ctx);
                 Reply::Now(self.new_surface(ctx, badge, req.offset, len))
             }
+            Op::Control if stdin && req.handle == abi::ui::PTY_OPEN => {
+                self.forget_ended(ctx);
+                Reply::Now(self.open_pty(badge, req.offset))
+            }
+            Op::Control
+                if stdin
+                    && matches!(
+                        req.handle,
+                        abi::ui::PTY_WRITE
+                            | abi::ui::PTY_READ
+                            | abi::ui::PTY_ARM
+                            | abi::ui::PTY_CLOSE
+                    ) =>
+            {
+                Reply::Now(self.pty_request(ctx, badge, req.handle, req.offset as usize, len))
+            }
             Op::Control if stdin && req.handle == abi::ui::TTY_OPEN => {
                 self.forget_ended(ctx);
                 Reply::Now(self.open_tty(badge, len))
@@ -1640,6 +1759,7 @@ fn main(args: libos::Args) -> i64 {
         key_t0: None,
         screen_t0: None,
         printed: Vec::new(),
+        metrics: args.iter().any(|a| a == "metrics"),
         display: None,
         held: Vec::new(),
         buttons: 0,
@@ -1661,10 +1781,12 @@ fn main(args: libos::Args) -> i64 {
         match Display::start(display::DEFAULT_WIDTH, display::DEFAULT_HEIGHT) {
             Ok(mut d) => {
                 let (redraw_us, copy) = d.measure();
-                log_line(&format!(
-                    "ui: screen {} x {} (ramfb)\r\nMETRIC screen_redraw_us={redraw_us}\r\nMETRIC screen_copy_mib_s={copy}",
-                    d.width, d.height
-                ));
+                log_line(&format!("ui: screen {} x {} (ramfb)", d.width, d.height));
+                if ui.metrics {
+                    log_line(&format!(
+                        "METRIC screen_redraw_us={redraw_us}\r\nMETRIC screen_copy_mib_s={copy}"
+                    ));
+                }
                 ui.display = Some(d);
             }
             Err(e) => log_line(&format!("ui: no screen ({e}); serial console only")),
