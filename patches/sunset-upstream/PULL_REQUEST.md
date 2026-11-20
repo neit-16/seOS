@@ -1,5 +1,7 @@
 # Pull request for mkj/sunset
 
+Sent: https://github.com/mkj/sunset/pull/77 (from the `eof-exit-window` branch of a fork).
+
 Three patches on upstream `main` at `f117190` ("bump rsa to 0.10.0"). seOS runs `sunset` 0.6.0 with the same three changes from `vendor/sunset` (`docs/deps.md`). Once upstream releases them, the vendored copy goes.
 
 ## To send it (needs a GitHub account)
