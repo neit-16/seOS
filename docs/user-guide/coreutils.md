@@ -23,6 +23,8 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `ss [-t] [-u] [-l] [-a]` | Open sockets |
 | `dig [@server] name [type]` | DNS question to a server (see `network.md`) |
 | `fw list\|reload\|allow …\|deny …` | The firewall, root only (see `network.md`) |
+| `sftp-server` | SFTP on stdin and stdout; `sshd` starts it for `scp` and `sftp` (see `network.md`) |
+| `ssh-keygen -t ed25519 [-f file] [-C comment] -N ''`, `ssh-keygen -l -f file.pub` | A new SSH key, or a key's fingerprint (its own program, sharing `/bin/sshd`) |
 | `traceroute [-6] [-I] [-m hops] host` | Routers on the way to a host |
 | `capture [-c N] [-t s] [-w file.pcap] [filter]` | Packet capture, root only |
 | `netperf -s \| -c host [-u]` | Network speed |

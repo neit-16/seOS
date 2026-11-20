@@ -11,6 +11,7 @@ mod diag;
 mod edit;
 mod files;
 mod net;
+mod sftp;
 mod sys;
 mod text;
 mod users;
@@ -66,6 +67,7 @@ fn main(args: libos::Args) -> i64 {
         "chmod" | "chown" | "id" | "whoami" => users::run(name, rest),
         "ifconfig" | "ping" | "nc" | "ss" | "ip" | "hostname" => net::run(name, rest),
         "dig" | "traceroute" | "capture" | "netperf" | "fw" => diag::run(name, rest),
+        "sftp-server" => sftp::run(rest),
         "edit" => edit::run(rest),
         _ => sys::run(name, rest),
     }

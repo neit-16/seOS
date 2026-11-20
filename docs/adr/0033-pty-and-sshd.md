@@ -40,6 +40,13 @@ The edge plan manages seOS over SSH.
 
 The patches are to be offered upstream once the maintainer approves posting them, and dropped when upstream has them.
 
+## SFTP and `ssh-keygen`
+- **SFTP:** for the `sftp` subsystem, `sshd` starts `sftp-server` (a command of `/bin/core`) as the user, on two pipes, and moves bytes. `sftp-server` speaks SFTP version 3 (OpenSSH's draft-02): files, directories, stat, permissions, rename. It keeps each file's position, so sequential requests need no seek. Times and owners set by the client are ignored (no API yet).
+- **Pipes:** they now hold 64 KiB (were 16), and their buffer grows as data comes.
+- **`ssh-keygen`:** shares `/bin/sshd` (a stub `#!/bin/sshd`) for its ed25519. It writes `openssh-key-v1` without a passphrase, which the host's `ssh-keygen -y` reads.
+- **A third `sunset` patch:** a channel's window is 256 KiB and its packets 32 KiB (they were 1000 bytes).
+- **Argon2:** `accounts` keeps Argon2's 8 MiB between checks. A long-lived `sshd` asking for it anew each time ran out of its 16 MiB after the first password, and refused every later one as wrong.
+
 ## Consequences
 - **IPv6:** QEMU cannot forward a host IPv6 port. Tests reach `sshd` over IPv4 (2222 → 22); inside the guest, the banner answers on `::1`.
 - **Exec without a pty:** there is none. Binary output through `ssh host cmd` gets its LFs turned into CR LF; SFTP uses no pty.

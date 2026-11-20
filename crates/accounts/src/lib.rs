@@ -51,24 +51,44 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Argon2's working memory (`m` KiB), kept between checks: a long-running program (`sshd`,
+///) asking for 8 MiB anew each time ran out of its 16 MiB after the first.
+struct Memory(core::cell::RefCell<Vec<argon2::Block>>);
+// SAFETY: seOS programs are single-threaded.
+unsafe impl Sync for Memory {}
+static MEMORY: Memory = Memory(core::cell::RefCell::new(Vec::new()));
+
 /// Argon2id of `password` with `salt`: `m` KiB of memory, `t` passes, 32 bytes.
 pub fn argon(m: u32, t: u32, password: &str, salt: &[u8]) -> Option<[u8; 32]> {
     let params = argon2::Params::new(m, t, 1, Some(32)).ok()?;
+    let blocks = params.block_count();
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut memory = MEMORY.0.borrow_mut();
+    if memory.len() < blocks {
+        let more = blocks - memory.len();
+        memory.try_reserve_exact(more).ok()?;
+        memory.resize(blocks, argon2::Block::default());
+    }
     let mut out = [0u8; 32];
-    a.hash_password_into(password.as_bytes(), salt, &mut out)
+    a.hash_password_into_with_memory(password.as_bytes(), salt, &mut out, &mut memory[..blocks])
         .ok()?;
     Some(out)
 }
 
 /// Checks `password` against a stored hash, in constant time for the comparison.
 pub fn verify(stored: &str, password: &str) -> bool {
+    check(stored, password) == Ok(true)
+}
+
+/// Like `verify`, but says why it could not check: a hash in an unknown form, or Argon2 could
+/// not run (its 8 MiB of memory).
+pub fn check(stored: &str, password: &str) -> Result<bool, &'static str> {
     let parts: Vec<&str> = stored.split('$').collect();
     let [algo, params, salt, want] = parts[..] else {
-        return false;
+        return Err("hash format");
     };
     if algo != "argon2id" {
-        return false;
+        return Err("hash algorithm");
     }
     let get = |key: &str| {
         params
@@ -78,12 +98,13 @@ pub fn verify(stored: &str, password: &str) -> bool {
     };
     let (Some(m), Some(t), Some(salt), Some(want)) = (get("m"), get("t"), unhex(salt), unhex(want))
     else {
-        return false;
+        return Err("hash parameters");
     };
-    let Some(got) = argon(m, t, password, &salt) else {
-        return false;
-    };
-    want.len() == got.len() && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    let got = argon(m, t, password, &salt).ok_or("argon2 failed (memory?)")?;
+    Ok(
+        want.len() == got.len()
+            && want.iter().zip(&got).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0,
+    )
 }
 
 /// A line in the system log, if the log exists: `fs` creates it with the right owner

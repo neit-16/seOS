@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased — pseudo-terminals and `sshd`
+## Unreleased — copying files over SSH
+
+- `scp` and `sftp` from the Mac.
+  - `sshd` runs `sftp-server` (SFTP v3) as the user who logged in, so permissions apply.
+  - Measured: 48 MiB up at 24 MB/s, down at 17 MB/s; the checksums match.
+- `ssh-keygen -t ed25519` makes OpenSSH key files; `ssh-keygen -l` prints a fingerprint.
+- `/tmp` holds 2 MiB by default (`tmp_kib=` in `/etc/fs`); `fs`'s memory budget is 8 MiB.
+- Pipes hold 64 KiB.
+- `libos::fs::File::open_flags`.
+- Fixed:
+  - every password check after `sshd`'s first failed: Argon2's 8 MiB was allocated anew each time;
+  - SSH channels used 1000-byte windows (third `sunset` patch);
+  - `init`'s spawn/exit leak self-test counted memory another server took meanwhile as a leak.
+- `test` and `vbox-test` give the demo session 10 minutes (was 120 s, which the SFTP steps passed); a timeout names the limit.
+- Tests: SFTP up and down, `sftp -b`, permissions by user, the `/tmp` limit, the host reading seOS's key, garbage to the SFTP subsystem. `ssh`/`scp`/`sftp` in tests are stopped after 180 s.
+
+## pseudo-terminals and `sshd`
 
 - `sshd` (ADR-33) is a daemon on port 22, using `sunset` with RustCrypto.
   - Logins by password (Argon2id) or by ed25519 key (`~/.ssh/authorized_keys`).

@@ -32,7 +32,10 @@ libos::entry!(main);
 const MAX_OPEN: usize = 256;
 /// Default cache size: 2 MiB, changed by `cache_kib=` in /etc/fs.
 const DEFAULT_CACHE_KIB: usize = 2048;
-const TMP_LIMIT: usize = 512 << 10;
+/// `/tmp`'s file data by default; `tmp_kib=` in `/etc/fs` changes it (room for Wasm
+/// modules pushed with `scp`; fs's memory budget in services.conf must hold it).
+const TMP_LIMIT: usize = 2 << 20;
+const TMP_MAX_KIB: usize = 16 << 10;
 /// GPT partition type "Linux file system data", in GPT byte order.
 const LINUX_FS: [u8; 16] = [
     0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
@@ -750,7 +753,8 @@ impl Fs {
                     }
                 };
                 self.pipes[p] = Some(Pipe {
-                    buf: VecDeque::with_capacity(api::PIPE_SIZE),
+                    // Grows as data comes: most pipes never hold PIPE_SIZE bytes.
+                    buf: VecDeque::new(),
                     readers: 1,
                     writers: 1,
                     reader: None,
@@ -1422,6 +1426,13 @@ fn main(args: libos::Args) -> i64 {
         {
             d.blocks_mut().set_slots(kib * 1024 / cache::BLOCK);
         }
+        if let Some(kib) = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("tmp_kib="))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            fs.tmp.set_limit(kib.min(TMP_MAX_KIB) * 1024);
+        }
     }
     refresh_seed(&mut fs);
     fs.drain_log();
@@ -1432,9 +1443,10 @@ fn main(args: libos::Args) -> i64 {
         let (total, free) = Vfs::statfs(d);
         let cache_kib = d.blocks_mut().slots() * cache::BLOCK / 1024;
         println!(
-            "fs: / is ext2 ({} MiB, {} MiB free), cache {cache_kib} KiB; /tmp in RAM",
+            "fs: / is ext2 ({} MiB, {} MiB free), cache {cache_kib} KiB; /tmp in RAM ({} KiB)",
             total >> 20,
-            free >> 20
+            free >> 20,
+            fs.tmp.limit() >> 10
         );
     }
     server::run_owing(&mut fs, Some(&page().waiting))

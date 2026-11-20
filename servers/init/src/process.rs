@@ -1927,6 +1927,15 @@ impl Processes {
         }
     }
 
+    /// The resource owners of the processes alive now (leak checks leave them out).
+    #[cfg(feature = "selftest")]
+    pub fn live_owners(&self) -> Vec<Owner> {
+        (0..self.procs.len())
+            .filter(|&i| self.procs[i].is_some())
+            .map(owner_of)
+            .collect()
+    }
+
     /// Bytes of RAM charged to `pid`.
     #[cfg(feature = "selftest")]
     pub fn ram(&self, pid: Pid) -> Option<u64> {

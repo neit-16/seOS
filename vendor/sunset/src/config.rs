@@ -1,6 +1,14 @@
-// TODO
+// seOS patch (Sprint 20): with `alloc` (owned packet buffers of SSH_MAX_PACKET), a channel's
+// window and packets as large as those allow; 1000 bytes kept transfers at 15 MB/s, the client
+// waiting for a window adjustment every packet.
+#[cfg(not(feature = "alloc"))]
 pub const DEFAULT_WINDOW: usize = 1000;
+#[cfg(not(feature = "alloc"))]
 pub const DEFAULT_MAX_PACKET: usize = 1000;
+#[cfg(feature = "alloc")]
+pub const DEFAULT_WINDOW: usize = 256 * 1024;
+#[cfg(feature = "alloc")]
+pub const DEFAULT_MAX_PACKET: usize = 32 * 1024;
 
 /// Maximum SSH packet size, from RFC4253.
 ///

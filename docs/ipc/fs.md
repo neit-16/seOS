@@ -48,7 +48,7 @@ Mode, owner and group live in the ext2 inode; files in `/tmp` keep them in RAM.
 
 ## Pipes and shared handles
 
-A pipe has a 16 KiB buffer. `read` on an empty pipe and `write` on a full one wait (the reply is deferred) until the other end moves data; `read` returns 0 once every write end is closed, `write` returns `Closed` once every read end is closed. One request may wait per end.
+A pipe has a 64 KiB buffer (16 KiB), allocated as it fills. `read` on an empty pipe and `write` on a full one wait (the reply is deferred) until the other end moves data; `read` returns 0 once every write end is closed, `write` returns `Closed` once every read end is closed. One request may wait per end.
 
 `SHARE` and `REDEEM` pass a handle to another process (the token is a random 64-bit number from `devices`, since redeeming skips the permission checks): the parent shares, puts the token in the child's settings (`stdout=fs:<token>`, ADR-22), and the child's `libos` redeems it before `main`. The token keeps a pipe end open until it is redeemed, dropped, or its issuer ends; the redeemed handle has its own position.
 

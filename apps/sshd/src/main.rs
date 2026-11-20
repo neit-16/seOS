@@ -48,7 +48,15 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     libos::random(buf).map_err(|_| getrandom04::Error::UNSUPPORTED)
 }
 
-fn main(_args: libos::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
+    let argv: Vec<&str> = args.iter().collect();
+    // `/bin/ssh-keygen` is a stub for this binary: for every user.
+    if argv
+        .first()
+        .is_some_and(|a| a.rsplit('/').next() == Some("ssh-keygen"))
+    {
+        return keygen(&argv[1..]);
+    }
     if libos::ids().uid != 0 {
         libos::eprintln!("sshd: runs as root (svcd starts it at boot)");
         return 1;
@@ -73,19 +81,26 @@ fn main(_args: libos::Args) -> i64 {
         public_line(&key)
     );
     let mut conns: Vec<Conn> = Vec::new();
-    let mut buf = vec![0u8; 16 << 10];
+    // A whole SFTP packet (32 KiB) and more in one pass.
+    let mut buf = vec![0u8; 64 << 10];
     loop {
         let mut fds = vec![PollFd::new(listener.source(), poll::READ)];
+        // Which entry of `fds` is each connection's session output (pipes are read only when
+        // this poll says so: no second look per read).
+        let mut out_fd: Vec<Option<usize>> = Vec::new();
         for c in &conns {
             let mut ev = poll::READ;
             if c.runner.is_output_pending() {
                 ev |= poll::WRITE;
             }
             fds.push(PollFd::new(c.tcp.source(), ev));
-            if let Some(p) = &c.pty
+            if let Some(io) = &c.io
                 && c.to_client.is_empty()
             {
-                fds.push(PollFd::new(p.source(), poll::READ));
+                fds.push(PollFd::new(io.source(), poll::READ));
+                out_fd.push(Some(fds.len() - 1));
+            } else {
+                out_fd.push(None);
             }
         }
         // While a shell runs, look twice a second whether it ended (no wait-without-blocking).
@@ -94,6 +109,9 @@ fn main(_args: libos::Args) -> i64 {
             .any(|c| c.child.is_some() || c.closing.is_some() || c.ending)
             .then_some(Duration::from_millis(500));
         let _ = libos::poll(&mut fds, timeout);
+        for (c, i) in conns.iter_mut().zip(&out_fd) {
+            c.out_ready = i.is_some_and(|i| fds[i].ready & (poll::READ | poll::HUP) != 0);
+        }
         loop {
             match listener.accept() {
                 Ok((tcp, peer)) if conns.len() < MAX_CONNS => {
@@ -219,7 +237,7 @@ struct Conn {
     key_user: Option<Account>,
     tries: u32,
     chan: Option<ChanHandle>,
-    pty: Option<Pty>,
+    io: Option<Io>,
     child: Option<libos::Pid>,
     /// Output of the session not yet taken by the channel (newlines already as CR LF).
     to_client: Vec<u8>,
@@ -238,6 +256,8 @@ struct Conn {
     gone: bool,
     /// The shell's exit code, once it ended.
     exit: Option<u32>,
+    /// The last poll saw the session's output pipe readable.
+    out_ready: bool,
     /// Session bytes the channel took; bytes written to TCP (the log).
     chan_bytes: u64,
     tcp_bytes: u64,
@@ -256,7 +276,7 @@ impl Conn {
             key_user: None,
             tries: 0,
             chan: None,
-            pty: None,
+            io: None,
             child: None,
             to_client: Vec::new(),
             last: 0,
@@ -268,6 +288,7 @@ impl Conn {
             closing: None,
             gone: false,
             exit: None,
+            out_ready: false,
             chan_bytes: 0,
             tcp_bytes: 0,
         }
@@ -346,7 +367,7 @@ impl Conn {
                 key_user,
                 tries,
                 chan,
-                pty,
+                io,
                 child,
                 done,
                 ..
@@ -375,10 +396,16 @@ impl Conn {
                 ServEvent::PasswordAuth(a) => {
                     let name = a.username().unwrap_or("").to_string();
                     let account = accounts::load().into_iter().find(|x| x.name == name);
-                    let ok = account.as_ref().is_some_and(|x| {
-                        !x.flags.contains("change")
-                            && accounts::verify(&x.hash, a.password().unwrap_or(""))
-                    });
+                    let pw = a.password().unwrap_or("");
+                    let why = match &account {
+                        None => Err("no such account"),
+                        Some(x) if x.flags.contains("change") => Err("must change the password"),
+                        Some(x) => accounts::check(&x.hash, pw),
+                    };
+                    let ok = why == Ok(true);
+                    if let Err(w) = why {
+                        println!("sshd: {peer}: password for {name}: {w}");
+                    }
                     if ok {
                         println!("sshd: {peer}: password accepted for {name}");
                         *user = account;
@@ -433,7 +460,7 @@ impl Conn {
                 ServEvent::SessionPty(p) => p.succeed(),
                 ServEvent::SessionShell(r) if child.is_none() => match start(user.as_ref(), None) {
                     Ok((p, pid)) => {
-                        (*pty, *child) = (Some(p), Some(pid));
+                        (*io, *child) = (Some(Io::Pty(p)), Some(pid));
                         r.succeed()
                     }
                     Err(e) => {
@@ -446,7 +473,7 @@ impl Conn {
                     println!("sshd: {peer}: exec {command:?}");
                     match start(user.as_ref(), Some(&command)) {
                         Ok((p, pid)) => {
-                            (*pty, *child) = (Some(p), Some(pid));
+                            (*io, *child) = (Some(Io::Pty(p)), Some(pid));
                             r.succeed()
                         }
                         Err(_) => r.fail(),
@@ -454,7 +481,22 @@ impl Conn {
                 }
                 ServEvent::SessionShell(r) => r.fail(),
                 ServEvent::SessionExec(r) => r.fail(),
-                // SFTP comes with.
+                // SFTP: `sftp-server` as the user, on two pipes.
+                ServEvent::SessionSubsystem(r)
+                    if child.is_none() && r.command().is_ok_and(|c| c == "sftp") =>
+                {
+                    match start_sftp(user.as_ref()) {
+                        Ok((pipes, pid)) => {
+                            println!("sshd: {peer}: sftp");
+                            (*io, *child) = (Some(pipes), Some(pid));
+                            r.succeed()
+                        }
+                        Err(e) => {
+                            println!("sshd: {peer}: cannot start sftp-server: {e:?}");
+                            r.fail()
+                        }
+                    }
+                }
                 ServEvent::SessionSubsystem(r) => r.fail(),
                 ServEvent::SessionEnv(e) => e.fail(),
                 ServEvent::Defunct => {
@@ -475,9 +517,10 @@ impl Conn {
 
     /// Between the channel and the pseudo-terminal; whether anything moved.
     fn session(&mut self, buf: &mut [u8]) -> bool {
-        let (Some(ch), Some(pty)) = (self.chan.as_ref(), self.pty.as_ref()) else {
+        let (Some(ch), Some(io)) = (self.chan.as_ref(), self.io.as_mut()) else {
             return false;
         };
+        let crlf = io.terminal();
         let mut moved = false;
         // Typed by the client. Its end of input (`ssh host cmd` with nothing to send) is not
         // the end of the session: the command's output still comes.
@@ -485,10 +528,13 @@ impl Conn {
             match self.runner.read_channel(ch, ChanData::Normal, buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let _ = pty.write(&buf[..n]);
+                    io.write(&buf[..n]);
                     moved = true;
                 }
-                Err(sunset::Error::ChannelEOF) => self.input_eof = true,
+                Err(sunset::Error::ChannelEOF) => {
+                    self.input_eof = true;
+                    io.end_input();
+                }
                 Err(e) => {
                     self.why = format!("channel: {e:?}");
                     self.done = true;
@@ -497,14 +543,15 @@ impl Conn {
             }
         }
         // Printed by the session; a lone LF becomes CR LF, as a Unix terminal's output does.
-        if self.to_client.is_empty()
-            && let Ok(n) = pty.read(buf)
-        {
+        if self.to_client.is_empty() {
+            let n = io.read(buf, self.out_ready);
+            self.out_ready = false;
             push_out(
                 &mut self.to_client,
                 &mut self.last,
                 &mut self.sent,
                 &buf[..n],
+                crlf,
             );
         }
         if !self.to_client.is_empty() {
@@ -541,17 +588,20 @@ impl Conn {
         let more = self.exit.is_some()
             && !self.ending
             && self.to_client.is_empty()
-            && match pty.read(buf) {
-                Ok(n) if n > 0 => {
+            // Not `ready`: an ended program's pipe may be empty, and a read would wait forever
+            // (sshd holds its write end).
+            && match io.read(buf, false) {
+                0 => false,
+                n => {
                     push_out(
                         &mut self.to_client,
                         &mut self.last,
                         &mut self.sent,
                         &buf[..n],
+                        crlf,
                     );
                     true
                 }
-                _ => false,
             };
         if let Some(code) = self.exit
             && !self.ending
@@ -600,7 +650,7 @@ impl Conn {
             let _ = libos::sys::kill(pid);
             let _ = libos::wait(pid);
         }
-        self.pty = None;
+        self.io = None;
         // Only our side: dropping the socket now could lose what `net` has not sent yet.
         let _ = self.tcp.shutdown(libos::net::Shutdown::Write);
         self.closing = Some(libos::now());
@@ -652,9 +702,14 @@ fn alive(pid: libos::Pid) -> bool {
     procs[..n].iter().any(|p| p.pid == pid)
 }
 
-/// Output of the session, for the channel; a lone LF becomes CR LF, as a terminal's does.
-fn push_out(to: &mut Vec<u8>, last: &mut u8, sent: &mut u64, data: &[u8]) {
+/// Output of the session, for the channel; on a terminal a lone LF becomes CR LF, as a Unix
+/// terminal's output does (`crlf`); SFTP's bytes go as they are.
+fn push_out(to: &mut Vec<u8>, last: &mut u8, sent: &mut u64, data: &[u8], crlf: bool) {
     *sent += data.len() as u64;
+    if !crlf {
+        to.extend_from_slice(data);
+        return;
+    }
     for &b in data {
         if b == b'\n' && *last != b'\r' {
             to.push(b'\r');
@@ -662,4 +717,243 @@ fn push_out(to: &mut Vec<u8>, last: &mut u8, sent: &mut u64, data: &[u8]) {
         to.push(b);
         *last = b;
     }
+}
+
+/// Where a session's bytes go: a pseudo-terminal (shell, `exec`), or `sftp-server`'s pipes.
+enum Io {
+    Pty(Pty),
+    Pipes {
+        /// To its stdin; dropped at the client's end of input, so it reads the end.
+        to: Option<fs::File>,
+        /// From its stdout.
+        from: fs::File,
+        /// Its own ends, kept until it ends (it takes them over when it starts).
+        _theirs: (fs::File, fs::File),
+    },
+}
+
+impl Io {
+    fn terminal(&self) -> bool {
+        matches!(self, Io::Pty(_))
+    }
+
+    fn source(&self) -> libos::Source {
+        match self {
+            Io::Pty(p) => p.source(),
+            Io::Pipes { from, .. } => from.source(),
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        match self {
+            Io::Pty(p) => {
+                let _ = p.write(data);
+            }
+            // shortcut: blocks while the pipe is full; sftp-server answers each request at once.
+            Io::Pipes { to: Some(f), .. } => {
+                let _ = f.write_all(data);
+            }
+            Io::Pipes { to: None, .. } => {}
+        }
+    }
+
+    /// What it printed, without waiting (0: nothing now). A pipe is read only when `ready`
+    /// (the main poll saw data), else it is looked at first.
+    fn read(&mut self, buf: &mut [u8], ready: bool) -> usize {
+        match self {
+            Io::Pty(p) => p.read(buf).unwrap_or(0),
+            Io::Pipes { from, .. } => {
+                let ready = ready || {
+                    let mut fds = [PollFd::new(from.source(), poll::READ)];
+                    matches!(libos::poll(&mut fds, Some(Duration::ZERO)), Ok(n) if n > 0)
+                };
+                if ready {
+                    from.read(buf).unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn end_input(&mut self) {
+        if let Io::Pipes { to, .. } = self {
+            *to = None;
+        }
+    }
+}
+
+/// `sftp-server` as the user, on two new pipes.
+fn start_sftp(user: Option<&Account>) -> libos::Result<(Io, libos::Pid)> {
+    let u = user.ok_or(Error::NotPermitted)?;
+    let (their_in, to) = fs::pipe()?;
+    let (from, their_out) = fs::pipe()?;
+    let home = if fs::metadata(&u.home).is_ok() {
+        u.home.as_str()
+    } else {
+        "/"
+    };
+    let pid = Command::new("/bin/sftp-server")
+        .user(u.uid, u.gid)
+        .cwd(home)
+        .envs(alloc::vec![
+            ("HOME".into(), home.into()),
+            ("USER".into(), u.name.clone())
+        ])
+        .stdin(Stdio::Handle(their_in.handle()))
+        .stdout(Stdio::Handle(their_out.handle()))
+        .focus(false)
+        .spawn()?;
+    Ok((
+        Io::Pipes {
+            to: Some(to),
+            from,
+            _theirs: (their_in, their_out),
+        },
+        pid,
+    ))
+}
+
+const KEYGEN_USAGE: &str =
+    "ssh-keygen [-t ed25519] [-f file] [-C comment] [-N ''] | ssh-keygen -l -f file.pub";
+
+/// `ssh-keygen`: a new ed25519 key in OpenSSH's files (`openssh-key-v1`, no
+/// passphrase; `.pub` beside it), and its SHA256 fingerprint; `-l` prints a `.pub`'s.
+fn keygen(args: &[&str]) -> i64 {
+    let mut opts: Vec<(&str, &str)> = Vec::new();
+    let mut list = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-l" => list = true,
+            f @ ("-t" | "-f" | "-C" | "-N") if i + 1 < args.len() => {
+                opts.push((f, args[i + 1]));
+                i += 1;
+            }
+            _ => {
+                libos::eprintln!("usage: {KEYGEN_USAGE}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let opt = |f: &str| opts.iter().find(|o| o.0 == f).map(|o| o.1);
+    if opt("-t").is_some_and(|t| t != "ed25519") {
+        libos::eprintln!("ssh-keygen: only ed25519 keys");
+        return 1;
+    }
+    if opt("-N").is_some_and(|p| !p.is_empty()) {
+        libos::eprintln!("ssh-keygen: passphrases are not supported yet (use -N '')");
+        return 1;
+    }
+    let home = libos::var("HOME").unwrap_or("/");
+    let default = format!("{}/.ssh/id_ed25519", home.trim_end_matches('/'));
+    let file = opt("-f").map_or(default, String::from);
+    if list {
+        let path = if file.ends_with(".pub") {
+            file
+        } else {
+            format!("{file}.pub")
+        };
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let mut w = text.split_whitespace();
+        return match (w.next(), w.next().and_then(unbase64)) {
+            (Some("ssh-ed25519"), Some(b)) => {
+                println!(
+                    "256 {} {} (ED25519)",
+                    fingerprint(&b),
+                    w.collect::<Vec<_>>().join(" ")
+                );
+                0
+            }
+            _ => {
+                libos::eprintln!("ssh-keygen: {path}: not an ed25519 public key");
+                1
+            }
+        };
+    }
+    if fs::metadata(&file).is_ok() {
+        libos::eprintln!("ssh-keygen: {file} exists; remove it first");
+        return 1;
+    }
+    let user = libos::var("USER").unwrap_or("root");
+    let host = libos::sys::hostname().unwrap_or_else(|_| "seos".into());
+    let comment = opt("-C").map_or_else(|| format!("{user}@{host}"), String::from);
+    let mut seed = [0u8; 32];
+    if libos::random(&mut seed).is_err() {
+        libos::eprintln!("ssh-keygen: no random numbers");
+        return 1;
+    }
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let public: [u8; 32] = key.verifying_key().to_bytes();
+    let pub_blob = blob(&public);
+    // The private section: two equal check words, the key, the comment, padding to 8.
+    let mut check = [0u8; 4];
+    let _ = libos::random(&mut check);
+    let mut private = Vec::new();
+    private.extend_from_slice(&check);
+    private.extend_from_slice(&check);
+    for part in [
+        &b"ssh-ed25519"[..],
+        &public[..],
+        &[&seed[..], &public[..]].concat()[..],
+        comment.as_bytes(),
+    ] {
+        private.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        private.extend_from_slice(part);
+    }
+    let mut pad = 1u8;
+    while private.len() % 8 != 0 {
+        private.push(pad);
+        pad += 1;
+    }
+    let mut body = b"openssh-key-v1\0".to_vec();
+    for part in [&b"none"[..], &b"none"[..], &b""[..]] {
+        body.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        body.extend_from_slice(part);
+    }
+    body.extend_from_slice(&1u32.to_be_bytes());
+    for part in [&pub_blob[..], &private[..]] {
+        body.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        body.extend_from_slice(part);
+    }
+    let b64 = base64(&body);
+    let mut armored = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    for line in b64.as_bytes().chunks(70) {
+        armored.push_str(core::str::from_utf8(line).unwrap_or(""));
+        armored.push('\n');
+    }
+    armored.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    if let Some((dir, _)) = file.rsplit_once('/')
+        && !dir.is_empty()
+        && fs::metadata(dir).is_err()
+    {
+        let _ = fs::create_dir(dir);
+        let _ = fs::chmod(dir, 0o700);
+    }
+    let saved = fs::File::create(&file).and_then(|mut f| {
+        fs::chmod(&file, 0o600)?;
+        f.write_all(armored.as_bytes())
+    });
+    if let Err(e) = saved {
+        libos::eprintln!("ssh-keygen: {file}: {e:?}");
+        return 1;
+    }
+    let line = format!("ssh-ed25519 {} {comment}\n", base64(&pub_blob));
+    if let Err(e) = fs::write(&format!("{file}.pub"), line.as_bytes()) {
+        libos::eprintln!("ssh-keygen: {file}.pub: {e:?}");
+        return 1;
+    }
+    println!("Your identification has been saved in {file}");
+    println!("Your public key has been saved in {file}.pub");
+    println!("The key fingerprint is:");
+    println!("{} {comment}", fingerprint(&pub_blob));
+    0
+}
+
+/// OpenSSH's `SHA256:` fingerprint: base64 of the blob's SHA-256, no padding.
+fn fingerprint(blob: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(blob);
+    format!("SHA256:{}", base64(&digest).trim_end_matches('='))
 }

@@ -68,13 +68,27 @@ fn process_cost(pm: &mut Processes) {
 fn spawn_exit_churn(pm: &mut Processes) {
     // One warm-up round: untyped pieces split off then keep their slots (no merging).
     assert_eq!(run(pm, "exit", &[]), Exit::Code(0));
-    let before = res::with(|r| (r.ram_free(), r.slots_free()));
+    // Free plus what the processes already running hold: they keep running meanwhile, and one
+    // that takes memory then (net's heap after its NTP answer: 16 frames) is not a leak
+    //. What the exited processes or init keep still shows.
+    let others = pm.live_owners();
+    let total = || {
+        res::with(|r| {
+            others
+                .iter()
+                .fold((r.ram_free(), r.slots_free()), |(ram, slots), &o| {
+                    let s = r.owner(o);
+                    (ram + s.used, slots + s.objects as usize)
+                })
+        })
+    };
+    let before = total();
     let start = counter();
     for _ in 0..1000 {
         assert_eq!(run(pm, "exit", &[]), Exit::Code(0));
     }
     let each = us(counter() - start) / 1000;
-    let after = res::with(|r| (r.ram_free(), r.slots_free()));
+    let after = total();
     assert_eq!(before, after, "1000 spawn/exit rounds leaked (ram, slots)");
     crate::out!("METRIC spawn_exit_us={each}");
     log::info!("1000 spawn/exit: no RAM or slot leaked, {each} us each");

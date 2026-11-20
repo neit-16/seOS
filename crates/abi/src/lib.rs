@@ -380,7 +380,8 @@ pub mod fs {
     /// `offset` = token: forgets a token that will not be redeemed (a failed spawn).
     pub const DROP_TOKEN: u64 = 13;
     /// Bytes in a pipe's buffer.
-    pub const PIPE_SIZE: usize = 16 << 10;
+    /// 64 KiB (was 16): an SFTP packet of 32 KiB passes in one write.
+    pub const PIPE_SIZE: usize = 64 << 10;
 
     pub const KIND_FILE: u8 = 1;
     pub const KIND_DIR: u8 = 2;

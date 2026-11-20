@@ -33,6 +33,7 @@ ping	send ICMP echo requests: ping [-c count] <host>
 ps	list processes: PID, state, memory, name
 reboot	restart the machine
 rm	remove files, or directories with -r: rm [-r] <path>...
+sftp-server	SFTP on stdin and stdout (sshd starts it for scp and sftp)
 shutdown	power the machine off
 sleep	wait N seconds: sleep <N>
 sort	sort lines

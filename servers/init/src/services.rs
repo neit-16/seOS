@@ -219,7 +219,7 @@ pub fn crashed(s: &mut Service, now: u64, hz: u64) -> Option<u64> {
 pub fn check() {
     let mut list = table();
     assert_eq!(
-        list[2].memory_kib, 6144,
+        list[2].memory_kib, 8192,
         "built-in services.conf not applied"
     );
     let fs = &mut list[2];

@@ -87,6 +87,10 @@ fn mem_suffix() -> String {
     }
 }
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The whole demo session of `test` and `vbox-test` (about 2 minutes). It was
+/// BOOT_TIMEOUT, whose SFTP steps pushed the session past 120 s: each run then
+/// "timed out" wherever it happened to be, which looked like a lost console.
+const DEMO_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long one console session may take; `stress` raises it.
 static SESSION_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(BOOT_TIMEOUT.as_secs());
@@ -1297,10 +1301,20 @@ fn ssh_authorize_step() -> Step<'static> {
 /// OpenSSH on the host to the guest's sshd (port 2222, forwarded to 22): `args` after the
 /// common options; `stdin` fed slowly (a line, then a pause), `askpass` a password.
 fn ssh_run(args: &[&str], stdin: &[&str], askpass: Option<&str>) -> Result<(i32, String)> {
+    ssh_tool("ssh", args, stdin, askpass)
+}
+
+/// `ssh`, `scp` or `sftp` with the common options (scp and sftp take `-P`).
+fn ssh_tool(
+    tool: &str,
+    args: &[&str],
+    stdin: &[&str],
+    askpass: Option<&str>,
+) -> Result<(i32, String)> {
     use std::io::Write;
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(tool);
     cmd.args([
-        "-p",
+        if tool == "ssh" { "-p" } else { "-P" },
         "2222",
         "-o",
         "StrictHostKeyChecking=no",
@@ -1352,6 +1366,15 @@ fn ssh_run(args: &[&str], stdin: &[&str], askpass: Option<&str>) -> Result<(i32,
         std::thread::sleep(Duration::from_millis(1500));
     }
     drop(input);
+    // Never wait forever (a hung sshd once held a test for 14 hours).
+    let start = Instant::now();
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > Duration::from_secs(180) {
+            let _ = child.kill();
+            return Err(format!("{tool} {args:?}: no answer in 180 s (killed)"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = format!(
         "{}{}",
@@ -1435,6 +1458,283 @@ fn ssh_garbage() -> Result {
         None,
         &["still-serving"],
     )
+}
+
+/// the host's files for the SFTP checks.
+fn sftp_dir() -> PathBuf {
+    let d = log_dir().join("sftp");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn sha256_file(p: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let data = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Copies with scp, timed; `MB/s`.
+fn scp_timed(from: &str, to: &str) -> Result<u64> {
+    let start = Instant::now();
+    let (code, out) = ssh_tool("scp", &["-q", from, to], &[], None)?;
+    if code != 0 {
+        return Err(format!("scp {from} {to}: {code} {out}"));
+    }
+    let us = start.elapsed().as_micros().max(1) as u64;
+    Ok((SFTP_BIG as u64) * 1_000_000 / us / (1 << 20))
+}
+
+const SFTP_BIG: usize = 48 << 20;
+
+/// 48 MiB of random bytes up to seOS's disk and back; the same bytes, and the speed.
+fn sftp_big() -> Result {
+    let d = sftp_dir();
+    let (up, down) = (d.join("big"), d.join("big-back"));
+    let mut data = vec![0u8; SFTP_BIG];
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    for b in data.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+    fs::write(&up, &data).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&down);
+    let mbps_up = scp_timed(&up.display().to_string(), "root@127.0.0.1:/root/big")?;
+    let mbps_down = scp_timed("root@127.0.0.1:/root/big", &down.display().to_string())?;
+    let (a, b) = (sha256_file(&up)?, sha256_file(&down)?);
+    println!("METRIC sftp_upload_mbps={mbps_up}");
+    println!("METRIC sftp_download_mbps={mbps_down}");
+    if a != b {
+        return Err(format!("scp round trip: {a} != {b}"));
+    }
+    println!("sftp: 48 MiB up ({mbps_up} MB/s) and back ({mbps_down} MB/s), same SHA-256");
+    let _ = fs::remove_file(&up);
+    let _ = fs::remove_file(&down);
+    Ok(())
+}
+
+/// An `sftp -b` session: directories, put, ls, rename, get, removals.
+fn sftp_batch() -> Result {
+    let d = sftp_dir();
+    fs::write(d.join("a.txt"), "hello over sftp\n").map_err(|e| e.to_string())?;
+    let batch = d.join("batch");
+    fs::write(
+        &batch,
+        format!(
+            "mkdir /root/sd\ncd /root/sd\nput {a} a.txt\nls -l\nrename a.txt b.txt\nget b.txt {b}\nrm b.txt\ncd /root\nrmdir /root/sd\n",
+            a = d.join("a.txt").display(),
+            b = d.join("b.txt").display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let b = batch.display().to_string();
+    let (code, out) = ssh_tool("sftp", &["-b", &b, "root@127.0.0.1"], &[], None)?;
+    let back = fs::read_to_string(d.join("b.txt")).unwrap_or_default();
+    if code != 0 || !out.contains("a.txt") || back != "hello over sftp\n" {
+        return Err(format!("sftp -b: {code} {out:?}, got back {back:?}"));
+    }
+    println!("sftp batch: ok");
+    Ok(())
+}
+
+/// bob may not write into /root, but may into /tmp; /tmp holds 2 MiB (1 MiB fits, 3 do not).
+fn sftp_permissions() -> Result {
+    let d = sftp_dir();
+    let (one, three) = (d.join("one"), d.join("three"));
+    fs::write(&one, vec![7u8; 1 << 20]).map_err(|e| e.to_string())?;
+    fs::write(&three, vec![7u8; 3 << 20]).map_err(|e| e.to_string())?;
+    let one = one.display().to_string();
+    let three = three.display().to_string();
+    let (code, out) = ssh_tool(
+        "scp",
+        &["-q", &one, "bob@127.0.0.1:/root/x"],
+        &[],
+        Some("bob-pw"),
+    )?;
+    let mut errors = Vec::new();
+    if code == 0 || !out.to_lowercase().contains("permission denied") {
+        errors.push(format!("bob writing /root: {code} {out:?}"));
+    }
+    let (code, out) = ssh_tool(
+        "scp",
+        &["-q", &one, "bob@127.0.0.1:/tmp/one"],
+        &[],
+        Some("bob-pw"),
+    )?;
+    if code != 0 {
+        errors.push(format!("bob writing /tmp: {code} {out:?}"));
+    }
+    let (code, out) = ssh_tool(
+        "scp",
+        &["-q", &three, "root@127.0.0.1:/tmp/three"],
+        &[],
+        None,
+    )?;
+    if code == 0 {
+        errors.push(format!("3 MiB into a 2 MiB /tmp was accepted: {out:?}"));
+    }
+    if errors.is_empty() {
+        println!("sftp permissions and /tmp limit: ok");
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// The key seOS's ssh-keygen made, read by the host's: its private file gives the same public
+/// key, and the fingerprint the host computes is noted for `check_keygen`.
+static KEYGEN_FP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn keygen_check() -> Result {
+    let d = sftp_dir();
+    let (k, kp) = (d.join("gk"), d.join("gk.pub"));
+    let _ = fs::remove_file(&k);
+    let _ = fs::remove_file(&kp);
+    for (from, to) in [
+        ("root@127.0.0.1:/root/gk", &k),
+        ("root@127.0.0.1:/root/gk.pub", &kp),
+    ] {
+        let (code, out) = ssh_tool("scp", &["-q", from, &to.display().to_string()], &[], None)?;
+        if code != 0 {
+            return Err(format!("scp {from}: {out}"));
+        }
+    }
+    sh(Command::new("chmod").arg("600").arg(&k))?;
+    let derived = stdout(Command::new("ssh-keygen").arg("-y").arg("-f").arg(&k))?;
+    let public = fs::read_to_string(&kp).map_err(|e| e.to_string())?;
+    let key_of = |l: &str| l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    if key_of(&derived) != key_of(&public) {
+        return Err(format!(
+            "host ssh-keygen -y gives {derived:?}, seOS wrote {public:?}"
+        ));
+    }
+    let fp = stdout(Command::new("ssh-keygen").arg("-l").arg("-f").arg(&kp))?;
+    let fp = fp.split_whitespace().nth(1).unwrap_or("").to_string();
+    println!("ssh-keygen: the host reads seOS's key ({fp})");
+    *KEYGEN_FP.lock().unwrap() = fp;
+    Ok(())
+}
+
+/// The fingerprint seOS's ssh-keygen printed is the host's.
+fn check_keygen(out: &str) -> Result {
+    let fp = KEYGEN_FP.lock().unwrap().clone();
+    if fp.is_empty() || !out.contains(&fp) {
+        return Err(format!(
+            "ssh-keygen: seOS did not print the host's fingerprint {fp:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Random bytes to the sftp subsystem, 30 times; sshd and sftp keep working.
+fn sftp_garbage() -> Result {
+    use std::io::Write;
+    let mut x = 0x1234_5678_9abc_def0_u64;
+    for i in 0..30 {
+        let mut junk = vec![0u8; 64 + i * 523];
+        for b in junk.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        if i % 3 == 0 && junk.len() > 9 {
+            // A plausible packet: length, then a known type and an id; the rest random.
+            let n = (junk.len() - 4) as u32;
+            junk[..4].copy_from_slice(&n.to_be_bytes());
+            junk[4] = [1u8, 3, 5, 6, 11, 12, 16][i % 7];
+        }
+        let mut child = Command::new("ssh")
+            .args([
+                "-p",
+                "2222",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+            ])
+            .args([
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+            ])
+            .args(["-o", "IdentityAgent=none", "-i"])
+            .arg(ssh_key()?)
+            .args(["-s", "root@127.0.0.1", "sftp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut input = child.stdin.take().unwrap();
+        let _ = input.write_all(&junk);
+        drop(input);
+        let _ = child.wait();
+    }
+    println!("sftp garbage: 30 sessions sent");
+    sftp_batch()
+}
+
+/// SFTP (scp and sftp from the host), ssh-keygen, /tmp's size.
+fn sftp_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send(
+            "rm /root/gk /root/gk.pub; ssh-keygen -t ed25519 -f /root/gk -N '' -C seos-key\r",
+        ),
+        Step::Expect("The key fingerprint is:"),
+        Step::Expect("seos-key"),
+        Step::Expect("> "),
+        Step::Do(&keygen_check),
+        // bob's password before the big transfer (and again after it, in sftp_permissions).
+        Step::Do(&|| {
+            let one = sftp_dir().join("early");
+            fs::write(&one, b"early\n").map_err(|e| e.to_string())?;
+            let one = one.display().to_string();
+            let (code, out) = ssh_tool(
+                "scp",
+                &["-q", &one, "bob@127.0.0.1:/tmp/early"],
+                &[],
+                Some("bob-pw"),
+            )?;
+            println!("bob before the big transfer: {code} {out:?}");
+            Ok(())
+        }),
+        Step::Do(&sftp_big),
+        Step::Send("ls -l /root | grep ' big'\r"),
+        Step::Expect(" 50331648 "),
+        Step::Expect("> "),
+        Step::Send("rm /root/big; echo big-gone\r"),
+        Step::Expect("big-gone"),
+        Step::Do(&sftp_batch),
+        Step::Do(&|| {
+            if let Err(e) = sftp_permissions() {
+                println!("{e}");
+                SSH_FAILURES.lock().unwrap().push(e);
+            }
+            Ok(())
+        }),
+        // What the checks left in /tmp (2 MiB) goes, for the steps after.
+        Step::Send(
+            "tail -n 12 /var/log/sshd.log; ls -l /tmp; rm /tmp/one /tmp/three /tmp/early; echo perm-log-end\r",
+        ),
+        Step::Expect("perm-log-end"),
+        Step::Expect("> "),
+        Step::Do(&sftp_garbage),
+        Step::Send("svc list | grep sshd\r"),
+        Step::Expect("sshd       daemon"),
+        Step::Expect("> "),
+        Step::Send("tail -n 30 /var/log/sshd.log; echo sshd-log-end\r"),
+        Step::Expect("sshd-log-end"),
+        Step::Expect("> "),
+        Step::Do(&ssh_report),
+    ]
 }
 
 /// the firewall (inbound blocked, then allowed; outbound by uid) and the daemon
@@ -2619,7 +2919,10 @@ fn drive(
                 cursor = from;
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    result = Err(format!("timed out waiting for {want:?}"));
+                    result = Err(format!(
+                        "timed out waiting for {want:?} (the session's {} s limit)",
+                        SESSION_SECS.load(Ordering::Relaxed)
+                    ));
                     break 'steps;
                 }
                 match rx.recv_timeout(left.min(Duration::from_secs(1))) {
@@ -2942,6 +3245,8 @@ fn demo_steps<'a>(
         Step::Send("FW_STEPS"),
         // sshd.
         Step::Send("SSH_STEPS"),
+        // SFTP and ssh-keygen.
+        Step::Send("SFTP_STEPS"),
         // poll, loopback, the socket API (nettest), and nc both ways with the host.
         Step::Send("nettest\r"),
         Step::Expect("LISTEN"),
@@ -3025,6 +3330,11 @@ fn demo_steps<'a>(
     steps.splice(at..=at, ssh_steps());
     let at = steps
         .iter()
+        .position(|s| matches!(s, Step::Send("SFTP_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, sftp_steps());
+    let at = steps
+        .iter()
         .position(|s| matches!(s, Step::Send("IPV6_STEPS")))
         .unwrap();
     steps.splice(at..=at, ipv6);
@@ -3098,16 +3408,6 @@ fn mdns_from_host() -> Result {
     Err("mDNS: no answer for seos-test.local".into())
 }
 
-/// Whether this Mac reaches the IPv6 Internet now (some networks have no IPv6).
-fn host_has_ipv6() -> bool {
-    let addr: std::net::SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
-    let ok = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
-    if !ok {
-        println!("note: the host has no IPv6 route; example.com is checked over either family");
-    }
-    ok
-}
-
 /// earlier, on QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
 /// VirtualBox's NAT has none): addresses, ping over IPv6, fragments, a fetch through fec0::2,
 /// example.com over IPv6, and UDP's "port unreachable".
@@ -3129,12 +3429,9 @@ fn ipv6_steps() -> Vec<Step<'static>> {
         Step::Send("fetch -o /tmp/v6 http://[fec0::2]:18081/bytes/100\r"),
         Step::Expect("fetch: HTTP/1.1 200 OK (100 bytes)"),
         Step::Send("fetch -v -o /tmp/ex https://example.com\r"),
-        // Over IPv6 when the host has an IPv6 route (QEMU borrows it); else IPv4 (happy eyeballs).
-        Step::Expect(if host_has_ipv6() {
-            "fetch: connected to example.com:443 (["
-        } else {
-            "fetch: connected to example.com:443 ("
-        }),
+        // Either family: happy eyeballs takes whichever answers first, which depends on the
+        // host's network that day (IPv6 itself is checked above, through fec0::2).
+        Step::Expect("fetch: connected to example.com:443 ("),
         Step::Expect("fetch: HTTP/1.1 200 OK"),
         Step::Send("echo x | nc -u -w 2 127.0.0.1 9\r"),
         Step::Expect("nc: read: connection refused"),
@@ -3287,6 +3584,7 @@ fn metrics(out: &str) -> Vec<(String, u64)> {
 }
 
 fn test(verbose: bool) -> Result {
+    SESSION_SECS.store(DEMO_TIMEOUT.as_secs(), Ordering::Relaxed);
     let loader = build(Platform::Qemu, false, true)?;
     tls_server()?;
     disk_image(&qemu_disk(), None)?;
@@ -3310,6 +3608,7 @@ fn test(verbose: bool) -> Result {
     check_window_moves(&out)?;
     check_clock(&out)?;
     check_df(&out)?;
+    check_keygen(&out)?;
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The file written in the demo is on the disk, and the host's fsck finds no error.
     let note = host_check(&qemu_disk(), "/docs/note.txt")?;
@@ -4029,7 +4328,9 @@ fn install_programs(tree: &Path) -> Result {
         .map(|&n| (n, "demo"))
         .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")))
         .chain(DESK_COMMANDS.iter().map(|&n| (n, "desk")))
-        .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")));
+        .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")))
+        // ssh-keygen shares sshd's binary (its ed25519).
+        .chain([("ssh-keygen", "sshd")]);
     for (name, target) in core.chain(others) {
         fs::write(tree.join("bin").join(name), format!("#!/bin/{target}\n"))
             .map_err(|e| e.to_string())?;
@@ -4629,6 +4930,7 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
 /// console input (the VirtualBox check), then the power button test. The output goes
 /// to logs/ (`log_dir`).
 fn vbox_test() -> Result {
+    SESSION_SECS.store(DEMO_TIMEOUT.as_secs(), Ordering::Relaxed);
     tls_server()?;
     let start = Instant::now();
     let (typed, junk) = (typed_input(), junk_input());
@@ -4641,6 +4943,7 @@ fn vbox_test() -> Result {
     check_window_moves(&log)?;
     check_clock(&log)?;
     check_df(&log)?;
+    check_keygen(&log)?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");
     }

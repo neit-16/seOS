@@ -35,7 +35,7 @@ xin chao
 
 ## Where things are
 
-- `/` is the disk. `/etc/fs` holds the file system's settings (`cache_kib=`: memory for the disk cache).
+- `/` is the disk. `/etc/fs` holds the file system's settings (`cache_kib=`: memory for the disk cache; `tmp_kib=`: the most `/tmp` holds, 2048 by default, at most 16384, and `fs`'s memory budget in `/etc/services` must hold it).
 - `/tmp` is in memory: fast, at most 512 KiB, emptied at every start. Files cannot be moved between `/tmp` and the disk with `mv`; use `cp` then `rm`.
 
 ## Messages

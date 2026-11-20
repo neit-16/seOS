@@ -122,6 +122,15 @@ struct Node {
 }
 
 impl RamFs {
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// `tmp_kib=` in `/etc/fs`: files already there stay.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     pub fn new(limit: usize) -> RamFs {
         // `/tmp`: everyone may create files; only a file's owner may remove it (sticky bit).
         let root = Node {

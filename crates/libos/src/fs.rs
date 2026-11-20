@@ -94,6 +94,12 @@ impl File {
         Ok(File { handle })
     }
 
+    /// Opens with `abi::fs::open` flags (`WRITE`, `CREATE`, `TRUNCATE`, `APPEND`,
+    /// `EXCLUSIVE`; none: read). For servers of other protocols (SFTP).
+    pub fn open_flags(path: &str, flags: u64) -> Result<File> {
+        File::open_with(path, flags)
+    }
+
     /// Opens for reading (a directory too: `read_dir` uses this).
     pub fn open(path: &str) -> Result<File> {
         File::open_with(path, 0)

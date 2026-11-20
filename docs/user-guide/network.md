@@ -86,7 +86,16 @@ mac$ ssh -p 2222 root@localhost 'ls /bin | wc -l'
 - **The host key:** made at the first start. Its public line is in `/etc/ssh/ssh_host_ed25519_key.pub`, and it is printed in `/var/log/sshd.log`. Compare it with what your client shows the first time.
 - **Failed logins:** three wrong passwords end the connection. Every attempt is in the system log (`logs | grep sshd:`).
 - **Sessions:** every session gets a terminal: Ctrl+C, `edit` and the shell's line editing work. `ssh host cmd` returns the command's exit status.
-- **Not yet:** copying files (`scp`, `sftp`:), port forwarding, the `ssh` client on seOS.
+- **Copying files:** `scp` and `sftp` from the Mac use SFTP.
+  - Files are written as the user who logged in, so seOS's permissions apply.
+  - `/tmp` holds 2 MiB by default; for larger uploads set `tmp_kib=` in `/etc/fs`.
+  ```
+  mac$ scp -P 2222 app.wasm root@localhost:/tmp/
+  mac$ scp -P 2222 root@localhost:/var/log/sshd.log .
+  mac$ sftp -P 2222 root@localhost
+  ```
+- **Keys made on seOS:** `ssh-keygen -t ed25519 [-f file] [-C comment] -N ''` writes OpenSSH's files (no passphrase yet); `ssh-keygen -l -f file.pub` prints a fingerprint.
+- **Not yet:** port forwarding, and the `ssh`/`scp` client on seOS itself.
 
 ## The firewall
 
