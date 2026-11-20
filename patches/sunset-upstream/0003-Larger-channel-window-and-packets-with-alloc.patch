@@ -1,0 +1,41 @@
+From 495965467bbd0840c25556004c115dd1e0c39de1 Mon Sep 17 00:00:00 2001
+From: seOS <seos@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 23:26:43 +0700
+Subject: [PATCH 3/3] Larger channel window and packets with alloc
+
+The 1000-byte window and packet sizes made a client wait for a window
+adjustment after every packet. With `alloc` the packet buffers hold
+SSH_MAX_PACKET (35000), so use 32 KiB packets and a 256 KiB window.
+
+Measured on a sunset-based server (seOS, an seL4 OS) receiving with
+OpenSSH scp 9.9: 15 MB/s before, 24 MB/s after. Without `alloc` the
+sizes are unchanged.
+---
+ src/config.rs | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index 12ff8eb..358e831 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,6 +1,16 @@
+-// TODO
++/// A channel's initial window and maximum packet.
++///
++/// Without `alloc` packet buffers are small. With `alloc` they hold
++/// `SSH_MAX_PACKET`, so packets can be larger, and a larger window lets
++/// the peer keep sending while the application reads.
++#[cfg(not(feature = "alloc"))]
+ pub const DEFAULT_WINDOW: usize = 1000;
++#[cfg(not(feature = "alloc"))]
+ pub const DEFAULT_MAX_PACKET: usize = 1000;
++#[cfg(feature = "alloc")]
++pub const DEFAULT_WINDOW: usize = 256 * 1024;
++#[cfg(feature = "alloc")]
++pub const DEFAULT_MAX_PACKET: usize = 32 * 1024;
+ 
+ /// Maximum SSH packet size, from RFC4253.
+ ///
+-- 
+2.39.5 (Apple Git-154)
+

@@ -4,10 +4,11 @@
 
 - `scp` and `sftp` from the Mac.
   - `sshd` runs `sftp-server` (SFTP v3) as the user who logged in, so permissions apply.
-  - Measured: 48 MiB up at 24 MB/s, down at 17 MB/s; the checksums match.
+  - Measured: 48 MiB up at 24–25 MB/s, down at 23–24 MB/s; the checksums match.
 - `ssh-keygen -t ed25519` makes OpenSSH key files; `ssh-keygen -l` prints a fingerprint.
 - `/tmp` holds 2 MiB by default (`tmp_kib=` in `/etc/fs`); `fs`'s memory budget is 8 MiB.
 - Pipes hold 64 KiB.
+- `net` sends frames without waiting for the card after each one (`VirtIONetRaw`): TCP through NAT 65 → 86 MB/s, SFTP downloads 18 → 24 MB/s.
 - `libos::fs::File::open_flags`.
 - Fixed:
   - every password check after `sshd`'s first failed: Argon2's 8 MiB was allocated anew each time;
