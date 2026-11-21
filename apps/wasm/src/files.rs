@@ -3,6 +3,11 @@
 //! the directory it starts from; the module's descriptors are this table's only, so a made-up
 //! one names nothing. `fs` checks the user's permissions on top, and has no symbolic links to
 //! follow (`ext2::Kind::Other`).
+//!
+//! ADR-38: sockets. WASI Preview 1 has no call that opens one, so the import
+//! module `seos` adds `listen` and `connect`, allowed by the module's `net` rules only; the
+//! descriptor they give works with `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown`,
+//! `fd_read`, `fd_write` and `fd_close`. `net`'s firewall applies as to any program.
 
 use alloc::format;
 use alloc::string::String;
@@ -10,11 +15,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use libos::fs::{File, Kind};
+use libos::net::{Shutdown, TcpListener, TcpStream};
 use wasmi::{Caller, Linker};
 
 use crate::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory};
 
 const EACCES: i32 = 2;
+const EADDRINUSE: i32 = 3;
+const ECONNREFUSED: i32 = 14;
+const ECONNRESET: i32 = 15;
+const ENOTCONN: i32 = 53;
+const ENOTSOCK: i32 = 57;
+const ETIMEDOUT: i32 = 73;
 const EEXIST: i32 = 20;
 const EIO: i32 = 29;
 const EISDIR: i32 = 31;
@@ -31,6 +43,7 @@ const ENOTCAPABLE: i32 = 76;
 const CHARACTER_DEVICE: u8 = 2;
 const DIRECTORY: u8 = 3;
 const REGULAR_FILE: u8 = 4;
+const SOCKET_STREAM: u8 = 6;
 /// `oflags`, `fdflags` and the rights bit for writing.
 const O_CREAT: u32 = 1;
 const O_DIRECTORY: u32 = 2;
@@ -58,7 +71,13 @@ pub const NAMES: &[&str] = &[
     "path_remove_directory",
     "path_unlink_file",
     "poll_oneoff",
+    "sock_accept",
+    "sock_recv",
+    "sock_send",
+    "sock_shutdown",
 ];
+/// seOS's own import module (`examples/wasm/src/lib.rs`).
+pub const SEOS: &str = "seos";
 
 enum Entry {
     /// A directory: the given one it lies in (index in `roots`) and its components below it.
@@ -70,6 +89,8 @@ enum Entry {
         file: File,
         pos: u64,
     },
+    Listener(TcpListener),
+    Stream(TcpStream),
 }
 
 pub struct Files {
@@ -77,10 +98,13 @@ pub struct Files {
     roots: Vec<(String, String)>,
     /// Indexed by descriptor; 0-2 are stdin, stdout and stderr (not here).
     fds: Vec<Option<Entry>>,
+    /// What the module was given; its `net` rules decide `listen` and `connect`.
+    grants: sandbox::Grants,
 }
 
 impl Files {
-    pub fn new(roots: Vec<(String, String)>) -> Files {
+    pub fn new(mut grants: sandbox::Grants) -> Files {
+        let roots = core::mem::take(&mut grants.dirs);
         let mut fds: Vec<Option<Entry>> = vec![None, None, None];
         for root in 0..roots.len() {
             fds.push(Some(Entry::Dir {
@@ -88,7 +112,7 @@ impl Files {
                 rel: Vec::new(),
             }));
         }
-        Files { roots, fds }
+        Files { roots, fds, grants }
     }
 
     fn host(&self, root: usize, rel: &[String]) -> String {
@@ -121,7 +145,7 @@ impl Files {
     fn resolve(&mut self, dirfd: u32, path: &str) -> Result<(usize, Vec<String>, String), i32> {
         let (root, rel) = match self.get(dirfd) {
             Some(Entry::Dir { root, rel }) => (*root, rel.clone()),
-            Some(Entry::File { .. }) => return Err(ENOTDIR),
+            Some(_) => return Err(ENOTDIR),
             None => return Err(EBADF),
         };
         let rel = sandbox::join(&rel, path).map_err(|_| ENOTCAPABLE)?;
@@ -142,6 +166,9 @@ fn errno(e: libos::Error) -> i32 {
         NoSpace => ENOSPC,
         NoMemory => ENOMEM,
         BadHandle => EBADF,
+        Refused => ECONNREFUSED,
+        TimedOut => ETIMEDOUT,
+        Closed => ECONNRESET,
         _ => EIO,
     }
 }
@@ -240,6 +267,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                 _ => match c.data_mut().files.get(fd) {
                     Some(Entry::Dir { .. }) => DIRECTORY,
                     Some(Entry::File { .. }) => REGULAR_FILE,
+                    Some(_) => SOCKET_STREAM,
                     None => return EBADF,
                 },
             };
@@ -275,6 +303,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                                 .map(|m| stat_of(&m))
                                 .map_err(errno)
                         }
+                        Some(_) => Ok(filestat(SOCKET_STREAM, 0, 0)),
                         None => Err(EBADF),
                     };
                     match host {
@@ -398,7 +427,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                         Some(Entry::File { file, pos }) => file.read(&mut buf).inspect(|&k| {
                             *pos += k as u64;
                         }),
+                        Some(Entry::Stream(s)) => s.read(&mut buf),
                         Some(Entry::Dir { .. }) => return EISDIR,
+                        Some(Entry::Listener(_)) => return ENOTCONN,
                         None => return EBADF,
                     }
                 };
@@ -410,8 +441,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                     return EFAULT;
                 }
                 total += got as u32;
-                // A short read: what is there for now (stdin reads once).
-                if got < len as usize || fd == 0 {
+                // A short read: what is there for now (stdin and sockets read once, as
+                // waiting for more could wait for ever).
+                if got < len as usize || fd == 0 || got == 0 {
                     break;
                 }
             }
@@ -440,7 +472,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                         Some(Entry::File { file, pos }) => file.write_all(&data).inspect(|()| {
                             *pos += data.len() as u64;
                         }),
+                        Some(Entry::Stream(s)) => s.write_all(&data),
                         Some(Entry::Dir { .. }) => return EISDIR,
+                        Some(Entry::Listener(_)) => return ENOTCONN,
                         None => return EBADF,
                     },
                 };
@@ -460,8 +494,10 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_seek",
         |mut c: Caller<'_, Wasi>, fd: u32, offset: i64, whence: u32, out: u32| {
-            let Some(Entry::File { file, pos }) = c.data_mut().files.get(fd) else {
-                return if fd <= 2 { ESPIPE } else { EBADF };
+            let (file, pos) = match c.data_mut().files.get(fd) {
+                Some(Entry::File { file, pos }) => (file, pos),
+                None if fd > 2 => return EBADF,
+                _ => return ESPIPE,
             };
             let base = match whence {
                 0 => 0,
@@ -508,7 +544,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                     let (root, rel) = (*root, rel.clone());
                     files.host(root, &rel)
                 }
-                Some(Entry::File { .. }) => return ENOTDIR,
+                Some(_) => return ENOTDIR,
                 None => return EBADF,
             };
             let entries = match libos::fs::read_dir(&host) {
@@ -606,7 +642,157 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
             }
         },
     )?;
-    Ok(())
+    define_sockets(l)
 }
 
 const ESPIPE: i32 = 70;
+
+/// Gives `entry` a descriptor and writes it at `out`.
+fn give(c: &mut Caller<'_, Wasi>, entry: Entry, out: u32) -> i32 {
+    match c.data_mut().files.add(entry) {
+        Ok(fd) if put(c, out, &fd.to_le_bytes()) => SUCCESS,
+        Ok(_) => EFAULT,
+        Err(e) => e,
+    }
+}
+
+fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
+    l.func_wrap(
+        SEOS,
+        "listen",
+        |mut c: Caller<'_, Wasi>, port: u32, out: u32| {
+            let Ok(port) = u16::try_from(port).map_err(drop).and_then(|p| match p {
+                0 => Err(()),
+                p => Ok(p),
+            }) else {
+                return EINVAL;
+            };
+            if !c.data().files.grants.may_listen(port) {
+                return EACCES;
+            }
+            match TcpListener::bind(port) {
+                Ok(l) => give(&mut c, Entry::Listener(l), out),
+                Err(libos::Error::Exists) => EADDRINUSE,
+                Err(e) => errno(e),
+            }
+        },
+    )?;
+    l.func_wrap(
+        SEOS,
+        "connect",
+        |mut c: Caller<'_, Wasi>, at: u32, len: u32, port: u32, out: u32| {
+            let host = match get_str(&c, at, len) {
+                Ok(h) => h,
+                Err(e) => return e,
+            };
+            let Ok(port) = u16::try_from(port) else {
+                return EINVAL;
+            };
+            if port == 0 || host.is_empty() {
+                return EINVAL;
+            }
+            if !c.data().files.grants.may_connect(&host, port) {
+                return EACCES;
+            }
+            match TcpStream::connect_host(&host, port, None) {
+                Ok(s) => give(&mut c, Entry::Stream(s), out),
+                Err(e) => errno(e),
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "sock_accept",
+        |mut c: Caller<'_, Wasi>, fd: u32, _flags: u32, out: u32| {
+            let got = match c.data_mut().files.get(fd) {
+                Some(Entry::Listener(l)) => l.accept(),
+                Some(_) => return ENOTSOCK,
+                None => return EBADF,
+            };
+            match got {
+                Ok((s, _)) => give(&mut c, Entry::Stream(s), out),
+                Err(e) => errno(e),
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "sock_recv",
+        |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, flags: u32, out: u32, oflags: u32| {
+            // RECV_PEEK and RECV_WAITALL are not offered.
+            if flags != 0 {
+                return ENOSYS;
+            }
+            let Some(&(at, len)) = iovecs(&c, iovs, n).as_deref().and_then(|l| l.first()) else {
+                return if n == 0 { EINVAL } else { EFAULT };
+            };
+            let mut buf = vec![0u8; len as usize];
+            let got = match c.data_mut().files.get(fd) {
+                Some(Entry::Stream(s)) => s.read(&mut buf),
+                Some(Entry::Listener(_)) => return ENOTCONN,
+                Some(_) => return ENOTSOCK,
+                None => return EBADF,
+            };
+            match got {
+                Ok(k)
+                    if put(&mut c, at, &buf[..k])
+                        && put(&mut c, out, &(k as u32).to_le_bytes())
+                        && put(&mut c, oflags, &0u16.to_le_bytes()) =>
+                {
+                    SUCCESS
+                }
+                Ok(_) => EFAULT,
+                Err(e) => errno(e),
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "sock_send",
+        |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, _flags: u32, out: u32| {
+            let Some(list) = iovecs(&c, iovs, n) else {
+                return EFAULT;
+            };
+            let mut total = 0u32;
+            for (at, len) in list {
+                let Some(data) = get_bytes(&c, at, len) else {
+                    return EFAULT;
+                };
+                let sent = match c.data_mut().files.get(fd) {
+                    Some(Entry::Stream(s)) => s.write_all(&data),
+                    Some(Entry::Listener(_)) => return ENOTCONN,
+                    Some(_) => return ENOTSOCK,
+                    None => return EBADF,
+                };
+                if let Err(e) = sent {
+                    return errno(e);
+                }
+                total += len;
+            }
+            if put(&mut c, out, &total.to_le_bytes()) {
+                SUCCESS
+            } else {
+                EFAULT
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "sock_shutdown",
+        |mut c: Caller<'_, Wasi>, fd: u32, how: u32| {
+            let how = match how {
+                1 => Shutdown::Read,
+                2 => Shutdown::Write,
+                3 => Shutdown::Both,
+                _ => return EINVAL,
+            };
+            match c.data_mut().files.get(fd) {
+                Some(Entry::Stream(s)) => s.shutdown(how).map_or_else(errno, |()| SUCCESS),
+                Some(Entry::Listener(_)) => ENOTCONN,
+                Some(_) => ENOTSOCK,
+                None => EBADF,
+            }
+        },
+    )?;
+    Ok(())
+}

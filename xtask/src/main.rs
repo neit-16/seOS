@@ -1824,6 +1824,44 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("its manifest decides"),
         Step::Expect("code=2"),
         Step::Expect("> "),
+        // sockets by a module's net rules only. Nothing given: no network; a
+        // manifest's port only; the web example reached from here and from the host.
+        Step::Send("run /usr/share/wasm/netprobe.wasm\r"),
+        Step::Expect("netprobe: listen 2, connect 2"),
+        Step::Expect("netprobe: no network"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/examples/web.wasm 82; echo code=$?\r"),
+        Step::Expect("cannot listen on 82: Permission denied"),
+        Step::Expect("code=1"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/examples/web.wasm &\r"),
+        Step::Expect("web: serving on port 80"),
+        Step::Send(
+            "run --net 'connect tcp localhost:80' /usr/share/wasm/netprobe.wasm get localhost 80\r",
+        ),
+        Step::Expect("HTTP/1.0 200 OK"),
+        Step::Expect("Hello from WebAssembly on seOS"),
+        Step::Expect("netprobe: got "),
+        Step::Expect("> "),
+        Step::Do(&wasm_web_from_host),
+        Step::Send("run /usr/share/wasm/examples/counter.wasm &\r"),
+        Step::Expect("counter: counting on port 8081"),
+        Step::Send(
+            "run --net 'connect tcp localhost:8081' /usr/share/wasm/netprobe.wasm get localhost 8081 | grep hits; run --net 'connect tcp localhost:8081' /usr/share/wasm/netprobe.wasm get localhost 8081 | grep hits\r",
+        ),
+        Step::Expect("hits: 1"),
+        Step::Expect("hits: 2"),
+        Step::Expect("> "),
+        Step::Send("echo one two three | run /usr/share/wasm/examples/wc.wasm\r"),
+        Step::Expect("      1       3      14"),
+        Step::Expect("> "),
+        Step::Send("run --dir /etc /usr/share/wasm/examples/grep.wasm daemon /etc/services\r"),
+        Step::Expect("[daemon httpd]"),
+        Step::Expect("> "),
+        // A process is named as the command was: `run`.
+        Step::Send("kill run; echo kill-code=$?\r"),
+        Step::Expect("kill-code=0"),
+        Step::Expect("> "),
         // A WebAssembly daemon for svcd from the next boot (the reboot below).
         Step::Send(
             "mkdir /var/lib/beat; echo '[daemon beat]' >> /etc/services; echo 'binary = /bin/wasm' >> /etc/services; echo 'args = /usr/share/wasm/beat.wasm' >> /etc/services; echo 'user = root' >> /etc/services; echo beat-set\r",
@@ -1832,6 +1870,39 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("> "),
         Step::Do(&wasm_over_ssh),
     ]
+}
+
+/// the host's `GET /` of the WebAssembly web server (`web.wasm` on the guest's
+/// port 80, the host's 8080), as a browser on the Mac does; then 8 MB from it, timed.
+fn wasm_web_from_host() -> Result {
+    use std::io::{Read, Write};
+    let get = |path: &str| -> std::result::Result<Vec<u8>, String> {
+        let mut s = std::net::TcpStream::connect("127.0.0.1:8080")
+            .map_err(|e| format!("port 8080: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| e.to_string())?;
+        write!(s, "GET {path} HTTP/1.0\r\n\r\n").map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out)
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        Ok(out)
+    };
+    let page = String::from_utf8_lossy(&get("/")?).into_owned();
+    if !page.starts_with("HTTP/1.0 200 OK") || !page.contains("Hello from WebAssembly on seOS") {
+        return Err(format!("wasm web page from the host: {page:?}"));
+    }
+    let start = Instant::now();
+    let body = get("/bytes/8000000")?;
+    let secs = start.elapsed().as_secs_f64();
+    if body.len() < 8_000_000 {
+        return Err(format!("wasm web: {} bytes of 8000000", body.len()));
+    }
+    println!(
+        "wasm web: page from the host through 8080; 8 MB in {:.0} ms ({:.1} MB/s)",
+        secs * 1000.0,
+        8.0 / secs
+    );
+    Ok(())
 }
 
 /// `run hello.wasm` in an SSH session: its output and exit code come back (the earlier goal).
@@ -4370,6 +4441,13 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("time run /usr/share/wasm/hello.wasm\r"),
                 Step::Expect("real "),
                 Step::Expect("> "),
+                // the WebAssembly web server, 8 MB over the loopback (into /root/b: /tmp
+                // holds 2 MiB).
+                Step::Send("run /usr/share/wasm/examples/web.wasm &\r"),
+                Step::Expect("web: serving on port 80"),
+                Step::Send("fetch -v -o /root/b http://localhost/bytes/8000000; kill run\r"),
+                Step::Expect("fetch: body in "),
+                Step::Expect("> "),
                 input(
                     r#"[{"type":"abs","data":{"axis":"x","value":9000}},{"type":"abs","data":{"axis":"y","value":9000}}]"#,
                 ),
@@ -4452,12 +4530,18 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
             .ok()
     };
     let mut m = Vec::new();
+    // Whose body the next "body in" line is: the HTTPS server's, or web.wasm's.
+    let mut body = "https_mbps";
     for l in out.lines() {
+        if l.contains("fetch: connected to localhost:80 ") {
+            body = "wasm_http_mbps";
+        }
         if l.contains("fetch: connected to 10.0.2.2:18443") {
+            body = "https_mbps";
             m.extend(number(l, " in ").map(|v| ("tls_connect_us".to_string(), v)));
         }
         if l.starts_with("fetch: body in ") {
-            m.extend(number(l, ", ").map(|v| ("https_mbps".to_string(), v)));
+            m.extend(number(l, ", ").map(|v| (body.to_string(), v)));
         }
         // `time run hello.wasm`, the only `time` in the session.
         if let Some(ms) = l
@@ -4771,7 +4855,9 @@ fn install_programs(tree: &Path) -> Result {
         .arg(root().join("tests/wasm/Cargo.toml")))?;
     let modules = tree.join("usr/share/wasm");
     fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
-    for m in ["hello", "trap", "probe", "files", "escape", "beat"] {
+    for m in [
+        "hello", "trap", "probe", "files", "escape", "beat", "netprobe",
+    ] {
         let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
         fs::copy(&built, modules.join(format!("{m}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
@@ -4788,6 +4874,29 @@ fn install_programs(tree: &Path) -> Result {
     fs::write(boxed.join("inside.txt"), "inside the box\n").map_err(|e| e.to_string())?;
     let _ = fs::remove_file(boxed.join("out"));
     std::os::unix::fs::symlink("/etc", boxed.join("out")).map_err(|e| e.to_string())?;
+    // the examples (examples/wasm), with their manifests and pages.
+    let examples = root().join("examples/wasm");
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+        ])
+        .arg(examples.join("Cargo.toml")))?;
+    let shown = modules.join("examples");
+    fs::create_dir_all(shown.join("www")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(tree.join("var/lib/counter")).map_err(|e| e.to_string())?;
+    for m in ["web", "counter", "wc", "grep"] {
+        let built = examples.join(format!("target/wasm32-wasip1/release/{m}.wasm"));
+        fs::copy(&built, shown.join(format!("{m}.wasm")))
+            .map_err(|e| format!("{}: {e}", built.display()))?;
+    }
+    for f in ["web.toml", "counter.toml", "www/index.html"] {
+        fs::copy(examples.join(f), shown.join(f)).map_err(|e| format!("{f}: {e}"))?;
+    }
     // The module the fuzzer found: 638,280 imports claimed in 86 bytes.
     fs::copy(
         root().join("tests/wasm/bad/import-count.wasm"),

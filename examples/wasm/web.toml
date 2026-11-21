@@ -1,0 +1,4 @@
+# What web.wasm is given: its pages, and port 80 to listen on (the host's 8080 forwards there).
+dirs = ["/usr/share/wasm/examples/www:/www"]
+net = ["listen tcp 80"]
+memory_mib = 4

@@ -1,5 +1,6 @@
 //! What a WebAssembly module may reach (ADR-37): paths inside the directories it was
 //! given, and its manifest (`app.toml` beside `app.wasm`). No I/O here: host tested.
+//! ADR-38: the network a module may use (`net`).
 #![no_std]
 
 extern crate alloc;
@@ -40,6 +41,64 @@ pub struct Grants {
     pub dirs: Vec<(String, String)>,
     pub env: Vec<String>,
     pub memory_mib: Option<u32>,
+    pub net: Vec<NetRule>,
+}
+
+/// One network permission; `None` is `*` (any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetRule {
+    /// `listen tcp PORT`
+    Listen(Option<u16>),
+    /// `connect tcp HOST:PORT` (a name or an address, as the module gives it)
+    Connect(Option<String>, Option<u16>),
+}
+
+/// `listen tcp 8080`, `listen tcp *`, `connect tcp example.com:443`, `connect tcp *:443`.
+pub fn net_rule(spec: &str) -> Result<NetRule, String> {
+    let bad =
+        || alloc::format!("{spec}: expected \"listen tcp PORT\" or \"connect tcp HOST:PORT\"");
+    let port = |p: &str| match p {
+        "*" => Ok(None),
+        p => p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .map(Some)
+            .ok_or_else(bad),
+    };
+    let words: Vec<&str> = spec.split_whitespace().collect();
+    match words[..] {
+        ["listen", "tcp", p] => Ok(NetRule::Listen(port(p)?)),
+        ["connect", "tcp", hp] => {
+            let (host, p) = hp.rsplit_once(':').ok_or_else(bad)?;
+            let host = match host.trim_start_matches('[').trim_end_matches(']') {
+                "" => return Err(bad()),
+                "*" => None,
+                h => Some(h.to_ascii_lowercase()),
+            };
+            Ok(NetRule::Connect(host, port(p)?))
+        }
+        _ => Err(bad()),
+    }
+}
+
+impl Grants {
+    pub fn may_listen(&self, port: u16) -> bool {
+        self.net
+            .iter()
+            .any(|r| matches!(r, NetRule::Listen(p) if p.is_none_or(|p| p == port)))
+    }
+
+    /// `host` as the module names it (a name is not resolved to match an address rule).
+    pub fn may_connect(&self, host: &str, port: u16) -> bool {
+        self.net.iter().any(|r| match r {
+            NetRule::Connect(h, p) => {
+                h.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(host))
+                    && p.is_none_or(|p| p == port)
+            }
+            _ => false,
+        })
+    }
 }
 
 /// The most memory a manifest may ask for, in MiB (a program's own limit is 16 MiB).
@@ -59,7 +118,8 @@ pub fn dir_grant(spec: &str) -> Result<(String, String), String> {
 }
 
 /// Reads a manifest: `key = value` lines, `#` comments. Keys: `dirs` (a list of `host[:guest]`),
-/// `env` (a list of `NAME` or `NAME=value`), `memory_mib` (a number). A TOML subset: strings in
+/// `env` (a list of `NAME` or `NAME=value`), `memory_mib` (a number), `net` (a list of
+/// `net_rule`s). A TOML subset: strings in
 /// double quotes, lists on one line.
 pub fn manifest(text: &str) -> Result<Grants, String> {
     let mut g = Grants::default();
@@ -108,7 +168,12 @@ pub fn manifest(text: &str) -> Result<Grants, String> {
                 }
                 g.memory_mib = Some(mib);
             }
-            _ => return Err(err("unknown key (dirs, env, memory_mib)")),
+            "net" => {
+                for r in list(value).ok_or_else(|| err("net is a list of strings"))? {
+                    g.net.push(net_rule(&r).map_err(|e| err(&e))?);
+                }
+            }
+            _ => return Err(err("unknown key (dirs, env, memory_mib, net)")),
         }
     }
     Ok(g)
@@ -117,7 +182,13 @@ pub fn manifest(text: &str) -> Result<Grants, String> {
 /// `["a", "b"]` (a comment may follow); `None` if it is not a one-line list of plain strings.
 fn list(value: &str) -> Option<Vec<String>> {
     let inner = value.strip_prefix('[')?;
-    let (inner, rest) = inner.split_once(']')?;
+    // The first `]` outside quotes ends the list (`"[::1]:22"` holds one).
+    let mut quoted = false;
+    let end = inner.bytes().position(|b| {
+        quoted ^= b == b'"';
+        b == b']' && !quoted
+    })?;
+    let (inner, rest) = (&inner[..end], &inner[end + 1..]);
     let rest = rest.trim();
     if !(rest.is_empty() || rest.starts_with('#')) {
         return None;
@@ -231,6 +302,11 @@ mod tests {
     fn bad_manifests() {
         for bad in [
             "net = true",
+            "net = [\"listen udp 53\"]",
+            "net = [\"listen tcp 0\"]",
+            "net = [\"connect tcp example.com\"]",
+            "net = [\"connect tcp :443\"]",
+            "colour = 1",
             "dirs = /tmp",
             "dirs = [\"tmp\"]",
             "dirs = [\"/a/../etc:/\"]",
@@ -243,5 +319,21 @@ mod tests {
         ] {
             assert!(manifest(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn network_rules() {
+        let g = manifest(
+            "net = [\"listen tcp 8080\", \"connect tcp *:443\", \"connect tcp Example.com:*\", \"connect tcp [::1]:22\"]",
+        )
+        .unwrap();
+        assert!(g.may_listen(8080) && !g.may_listen(8081));
+        assert!(g.may_connect("anything.org", 443) && !g.may_connect("anything.org", 80));
+        assert!(g.may_connect("example.COM", 80) && !g.may_connect("example.net", 80));
+        assert!(g.may_connect("::1", 22) && !g.may_connect("::1", 23));
+        // No rule, no network.
+        let none = Grants::default();
+        assert!(!none.may_listen(8080) && !none.may_connect("example.com", 443));
+        assert_eq!(net_rule("listen tcp *"), Ok(NetRule::Listen(None)));
     }
 }

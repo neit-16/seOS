@@ -1,5 +1,12 @@
 # Changelog
 
+## networking for WebAssembly
+
+- Modules use TCP sockets (ADR-38): WASI's `sock_accept`, `sock_recv`, `sock_send` and `sock_shutdown`, plus seOS's own `listen` and `connect` (import module `seos`). WASI Preview 1 has no call that opens a socket. Rust's `TcpListener` and `TcpStream` work on the descriptor they return.
+- A module has no network unless its manifest gives it (`net = ["listen tcp 8080", "connect tcp *:443"]`) or `run --net` does. Otherwise opening a socket fails with `EACCES`. The firewall still applies.
+- `examples/wasm`: a web server, an HTTP hit counter, `wc` and `grep` in Rust, with a build guide. They are on the disk in `/usr/share/wasm/examples`. `run /usr/share/wasm/examples/web.wasm &` serves the Mac's browser at http://localhost:8080.
+- `bench` measures the WebAssembly web server (`wasm_http_mbps`, with no budget).
+
 ## files, manifests and WebAssembly daemons
 
 - Modules read and write files in the directories they are given (`run --dir /data:/ app.wasm`; ADR-37). Nothing leads out: `..`, absolute paths, symbolic links (seOS follows none) and made-up descriptors all fail. They can also sleep and read stdin.

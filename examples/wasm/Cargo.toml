@@ -1,0 +1,19 @@
+# Example WebAssembly programs for seOS: build with
+#   cargo build --release --target wasm32-wasip1
+# and run them with `run` (see README.md). Not part of seOS's workspace.
+[workspace]
+
+[package]
+name = "seos-examples"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+name = "seos"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true

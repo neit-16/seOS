@@ -5,4 +5,5 @@
 /kernel/util_libs
 /logs
 /tests/wasm/target
+/examples/wasm/target
 /graphify-out

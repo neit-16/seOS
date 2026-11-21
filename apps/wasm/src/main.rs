@@ -5,6 +5,8 @@
 //!
 //! ADR-37: files in the directories it is given (`files.rs`), from its manifest
 //! (`app.toml` beside `app.wasm`) or, without one, from `--dir` and `--env`.
+//!
+//! ADR-38: sockets, by the manifest's `net` rules or `--net`; none without.
 #![no_std]
 #![no_main]
 
@@ -46,7 +48,7 @@ const OFFERED: &[&str] = &[
 /// A module's linear memory may grow to this much unless its manifest says less (earlier
 /// brings real limits).
 const MEMORY_MAX_MIB: u32 = sandbox::MEMORY_MAX_MIB;
-const USAGE: &str = "usage: run [--dir path[:as]]... [--env NAME[=value]]... <module.wasm> [args]";
+const USAGE: &str = "usage: run [--dir path[:as]]... [--env NAME[=value]]... [--net 'listen tcp PORT' | 'connect tcp HOST:PORT']... <module.wasm> [args]";
 
 struct Wasi {
     args: Vec<String>,
@@ -77,6 +79,13 @@ fn main(args: libos::Args) -> i64 {
                 }
             },
             "--env" => cli.env.push(String::from(value)),
+            "--net" => match sandbox::net_rule(value) {
+                Ok(r) => cli.net.push(r),
+                Err(e) => {
+                    eprintln!("run: {e}");
+                    return 2;
+                }
+            },
             _ => {
                 eprintln!("{USAGE}");
                 return 2;
@@ -100,7 +109,9 @@ fn main(args: libos::Args) -> i64 {
     let has_manifest = matches!(manifest, Ok(Some(_)));
     let grants = match manifest {
         Ok(Some(_)) if given => {
-            eprintln!("run: {path}: its manifest decides what it is given (no --dir or --env)");
+            eprintln!(
+                "run: {path}: its manifest decides what it is given (no --dir, --env or --net)"
+            );
             return 2;
         }
         Ok(Some(m)) => m,
@@ -126,6 +137,7 @@ fn main(args: libos::Args) -> i64 {
             .collect()
     };
     let mib = grants.memory_mib.unwrap_or(MEMORY_MAX_MIB);
+    let files = files::Files::new(grants);
     let state = Wasi {
         // The module's own argv: its path first, as a command's name.
         args: argv[i..].iter().map(|&a| String::from(a)).collect(),
@@ -133,7 +145,7 @@ fn main(args: libos::Args) -> i64 {
         limits: StoreLimitsBuilder::new()
             .memory_size((mib as usize) << 20)
             .build(),
-        files: files::Files::new(grants.dirs),
+        files,
     };
     match run(&bytes, state) {
         Ok(code) => code,

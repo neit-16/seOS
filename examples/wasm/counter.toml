@@ -1,0 +1,4 @@
+# What counter.wasm is given: a directory for its count, and port 8081 to listen on.
+dirs = ["/var/lib/counter:/data"]
+net = ["listen tcp 8081"]
+memory_mib = 2

@@ -11,10 +11,10 @@
   "fetch_bytes": 813424,
   "httpd_bytes": 674992,
   "sshd_bytes": 211840,
-  "bin_bytes": 3266968,
-  "system_disk_bytes": 3912028,
-  "rust_loc": 33252,
+  "bin_bytes": 3283776,
+  "system_disk_bytes": 4252082,
+  "rust_loc": 33514,
   "deps": 20,
   "ram_headless_bytes": 8269824,
-  "sshd_ready_us": 28367
+  "sshd_ready_us": 27820
 }
