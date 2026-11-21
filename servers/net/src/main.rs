@@ -417,6 +417,26 @@ impl Net {
         })
     }
 
+    /// A global IPv6 address: not only site-local (fec0::/10, QEMU's) or unique local
+    /// (fc00::/7), which reach no farther than their network. Without one, IPv4 addresses are
+    /// tried first (RFC 6724's "prefer matching scope"): QEMU's NAT gives fec0::/64 but takes
+    /// no IPv6 to the Internet, and every connection to a host with both waited for two IPv6
+    /// attempts (500 ms).
+    fn ipv6_global(&self) -> bool {
+        self.iface.as_ref().is_some_and(|i| {
+            i.ip_addrs().iter().any(|a| match a {
+                IpCidr::Ipv6(c) => {
+                    let s = c.address().segments()[0];
+                    !c.address().is_unicast_link_local()
+                        && !c.address().is_loopback()
+                        && s & 0xffc0 != 0xfec0
+                        && s & 0xfe00 != 0xfc00
+                }
+                IpCidr::Ipv4(_) => false,
+            })
+        })
+    }
+
     fn sock(&mut self, badge: u64, h: u64) -> Result<&mut Sock, Status> {
         let client = client_of(badge);
         self.socks
@@ -828,7 +848,12 @@ impl Net {
                     write_addr(shm, 0, IpEndpoint::new(IpAddress::Ipv6(a), 0));
                     return now(Reply::Now(Response::ok(1)));
                 }
-                let job = resolver::Job::new(name, &self.search(), self.ipv6_routable());
+                let job = resolver::Job::new(
+                    name,
+                    &self.search(),
+                    self.ipv6_routable(),
+                    self.ipv6_global(),
+                );
                 let wait = Wait::Resolve { job };
                 Ok(self.defer(ctx, badge, wait, Some(CONNECT_MS * 1000)))
             }
@@ -2242,7 +2267,7 @@ impl Net {
             let mut job = n
                 .job
                 .take()
-                .unwrap_or_else(|| resolver::Job::new(&n.server, &[], false));
+                .unwrap_or_else(|| resolver::Job::new(&n.server, &[], false, false));
             match self.resolve_step(&mut job) {
                 None => n.job = Some(job),
                 Some(Ok(addrs)) => {

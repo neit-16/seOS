@@ -260,6 +260,10 @@ fn main() {
             args.get(4).map(String::as_str),
         ),
         Some("stress") => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
+        Some("repeat") => match (args.get(1).and_then(|n| n.parse().ok()), args.get(2)) {
+            (Some(n), Some(line)) => repeat(n, line),
+            _ => Err("usage: cargo xtask repeat <n> '<command line>'".into()),
+        },
         Some("image") => image(
             // `image` makes the VirtualBox disk unless `--platform qemu-efi` asks for QEMU's.
             if platform == Platform::QemuEfi { platform } else { Platform::Vbox },
@@ -2920,6 +2924,19 @@ fn boot_with(log: &str, cmd: Command, steps: &[Step]) -> Result<String> {
 /// each expected string in order, sends input. `alive` is polled every second while waiting, to
 /// fail fast when the machine stops. Returns everything printed, and saves it, pass or fail, to
 /// `log_dir()/<log>.log`.
+/// Whether the Mac reaches https://example.com now (curl, 5 s), for failure messages.
+fn host_online() -> &'static str {
+    let ok = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-m", "5", "https://example.com"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        "the Mac reached example.com just after"
+    } else {
+        "the Mac did NOT reach example.com just after: its own network may be down"
+    }
+}
+
 fn drive(
     log: &str,
     mut console: impl Read + Send + 'static,
@@ -3018,6 +3035,10 @@ fn drive(
     }
     let path = log_dir().join(format!("{log}.log"));
     let mut text = out.clone();
+    // Whether the Mac itself reached the Internet just then: steps that go out (example.com,
+    // 8.8.8.8, NTP) failed while its own network was down for a minute (with curl
+    // alongside: the same seconds).
+    let result = result.map_err(|e| format!("{e} ({})", host_online()));
     if let Err(e) = &result {
         text.push_str(&format!("\n--- FAILED: {e}\n"));
     }
@@ -5398,6 +5419,14 @@ fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<Stri
     while vm_info("VMState").is_some_and(|s| s != "poweroff" && s != "aborted") {
         thread::sleep(Duration::from_millis(200));
     }
+    // VirtualBox's own log (its NAT, its devices) beside ours: it keeps only the last four
+    // runs, and the guest cannot see why the NAT reached nothing outside (3 runs in 102).
+    if let Some(dir) = vm_info("LogFldr") {
+        let _ = fs::copy(
+            Path::new(&dir).join("VBox.log"),
+            log_dir().join(format!("{log}-VBox.log")),
+        );
+    }
     result
 }
 
@@ -5484,6 +5513,54 @@ mod tests {
 /// it on QEMU (`-m 256M`, as CI): `stress` (10,000 programs, 100 open files, the disk
 /// filled and emptied, 1,000 TCP connections), with free memory back within 2 %; then each
 /// IPC server fuzzed for `fuzz_secs` by an ordinary user; then text mode in `-m 128M`.
+/// one boot (QEMU, release build), then `line` run `n` times as root; every line
+/// that reports a failure, and `net`'s DNS notes, are printed with their counts. For failures
+/// too rare to catch in `test` (a DNS lookup failing in 2 runs of 39).
+fn repeat(n: usize, line: &str) -> Result {
+    let loader = build(Platform::Qemu, true, false)?;
+    host_server()?;
+    disk_image(&qemu_disk(), None)?;
+    SESSION_SECS.store(600 + 15 * n as u64, Ordering::Relaxed);
+    let cmd = format!("{line}; echo repeat-done\r");
+    let mut steps = vec![
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root\r"),
+        Step::Expect("New password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("Retype new password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+    ];
+    for _ in 0..n {
+        steps.extend([
+            Step::Send(&cmd),
+            Step::Expect("repeat-done"),
+            Step::Expect("> "),
+        ]);
+    }
+    let out = boot("repeat", &loader, &steps);
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    let out = out?;
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for l in out.lines().map(str::trim_end).filter(|l| {
+        ["not found", "timed out", "refused", "error", "net: dns:"]
+            .iter()
+            .any(|w| l.contains(w))
+    }) {
+        match seen.iter_mut().find(|s| s.0 == l) {
+            Some(s) => s.1 += 1,
+            None => seen.push((l.to_string(), 1)),
+        }
+    }
+    println!("repeat: {n} runs of {line:?}");
+    for (l, k) in &seen {
+        println!("{k:>5}  {l}");
+    }
+    Ok(())
+}
+
 fn stress(fuzz_secs: u64) -> Result {
     let loader = build(Platform::Qemu, true, false)?;
     host_server()?;

@@ -2,6 +2,12 @@
 
 ## the network card's driver as its own process
 
+Open risks:
+- RAM at boot 22.6 → 20.5 MiB: the xHCI driver's DMA region 2 MiB → 512 KiB (it uses 64 KiB); a network card's virtio region 512 → 256 KiB.
+- A window over 1 MiB is made of 2 MiB large pages: 2 of `init`'s CSlots instead of about 770.
+- Without a global IPv6 address, names resolve to IPv4 addresses first: connections on QEMU in 32–90 ms instead of about 550.
+- `cargo xtask repeat <n> '<command line>'`: one boot, the command n times, failures counted. A failed test step says whether the Mac reached example.com; VirtualBox sessions keep `VBox.log`.
+
 - `nic` (ADR-35): the virtio-net driver runs as its own process, one per card (`nic0`... in `svc list`, `[nic]` in `services.conf`). Frames go through shared rings; `net` keeps TCP/IP, the firewall, `capture` and loopback.
 - A crashed or restarted `nic` comes back without breaking connections: a 48 MiB `scp` through `svc restart nic0` arrives whole, the SSH sessions stay open.
 - virtio-mmio cards (QEMU `virt`) as well as PCI: `init` finds them in the DTB; `virtio_net::Bus` drives both.

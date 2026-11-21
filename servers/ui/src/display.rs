@@ -196,7 +196,8 @@ impl Window {
     }
 
     fn pixels(&self) -> *const u32 {
-        (abi::SURFACES + self.client * abi::SURFACE_MAX) as *const u32
+        let len = self.rect.w as usize * self.rect.h as usize * 4;
+        (abi::SURFACES + self.client * abi::SURFACE_MAX + abi::surface_offset(len)) as *const u32
     }
 
     pub fn tty(&self) -> Option<usize> {

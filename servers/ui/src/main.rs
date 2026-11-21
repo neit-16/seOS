@@ -635,7 +635,7 @@ impl Ui {
         let field = |i: u32| (arg >> (16 * i)) as u16;
         let (w, h) = (field(0) as i32, field(1) as i32);
         let len = w as usize * h as usize * 4;
-        if w == 0 || h == 0 || len > abi::SURFACE_MAX {
+        if w == 0 || h == 0 || abi::surface_offset(len) + len > abi::SURFACE_MAX {
             return Response::err(Status::TooLarge);
         }
         let title = shm_text(badge, title_len);

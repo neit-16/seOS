@@ -201,6 +201,11 @@ impl Xhci {
         self.op + 0x400 + 0x10 * (port as usize - 1)
     }
 
+    /// Bytes of the DMA region used so far (its high-water mark).
+    pub fn dma_used(&self) -> usize {
+        self.next_page * PAGE
+    }
+
     /// A zeroed page of the DMA region: (virtual, physical).
     fn page(&mut self) -> Result<(usize, u64), Error> {
         let off = match self.free_pages.pop() {

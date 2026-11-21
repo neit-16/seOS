@@ -102,7 +102,9 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn new(name: &str, search: &[String], ipv6: bool) -> Job {
+    /// `ipv6`: also ask for IPv6 addresses (AAAA); `v6_first`: ask for them first, so they are
+    /// tried first (only with a global IPv6 address of our own).
+    pub fn new(name: &str, search: &[String], ipv6: bool, v6_first: bool) -> Job {
         let name = name.trim_end_matches('.');
         let mdns = name.to_ascii_lowercase().ends_with(".local");
         // A single label is tried with the search domains first, then as is.
@@ -115,11 +117,11 @@ impl Job {
             Vec::new()
         };
         names.push(name.into());
-        let mut types = Vec::new();
-        if ipv6 {
-            types.push(dns::AAAA);
-        }
-        types.push(dns::A);
+        let types = match (ipv6, v6_first) {
+            (true, true) => alloc::vec![dns::AAAA, dns::A],
+            (true, false) => alloc::vec![dns::A, dns::AAAA],
+            (false, _) => alloc::vec![dns::A],
+        };
         Job {
             names,
             name: 0,

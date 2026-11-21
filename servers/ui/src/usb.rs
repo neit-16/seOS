@@ -68,6 +68,10 @@ pub struct Input {
     pub max: Vec<(u32, u32)>,
 }
 
+/// The controller's DMA memory: 64 KiB used on QEMU with a keyboard and a tablet,
+/// so 512 KiB leaves room for more devices; was 2 MiB (`abi::DMA_SIZE`).
+const DMA_LEN: usize = 512 << 10;
+
 impl Usb {
     /// Finds the xHCI controller, starts it and sets up what is plugged in. `saved` collects
     /// other signals meanwhile.
@@ -79,13 +83,13 @@ impl Usb {
             .find(|d| d.class == 0x0c0330)
             .ok_or_else(|| String::from("no xHCI controller on the PCIe bus"))?;
         let mmio = libos::sys::map_pci(dev.bdf, 0).map_err(|e| format!("BAR 0: {e:?}"))?;
-        let dma_pa = libos::sys::dma_alloc(abi::DMA_SIZE).map_err(|e| format!("DMA: {e:?}"))?;
+        let dma_pa = libos::sys::dma_alloc(DMA_LEN).map_err(|e| format!("DMA: {e:?}"))?;
         libos::sys::pci_irq(dev.irq).map_err(|e| format!("IRQ: {e:?}"))?;
         let mut delay = |ms: u32| {
             let _ = libos::sleep(Duration::from_millis(ms as u64));
         };
         // SAFETY: init mapped BAR 0 at `mmio` and the DMA region at abi::DMA for ui.
-        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, abi::DMA_SIZE, &mut delay) }
+        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, DMA_LEN, &mut delay) }
             .map_err(|e| format!("controller: {e:?}"))?;
         log(&format!(
             "ui: xHCI {:04x}:{:04x}, {} ports, irq {}",
@@ -106,6 +110,11 @@ impl Usb {
         for port in ports.into_iter().rev() {
             usb.attach(port, saved, log);
         }
+        log(&format!(
+            "ui: xHCI DMA: {} of {} KiB used",
+            usb.xhci.dma_used() >> 10,
+            DMA_LEN >> 10
+        ));
         ack_irq();
         Ok(usb)
     }

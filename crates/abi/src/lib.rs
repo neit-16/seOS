@@ -968,6 +968,14 @@ pub const FW_CFG: usize = 0x40_0007_0000;
 /// A program's surface memory (`ui::SURFACE`), shared with `ui`.
 pub const SURFACE: usize = 0x54_0000_0000;
 pub const SURFACE_MAX: usize = 16 << 20;
+
+/// Where a surface of `len` bytes starts, from `SURFACE` (in its program) and from the
+/// program's place in `SURFACES` (in `ui`): past 1 MiB it is made of 2 MiB large pages from
+/// the second 2 MiB on, so it never needs the page table a small surface left in the first
+///. The surface ends within `SURFACE_MAX`.
+pub const fn surface_offset(len: usize) -> usize {
+    if len > 1 << 20 { 2 << 20 } else { 0 }
+}
 /// `ui` only: every program's surface memory, `SURFACE_MAX` apart by process index.
 pub const SURFACES: usize = 0x60_0000_0000;
 /// Where `devices` maps bus 0 of the PCIe configuration space (ECAM, 1 MiB).

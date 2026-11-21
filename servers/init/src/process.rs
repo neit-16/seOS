@@ -2969,7 +2969,8 @@ impl Processes {
     /// `SURFACE`: `len` bytes for program `client`, charged to it, mapped in it and in `ui`
     /// (whole 2 MiB pieces as large pages). Its previous surface memory is freed first.
     fn surface(&mut self, ui: usize, client: usize, len: usize) -> Result<(), SpawnError> {
-        if len > abi::SURFACE_MAX {
+        let base = abi::surface_offset(len);
+        if base + len > abi::SURFACE_MAX {
             return Err(SpawnError::TooManyArgs);
         }
         let (ui_ep, ui_vspace) = self.procs[ui]
@@ -2987,14 +2988,29 @@ impl Processes {
         let (owner, vspace) = (owner_of(client), cap(p.vspace));
         let old = core::mem::take(&mut p.display);
         res::with(|r| old.iter().try_for_each(|&s| r.free(s))).expect("free surface");
-        let len = len.next_multiple_of(PAGE);
+        // Past 1 MiB, whole 2 MiB large pages (at `surface_offset`, apart from small surfaces'
+        // page tables): two CSlots each instead of two a 4 KiB page (a 760 x 520 window took
+        // about 770 of init's 16,384; the fourth window found none). At most 1 MiB
+        // more RAM a window.
+        let len = if len > LARGE / 2 {
+            len.next_multiple_of(LARGE)
+        } else {
+            len.next_multiple_of(PAGE)
+        };
         let mut slots = Vec::with_capacity(2 * len / PAGE);
-        let at = abi::SURFACES + client * abi::SURFACE_MAX;
+        let at = abi::SURFACES + client * abi::SURFACE_MAX + base;
         let result = res::with(|r| -> Result<(), SpawnError> {
             let mut off = 0;
             while off < len {
                 let large = off % LARGE == 0 && len - off >= LARGE;
-                let frame = map_new(r, owner, vspace, abi::SURFACE + off, Rights::RW, large)?;
+                let frame = map_new(
+                    r,
+                    owner,
+                    vspace,
+                    abi::SURFACE + base + off,
+                    Rights::RW,
+                    large,
+                )?;
                 slots.push(frame);
                 let copy = r.alloc_copy(owner)?;
                 slots.push(copy);

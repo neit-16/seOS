@@ -93,7 +93,8 @@ impl Nic {
             if tail == p.tx_head.load(Acquire) || !self.card.can_send() {
                 break;
             }
-            let n = (p.tx_len[(tail % SLOTS) as usize].load(Relaxed) as usize).min(SLOT);
+            // net's length is not trusted: past a bounce slot, the driver would panic.
+            let n = (p.tx_len[(tail % SLOTS) as usize].load(Relaxed) as usize).min(card::MAX_FRAME);
             let mut frame = self.card.new_tx_buffer(n);
             frame.packet_mut().copy_from_slice(&slot(TX, tail)[..n]);
             let _ = self.card.send(frame);

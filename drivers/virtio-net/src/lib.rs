@@ -16,12 +16,14 @@ pub use virtio_drivers;
 use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction};
 use virtio_drivers::{BufferDirection, PAGE_SIZE, PhysAddr};
 
-/// Room for the two virtqueues' rings (64 descriptors each fit in a few pages).
-const QUEUE_AREA: usize = 64 << 10;
-/// A bounce buffer: one Ethernet frame plus the virtio header.
-pub const SLOT: usize = 2048;
-/// 64 receive buffers, 64 frames being sent, some slack.
-const SLOTS: usize = 160;
+/// Room for the two virtqueues' rings: a 64-descriptor queue takes 2 pages (4 in all), so
+/// this is twice that.
+const QUEUE_AREA: usize = 32 << 10;
+/// A bounce buffer: one Ethernet frame (1514 bytes) plus the virtio header (12).
+pub const SLOT: usize = 1536;
+/// 64 receive buffers, 64 frames being sent, some slack. With the queue area: 248 KiB, so a
+/// card's region is a 256 KiB piece (384 KiB before took a 512 KiB one).
+const SLOTS: usize = 144;
 /// Bytes of the DMA region this crate uses; the rest is the caller's.
 pub const DRIVER_AREA: usize = QUEUE_AREA + SLOTS * SLOT;
 /// The virtqueue pages of a small region (one small queue).

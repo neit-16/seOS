@@ -11,6 +11,8 @@ use virtio_net::virtio_drivers::{Error as VirtioError, Result as VirtioResult};
 pub const QUEUE: usize = 64;
 /// Receive buffer: a full Ethernet frame plus the virtio header, one bounce slot.
 pub const BUF_LEN: usize = virtio_net::SLOT;
+/// The largest frame to send: what fits in a bounce slot after the virtio header.
+pub const MAX_FRAME: usize = virtio_net::SLOT - 12;
 /// The card: `virtio-drivers`' raw driver, with frames sent without waiting. /// `VirtIONet::send` waited for the device to finish each frame (about 45 µs on QEMU), so a
 /// 6 KB socket write cost 220 µs and SFTP downloads stayed at 18 MB/s. A sent frame's buffer
 /// is kept until the device gives it back; the bounce slots (`virtio_net::Hal`) hold the bytes.

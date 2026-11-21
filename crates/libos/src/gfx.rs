@@ -112,7 +112,9 @@ impl Surface {
         // SAFETY: ui had init map width × height pixels at SURFACE before `new` returned; the
         // program is single-threaded and `&mut self` keeps this the only reference.
         unsafe {
-            core::slice::from_raw_parts_mut(abi::SURFACE as *mut u32, self.width * self.height)
+            let len = self.width * self.height;
+            let at = abi::SURFACE + abi::surface_offset(len * 4);
+            core::slice::from_raw_parts_mut(at as *mut u32, len)
         }
     }
 
