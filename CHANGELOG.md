@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased — copying files over SSH
+## 0.2.0 — headless, less RAM, virtio-rng
+
+Version 0.2.0: SSH and a headless build for edge devices.
+
+- A headless build (`--headless` for `build`, `run`, `test`, `vbox-test`, `image`; ADR-34): no screen, desktop or USB, a serial console and SSH. Idle with `sshd` and a shell: 6.7 MiB of RAM (budget 12 MB). `sshd` listens 32 ms after the machine starts (budget 1 s).
+- `login`, `sudo`, `passwd` and `sshd` give Argon2's 8 MiB back after each password check (`init::SCRATCH`, `libos::Scratch`). `login` after a login: 380 KiB, was 8.6 MiB.
+- `DMA_ALLOC` of 1 MiB or less uses small pages, so smaller regions cost less. The headless build passes `dma_kib=512` to `fs` (a 488 KiB cache) and `tcp_buffers=20` to `net` (a 1 MiB region).
+- `devices` mixes 64 bytes from a virtio-rng into its random pool when the machine has one (QEMU `-device virtio-rng-pci`, which `run` and `test` add).
+- `budget` measures `ram_headless_bytes` and `sshd_ready_us`.
+- Fixed in `net` (found by `vbox-test --headless`; ADR-34):
+  - a listener left with no socket refused every connection for good: listeners are topped up whenever a buffer is free, and take an orphaned closing socket's buffer when none is;
+  - sockets in CLOSING or LAST-ACK waited 10 s for ACKs that VirtualBox's NAT never sends: now at most 2 s;
+  - a request after a quiet spell found no free buffer though some could be freed: closing sockets are reaped before each request.
+- `net` says `net: no free TCP buffer (…)` with the states holding them, at most every 10 s.
+- Tests: `df`'s table is waited for before the next command (its echo could land inside the table).
+
+## copying files over SSH
 
 - `scp` and `sftp` from the Mac.
   - `sshd` runs `sftp-server` (SFTP v3) as the user who logged in, so permissions apply.

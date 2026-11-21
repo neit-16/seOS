@@ -24,10 +24,16 @@ pub const SLOT: usize = 2048;
 const SLOTS: usize = 160;
 /// Bytes of the DMA region this crate uses; the rest is the caller's.
 pub const DRIVER_AREA: usize = QUEUE_AREA + SLOTS * SLOT;
+/// The virtqueue pages of a small region (one small queue).
+pub const SMALL_QUEUE_AREA: usize = 16 << 10;
 
 struct State {
     va: usize,
     pa: u64,
+    /// Bytes for the virtqueues, then bounce slots in use: `QUEUE_AREA` and `SLOTS` for a
+    /// card; less for a small device in a small region (`devices`' virtio-rng).
+    queue_area: usize,
+    slots: usize,
     /// Next free page of the queue area (queues are made once and never freed).
     next_page: usize,
     /// Bounce slots in use (bit per slot).
@@ -45,6 +51,8 @@ unsafe impl Sync for Global {}
 static STATE: Global = Global(UnsafeCell::new(State {
     va: 0,
     pa: 0,
+    queue_area: QUEUE_AREA,
+    slots: SLOTS,
     next_page: 0,
     used: [0; SLOTS.div_ceil(64)],
     bars: [(0, 0); 6],
@@ -56,12 +64,18 @@ fn state() -> &'static mut State {
     unsafe { &mut *STATE.0.get() }
 }
 
-/// Registers the DMA region: `len` (at least `DRIVER_AREA`) bytes mapped at `va`, physically
-/// contiguous from `pa`.
+/// Registers the DMA region: `len` bytes mapped at `va`, physically contiguous from `pa`. At
+/// least `DRIVER_AREA` for a network card; a smaller region (at least `SMALL_QUEUE_AREA` and one
+/// slot) gets a small queue area and as many slots as fit.
 pub fn init_dma(va: usize, pa: u64, len: usize) {
-    assert!(len >= DRIVER_AREA, "DMA region too small");
+    let (queue_area, slots) = if len >= DRIVER_AREA {
+        (QUEUE_AREA, SLOTS)
+    } else {
+        assert!(len >= SMALL_QUEUE_AREA + SLOT, "DMA region too small");
+        (SMALL_QUEUE_AREA, (len - SMALL_QUEUE_AREA) / SLOT)
+    };
     let s = state();
-    (s.va, s.pa, s.next_page) = (va, pa, 0);
+    (s.va, s.pa, s.next_page, s.queue_area, s.slots) = (va, pa, 0, queue_area, slots);
 }
 
 /// Registers a BAR the caller mapped: physical address `pa` is at `va`.
@@ -82,7 +96,10 @@ unsafe impl virtio_drivers::Hal for Hal {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         let s = state();
         let off = s.next_page * PAGE_SIZE;
-        assert!(off + pages * PAGE_SIZE <= QUEUE_AREA, "virtqueue area full");
+        assert!(
+            off + pages * PAGE_SIZE <= s.queue_area,
+            "virtqueue area full"
+        );
         s.next_page += pages;
         let va = (s.va + off) as *mut u8;
         // SAFETY: inside the queue area, which nothing else uses.
@@ -109,11 +126,11 @@ unsafe impl virtio_drivers::Hal for Hal {
         let s = state();
         let len = buffer.len();
         assert!(len <= SLOT, "buffer larger than a bounce slot");
-        let i = (0..SLOTS)
+        let i = (0..s.slots)
             .find(|&i| s.used[i / 64] & (1 << (i % 64)) == 0)
             .expect("bounce slots exhausted");
         s.used[i / 64] |= 1 << (i % 64);
-        let off = QUEUE_AREA + i * SLOT;
+        let off = s.queue_area + i * SLOT;
         if direction != BufferDirection::DeviceToDriver {
             // SAFETY: `buffer` is valid for `len` bytes (the trait's contract); the slot is ours.
             unsafe {
@@ -130,7 +147,7 @@ unsafe impl virtio_drivers::Hal for Hal {
     unsafe fn unshare(paddr: PhysAddr, buffer: NonNull<[u8]>, direction: BufferDirection) {
         let s = state();
         let off = (paddr - s.pa) as usize;
-        let i = (off - QUEUE_AREA) / SLOT;
+        let i = (off - s.queue_area) / SLOT;
         if direction != BufferDirection::DriverToDevice {
             // SAFETY: as in `share`; the device has finished with the slot.
             unsafe {

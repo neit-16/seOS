@@ -40,6 +40,18 @@ libos::entry!(main);
 
 /// Each TCP socket's buffers: 16 KiB each way (the plan's budget).
 const TCP_BUF: usize = 16 << 10;
+/// TCP buffer pairs: as many as fit in `abi::DMA_SIZE` (52), or `tcp_buffers=` (headless builds,
+///); the DMA region is then only as large as they need.
+static TCP_CHUNKS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new((abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF));
+
+fn tcp_chunks() -> usize {
+    TCP_CHUNKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn dma_len() -> usize {
+    virtio_net::DRIVER_AREA + tcp_chunks() * 2 * TCP_BUF
+}
 /// Sockets of all kinds, all clients together.
 const MAX_SOCKETS: usize = 64;
 /// Listening sockets kept ready per listener (connections arriving together).
@@ -57,6 +69,8 @@ const PING_MAX_V6: usize = 1452;
 const UDP_MAX_V6: usize = 1452;
 /// A closed TCP socket keeps its buffers this long to send what is left and its FIN.
 const LINGER_MS: u64 = 10_000;
+/// A closing socket whose peer has closed too (CLOSING, LAST-ACK) waits this long for its ACKs.
+const FIN_LINGER_MS: u64 = 2_000;
 /// First local port for outgoing connections and `UDP_BIND` of port 0.
 const EPHEMERAL: u16 = 49152;
 
@@ -345,6 +359,8 @@ struct Net {
     chunks: Chunks,
     /// Closed TCP sockets sending their last data: socket, chunk, when to drop them anyway.
     closing: Vec<(SocketHandle, usize, u64)>,
+    /// When `note_no_buffers` last spoke (µs).
+    no_buffers_noted: u64,
     pending: Vec<Pending>,
     dhcp: Option<SocketHandle>,
     resolver: resolver::Settings,
@@ -2286,6 +2302,10 @@ impl Net {
     /// One run of the stack and of the waiting calls; `true` if its last poll changed a
     /// socket (data that arrived then, from loopback, waits for the next run).
     fn pump_once(&mut self, ctx: &mut Ctx) -> bool {
+        if self.iface.is_none() || self.nic.is_none() {
+            return false;
+        }
+        self.reap_closing(now_us());
         let (Some(iface), Some(nic)) = (self.iface.as_mut(), self.nic.as_mut()) else {
             return false;
         };
@@ -2320,17 +2340,116 @@ impl Net {
         // Data just written to sockets goes out now.
         let changed =
             iface.poll(instant(), nic, &mut self.sockets) == PollResult::SocketStateChanged;
+        self.reap_closing(at);
+        changed
+    }
+
+    /// Frees the buffers of closing sockets that are done (see the rule inside), then tops up
+    /// the listeners with them. Runs before the stack too: a SYN arriving after a
+    /// burst then finds a listening socket instead of a reset.
+    fn reap_closing(&mut self, at: u64) {
         let mut closing = core::mem::take(&mut self.closing);
         closing.retain(|&(handle, chunk, until)| {
-            let st = self.sockets.get::<tcp::Socket>(handle).state();
-            let done = matches!(st, tcp::State::Closed | tcp::State::TimeWait) || until <= at;
+            let socket = self.sockets.get::<tcp::Socket>(handle);
+            let st = socket.state();
+            // Both FINs exchanged: the peer has nothing more to say, only ACKs are missing. They
+            // get FIN_LINGER_MS, not the whole linger: VirtualBox's NAT never ACKs after its host
+            // side closed (15 of a headless machine's 20 buffers waited 10 s in CLOSING
+            // after a burst of connections, and new ones were refused meanwhile).
+            let finished = matches!(st, tcp::State::Closing | tcp::State::LastAck)
+                && (socket.send_queue() == 0 || at + (LINGER_MS - FIN_LINGER_MS) * 1000 >= until);
+            let done =
+                matches!(st, tcp::State::Closed | tcp::State::TimeWait) || finished || until <= at;
             if done {
                 self.drop_tcp(handle, chunk);
             }
             !done
         });
         self.closing = closing;
-        changed
+        self.refill_listeners();
+    }
+
+    /// No free TCP buffer for a listener: how many sockets are in each state (closing ones
+    /// apart), at most every 10 s.
+    fn note_no_buffers(&mut self) {
+        let at = now_us();
+        if at < self.no_buffers_noted + 10_000_000 {
+            return;
+        }
+        self.no_buffers_noted = at;
+        let mut counts: alloc::collections::BTreeMap<alloc::string::String, usize> =
+            alloc::collections::BTreeMap::new();
+        for sock in self.socks.iter().flatten() {
+            let handles: Vec<SocketHandle> = match &sock.kind {
+                Kind::Tcp(h, _) => alloc::vec![*h],
+                Kind::Listen(_, ready) => ready.iter().map(|&(h, _)| h).collect(),
+                Kind::Udp(_) => Vec::new(),
+            };
+            for h in handles {
+                let st = alloc::format!("{}", self.sockets.get::<tcp::Socket>(h).state());
+                *counts.entry(st).or_default() += 1;
+            }
+        }
+        for &(h, _, _) in &self.closing {
+            let st = alloc::format!("closing {}", self.sockets.get::<tcp::Socket>(h).state());
+            *counts.entry(st).or_default() += 1;
+        }
+        let parts: Vec<alloc::string::String> = counts
+            .iter()
+            .map(|(st, n)| alloc::format!("{n} {st}"))
+            .collect();
+        eprintln!("net: no free TCP buffer ({})", parts.join(", "));
+    }
+
+    /// Listeners keep `BACKLOG` listening sockets. One that could not be replaced at `accept`
+    /// (no free buffer then) is replaced once a buffer is free again, and one that fell back to
+    /// `Closed` (a handshake reset) listens again. 40 garbage connections on a
+    /// headless machine's 20 buffers left sshd's port refusing connections for good.
+    fn refill_listeners(&mut self) {
+        for i in 0..self.socks.len() {
+            let Some(Sock {
+                kind: Kind::Listen(port, ready),
+                ..
+            }) = self.socks[i].as_mut()
+            else {
+                continue;
+            };
+            let port = *port;
+            for &(s, _) in ready.iter() {
+                let socket = self.sockets.get_mut::<tcp::Socket>(s);
+                if socket.state() == tcp::State::Closed {
+                    let _ = socket.listen(port);
+                }
+            }
+            let missing = BACKLOG.saturating_sub(ready.len());
+            for _ in 0..missing {
+                // No free buffer: the oldest closing socket gives its own. Its program closed it
+                // and it is only waiting for ACKs; a listener with no socket would refuse every
+                // new connection (a burst of 40 connections through VirtualBox's NAT
+                // left 18 in CLOSING, and the retries that came with them were reset).
+                let new = match self.new_tcp() {
+                    Ok(n) => Ok(n),
+                    Err(_) if !self.closing.is_empty() => {
+                        let (handle, chunk, _) = self.closing.remove(0);
+                        self.drop_tcp(handle, chunk);
+                        self.new_tcp()
+                    }
+                    Err(e) => Err(e),
+                };
+                let Ok((s, c)) = new else {
+                    self.note_no_buffers();
+                    return;
+                };
+                let _ = self.sockets.get_mut::<tcp::Socket>(s).listen(port);
+                if let Some(Sock {
+                    kind: Kind::Listen(_, ready),
+                    ..
+                }) = self.socks[i].as_mut()
+                {
+                    ready.push((s, c));
+                }
+            }
+        }
     }
 
     /// A connect that failed or timed out frees its socket.
@@ -2385,6 +2504,11 @@ impl Net {
                 _ => None,
             }))
             .chain(self.closing.iter().map(|c| Some(c.2)))
+            // A closing socket's shorter wait (CLOSING, LAST-ACK: `reap_closing`); a passed one
+            // belongs to another state, and would wake `net` every tick.
+            .chain(self.closing.iter().map(|c| {
+                Some(c.2.saturating_sub((LINGER_MS - FIN_LINGER_MS) * 1000)).filter(|&t| t > at)
+            }))
             // The clock: an attempt's deadline, else the hourly sync; its name lookup's deadline.
             .chain(self.ntp.as_ref().map(|n| {
                 Some(if n.deadline != 0 {
@@ -2441,6 +2565,11 @@ fn apply(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>) {
 
 impl Handler for Net {
     fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        // Closing sockets that are done give their buffers back first: after a quiet spell, the
+        // first request (a connect) found none free though some could be.
+        if self.iface.is_some() {
+            self.reap_closing(now_us());
+        }
         let reply = match self.handle_request(ctx, badge, req) {
             Ok(r) => r,
             Err(s) => Reply::Now(Response::err(s)),
@@ -2591,8 +2720,8 @@ fn start_card() -> Result<(nic::Card, u8, u16, usize), String> {
             *slot = va;
         }
     }
-    let dma_pa = libos::sys::dma_alloc(abi::DMA_SIZE).map_err(|e| alloc::format!("DMA: {e:?}"))?;
-    virtio_net::init_dma(abi::DMA, dma_pa, abi::DMA_SIZE);
+    let dma_pa = libos::sys::dma_alloc(dma_len()).map_err(|e| alloc::format!("DMA: {e:?}"))?;
+    virtio_net::init_dma(abi::DMA, dma_pa, dma_len());
     let mut root = PciRoot::new(virtio_net::Config { va: config });
     let function = DeviceFunction {
         bus: 0,
@@ -2634,7 +2763,15 @@ fn start_card() -> Result<(nic::Card, u8, u16, usize), String> {
     Ok((card, (status & 1) as u8, dev.irq, device_cfg))
 }
 
-fn main(_args: libos::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
+    if let Some(n) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("tcp_buffers="))
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let most = (abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF);
+        TCP_CHUNKS.store(n.clamp(4, most), core::sync::atomic::Ordering::Relaxed);
+    }
     let mut net = setup();
     server::run_owing(&mut *net, Some(&net_page().waiting))
 }
@@ -2669,7 +2806,7 @@ fn setup() -> Box<Net> {
         let _ = socket.bind(resolver::MDNS_PORT);
         sockets.add(socket)
     };
-    let chunks = (abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF);
+    let chunks = tcp_chunks();
     let mut net = Net {
         nic: None,
         iface: None,
@@ -2680,6 +2817,7 @@ fn setup() -> Box<Net> {
             used: vec![false; chunks],
         },
         closing: Vec::new(),
+        no_buffers_noted: 0,
         pending: Vec::new(),
         dhcp: None,
         resolver: resolver::Settings::default(),

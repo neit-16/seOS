@@ -76,8 +76,11 @@ fn main(args: libos::Args) -> i64 {
         }
     };
     let _ = listener.set_nonblocking(true);
+    // The time since the machine started (its counter starts with it): the edge budget is
+    // 1 s to a listening sshd.
     println!(
-        "sshd: listening on port {PORT}; host key {}",
+        "sshd: listening on port {PORT} ({} ms after start); host key {}",
+        libos::now().as_millis(),
         public_line(&key)
     );
     let mut conns: Vec<Conn> = Vec::new();

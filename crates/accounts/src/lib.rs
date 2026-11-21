@@ -51,26 +51,23 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Argon2's working memory (`m` KiB), kept between checks: a long-running program (`sshd`,
-///) asking for 8 MiB anew each time ran out of its 16 MiB after the first.
-struct Memory(core::cell::RefCell<Vec<argon2::Block>>);
-// SAFETY: seOS programs are single-threaded.
-unsafe impl Sync for Memory {}
-static MEMORY: Memory = Memory(core::cell::RefCell::new(Vec::new()));
-
-/// Argon2id of `password` with `salt`: `m` KiB of memory, `t` passes, 32 bytes.
+/// Argon2id of `password` with `salt`: `m` KiB of memory, `t` passes, 32 bytes. The memory is
+/// scratch memory, back in the pool when this returns: `login` and `sshd` kept
+/// 8 MiB each for good before. (earlier kept it between checks, because `sshd` asking its
+/// heap for 8 MiB anew each time ran out of its 16 MiB after the first.)
 pub fn argon(m: u32, t: u32, password: &str, salt: &[u8]) -> Option<[u8; 32]> {
     let params = argon2::Params::new(m, t, 1, Some(32)).ok()?;
     let blocks = params.block_count();
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut memory = MEMORY.0.borrow_mut();
-    if memory.len() < blocks {
-        let more = blocks - memory.len();
-        memory.try_reserve_exact(more).ok()?;
-        memory.resize(blocks, argon2::Block::default());
-    }
+    let mut scratch = libos::Scratch::new(blocks * size_of::<argon2::Block>()).ok()?;
+    let bytes = scratch.bytes();
+    // SAFETY: `bytes` is page-aligned (Block wants 64), long enough for `blocks` Blocks, and
+    // zeroed (a valid Block: plain u64s); it lives until `scratch` is dropped, after the hash.
+    let memory = unsafe {
+        core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<argon2::Block>(), blocks)
+    };
     let mut out = [0u8; 32];
-    a.hash_password_into_with_memory(password.as_bytes(), salt, &mut out, &mut memory[..blocks])
+    a.hash_password_into_with_memory(password.as_bytes(), salt, &mut out, memory)
         .ok()?;
     Some(out)
 }

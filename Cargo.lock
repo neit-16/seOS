@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "accounts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "libos",
@@ -95,7 +95,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipc",
  "libos",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "cmdline"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "cmov"
@@ -252,7 +252,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "coreutils"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "cmdline",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "demo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipc",
  "libos",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "desk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libos",
  "widgets",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "devices"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "ipc",
@@ -419,6 +419,7 @@ dependencies = [
  "server",
  "sha2",
  "usertimer",
+ "virtio-net",
 ]
 
 [[package]]
@@ -445,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "dns"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ed25519"
@@ -479,7 +480,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elf"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "enumn"
@@ -494,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "ext2"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "fallible-iterator"
@@ -510,7 +511,7 @@ checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
 
 [[package]]
 name = "fetch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "libos",
@@ -531,15 +532,15 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "firewall"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "font"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "cmdline",
@@ -552,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cfg"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "generic-array"
@@ -645,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "httpd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "libos",
@@ -664,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "init"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "dlmalloc",
@@ -700,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "itertools"
@@ -735,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "libos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "cmdline",
@@ -762,7 +763,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "login"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "accounts",
@@ -790,7 +791,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "dns",
@@ -814,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "nvme"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "object"
@@ -914,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "pl011"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "poly1305"
@@ -1004,7 +1005,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ramfb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fw-cfg",
 ]
@@ -1056,7 +1057,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "resource"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ring"
@@ -1138,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "sample"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libos",
 ]
@@ -1416,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipc",
  "libos",
@@ -1435,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "cmdline",
@@ -1543,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "sshd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "accounts",
@@ -1616,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "svcd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "libos",
@@ -1646,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "font",
 ]
@@ -1673,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "libos",
@@ -1697,7 +1698,7 @@ checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
  "font",
@@ -1745,11 +1746,11 @@ dependencies = [
 
 [[package]]
 name = "usb-hid"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "usertimer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sel4-sys",
 ]
@@ -1776,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "virtio-drivers",
  "zerocopy",
@@ -1805,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "widgets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "font",
 ]
@@ -1911,14 +1912,14 @@ dependencies = [
 
 [[package]]
 name = "x509"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "xhci"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "xml"
@@ -1937,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "sha2",

@@ -1300,7 +1300,7 @@ fn find_partition(disk: &mut nvme::Nvme) -> Result<Option<(u64, u64)>, nvme::Err
 /// commands in flight, and a write read back in the free sectors before the first partition.
 fn selftest(disk: &mut nvme::Nvme) -> Result<(), nvme::Error> {
     let bs = disk.block_size as u64;
-    let slots = (abi::DMA_SIZE - nvme::RESERVED) / nvme::MAX_IO;
+    let slots = (cache::dma_len() - nvme::RESERVED) / nvme::MAX_IO;
     let len = (16usize << 20).min((disk.blocks * bs) as usize);
     let start = libos::now();
     let mut off = 0;
@@ -1351,13 +1351,26 @@ fn start_disk() -> Result<nvme::Nvme, String> {
         .find(|d| d.class >> 8 == 0x0108)
         .ok_or_else(|| String::from("no NVMe controller on the PCIe bus"))?;
     let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
-    let dma_pa = libos::sys::dma_alloc(abi::DMA_SIZE).map_err(|e| alloc::format!("DMA: {e:?}"))?;
+    let dma_pa =
+        libos::sys::dma_alloc(cache::dma_len()).map_err(|e| alloc::format!("DMA: {e:?}"))?;
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
     // SAFETY: init mapped BAR 0 at `regs` and the DMA region at abi::DMA for this process.
     unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa) }.map_err(|e| alloc::format!("{e:?}"))
 }
 
 fn main(args: libos::Args) -> i64 {
+    // `dma_kib=<n>` (headless builds): a smaller DMA region, so a smaller cache.
+    if let Some(kib) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("dma_kib="))
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let len = (kib << 10).clamp(nvme::RESERVED + 64 * cache::BLOCK, abi::DMA_SIZE);
+        cache::DMA_LEN.store(
+            len.next_multiple_of(abi::PAGE),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let mut disk = match start_disk() {
         Ok(d) => d,
         Err(e) => {

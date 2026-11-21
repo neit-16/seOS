@@ -214,6 +214,43 @@ pub fn grow(bytes: usize) -> Result<*mut u8> {
         .map(|a| a as *mut u8)
 }
 
+/// Memory needed only for a moment: fresh zeroed pages at `abi::SCRATCH`, given
+/// back to the pool when dropped. One at a time per program.
+pub struct Scratch {
+    len: usize,
+}
+
+static SCRATCH_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+impl Scratch {
+    pub fn new(len: usize) -> Result<Scratch> {
+        use core::sync::atomic::Ordering;
+        if len == 0 || SCRATCH_TAKEN.swap(true, Ordering::Acquire) {
+            return Err(Error::WouldBlock); // one scratch at a time
+        }
+        match init().control(abi::init::SCRATCH, len as u64) {
+            Ok(_) => Ok(Scratch { len }),
+            Err(e) => {
+                SCRATCH_TAKEN.store(false, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: init mapped `len` bytes at SCRATCH for this program; only this value (one at a
+        // time) hands them out, for as long as it lives.
+        unsafe { core::slice::from_raw_parts_mut(abi::SCRATCH as *mut u8, self.len) }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = init().control(abi::init::SCRATCH, 0);
+        SCRATCH_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Defines the program's entry point: `libos::entry!(main);` with `fn main(args: libos::Args) -> i64`.
 #[macro_export]
 macro_rules! entry {

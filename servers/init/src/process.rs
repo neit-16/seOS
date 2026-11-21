@@ -172,6 +172,8 @@ struct Process {
     net_frames: Vec<Slot>,
     /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
     exec_frames: Vec<Slot>,
+    /// The frames of its scratch memory (`SCRATCH`), freed when it asks for none.
+    scratch_frames: Vec<Slot>,
     /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
     /// framebuffer (`FRAMEBUFFER`). Freed when replaced.
     display: Vec<Slot>,
@@ -562,7 +564,10 @@ impl Processes {
             }
         };
         let quirk = self.hw.as_ref().is_some_and(|h| h.uart_quirk);
-        let fw_cfg = self.hw.as_ref().and_then(|h| h.fw_cfg);
+        // Headless: no screen, so ui is not given the device ramfb is set up through.
+        let fw_cfg = (!cfg!(feature = "headless"))
+            .then(|| self.hw.as_ref().and_then(|h| h.fw_cfg))
+            .flatten();
         let mut strings = alloc::vec!["ui"];
         if quirk {
             strings.push("imsc-inverted");
@@ -684,7 +689,10 @@ impl Processes {
                 abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
             )
             .map_err(kernel)?;
-        if let Some(start) = self.ui_usb_start {
+        // Headless: no USB keyboard or mouse to look for.
+        if let Some(start) = self.ui_usb_start
+            && !cfg!(feature = "headless")
+        {
             cap::<sel4::cap_type::Notification>(start).signal();
         }
         Ok(())
@@ -868,11 +876,14 @@ impl Processes {
             // Its notification died with the old fs; the slot is already empty.
             let _ = res::delete(old);
         }
-        let fs_args: &[&str] = if cfg!(feature = "selftest") {
-            &["--selftest"]
-        } else {
-            &[]
-        };
+        let mut fs_args: Vec<&str> = Vec::new();
+        if cfg!(feature = "selftest") {
+            fs_args.push("--selftest");
+        }
+        // Headless: a 512 KiB cache instead of 2 MiB (the disk is little used).
+        if cfg!(feature = "headless") {
+            fs_args.push("dma_kib=512");
+        }
         if let Some(old) = self.fs_power.take() {
             let _ = res::delete(old);
         }
@@ -1000,7 +1011,7 @@ impl Processes {
             Kind::Net,
             image,
             "net",
-            &["net"],
+            &net_args(),
             PRIO_NET,
             None,
             (0, 0, 0),
@@ -1758,6 +1769,7 @@ impl Processes {
             pci: Vec::new(),
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
+            scratch_frames: Vec::new(),
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
@@ -2118,6 +2130,10 @@ impl Processes {
                     }
                 }
             }
+            abi::init::SCRATCH => match self.scratch(index, req.offset as usize) {
+                Ok(()) => Response::ok(0),
+                Err(e) => Response::err(e.status()),
+            },
             abi::init::EXEC_BUFFER => match self.exec_buffer(index, req.offset as usize) {
                 Ok(()) => Response::ok(0),
                 Err(e) => {
@@ -2659,17 +2675,51 @@ impl Processes {
         }
     }
 
-    /// `DMA_ALLOC`: one 2 MiB page (physically contiguous) mapped at `abi::DMA`; its address.
+    /// `DMA_ALLOC`: `len` bytes of physically contiguous memory mapped at `abi::DMA`; its
+    /// address. 2 MiB: one large page. Less (headless builds): an untyped piece of the
+    /// next power of two, retyped into small pages in order, so only that much is charged.
     fn dma_alloc(&mut self, index: usize, len: u64) -> Result<u64, SpawnError> {
         if len == 0 || len > abi::DMA_SIZE as u64 {
             return Err(SpawnError::TooManyArgs);
         }
         let p = self.procs[index].as_ref().unwrap();
         let (owner, vspace) = (owner_of(index), p.vspace);
-        res::with(|r| {
-            let frame = r.alloc(owner, FrameObjectType::LargePage.blueprint())?;
-            vspace::map(r, owner, cap(vspace), frame, abi::DMA, Rights::RW)?;
-            r.paddr(frame).ok_or(SpawnError::NoSuchProgram)
+        let len = (len as usize).next_multiple_of(PAGE);
+        if len > LARGE / 2 {
+            return res::with(|r| {
+                let frame = r.alloc(owner, FrameObjectType::LargePage.blueprint())?;
+                vspace::map(r, owner, cap(vspace), frame, abi::DMA, Rights::RW)?;
+                r.paddr(frame).ok_or(SpawnError::NoSuchProgram)
+            });
+        }
+        let bits = len.next_power_of_two().trailing_zeros() as usize;
+        res::with(|r| -> Result<u64, SpawnError> {
+            if r.ram_free() < SYSTEM_RESERVE + (1 << bits) {
+                return Err(ResError::OutOfMemory.into());
+            }
+            let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
+            for k in 0..len / PAGE {
+                let frame = r.alloc_copy(owner)?;
+                cap::<sel4::cap_type::Untyped>(ut)
+                    .untyped_retype(
+                        &FrameObjectType::GRANULE.blueprint(),
+                        &sel4::init_thread::slot::CNODE
+                            .cap()
+                            .absolute_cptr_for_self(),
+                        frame as usize,
+                        1,
+                    )
+                    .map_err(kernel)?;
+                vspace::map(
+                    r,
+                    owner,
+                    cap(vspace),
+                    frame,
+                    abi::DMA + k * PAGE,
+                    Rights::RW,
+                )?;
+            }
+            r.paddr(ut).ok_or(SpawnError::NoSuchProgram)
         })
     }
 
@@ -2812,6 +2862,41 @@ impl Processes {
         mapped
     }
 
+    /// `SCRATCH`: frees process `index`'s scratch memory, then maps `len` bytes of fresh memory
+    /// at `SCRATCH` (whole 2 MiB pieces as large pages: one CSlot each).
+    fn scratch(&mut self, index: usize, len: usize) -> Result<(), SpawnError> {
+        if len > abi::SCRATCH_MAX {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let p = self.procs[index].as_mut().unwrap();
+        let old = core::mem::take(&mut p.scratch_frames);
+        res::with(|r| old.iter().try_for_each(|&f| r.free(f))).expect("free scratch memory");
+        let (owner, vspace) = (owner_of(index), p.vspace);
+        let len = len.next_multiple_of(PAGE);
+        let mut frames = Vec::new();
+        let mut off = 0;
+        let mapped = res::with(|r| -> Result<(), SpawnError> {
+            while off < len {
+                let large = off % LARGE == 0 && len - off >= LARGE;
+                frames.push(map_new(
+                    r,
+                    owner,
+                    cap(vspace),
+                    abi::SCRATCH + off,
+                    Rights::RW,
+                    large,
+                )?);
+                off += if large { LARGE } else { PAGE };
+            }
+            Ok(())
+        });
+        if mapped.is_err() {
+            res::with(|r| frames.drain(..).try_for_each(|f| r.free(f))).expect("free scratch");
+        }
+        self.procs[index].as_mut().unwrap().scratch_frames = frames;
+        mapped
+    }
+
     /// Frees process `index`'s `EXEC` buffer (unmapping it from the process).
     fn free_exec(&mut self, index: usize) {
         if let Some(p) = self.procs[index].as_mut() {
@@ -2937,6 +3022,16 @@ impl Processes {
         p.brk = end;
         start
     }
+}
+
+/// `net`'s arguments. Headless: 20 TCP connections at once instead of 52, a 1 MiB
+/// DMA region.
+fn net_args() -> Vec<&'static str> {
+    let mut args = alloc::vec!["net"];
+    if cfg!(feature = "headless") {
+        args.push("tcp_buffers=20");
+    }
+    args
 }
 
 /// Whether `image` is the `/bin/login` built with this system: same length, same SHA-256

@@ -8,6 +8,7 @@
 
 mod pci;
 mod random;
+mod rng;
 
 use core::sync::atomic::Ordering;
 
@@ -358,6 +359,16 @@ fn main(args: libos::Args) -> i64 {
         slew: None,
         sleepers: [None; SLEEPERS],
     };
+    // virtio-rng, when there is one.
+    let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);
+    match rng::read(list) {
+        Ok(bytes) => {
+            devices.random.add_bytes(&bytes);
+            libos::println!("devices: virtio-rng: 64 bytes mixed into the random pool");
+        }
+        Err("none") => {}
+        Err(e) => libos::println!("devices: virtio-rng not used: {e}"),
+    }
     // Nothing is printed from here on (prints go through ui, which may now call devices).
     let _ = libos::Handle::from_slot(abi::CAP_INIT).control(abi::init::DEVICES_READY, 0);
     server::run_owing(&mut devices, Some(&dev_page().waiting))

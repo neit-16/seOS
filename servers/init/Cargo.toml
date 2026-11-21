@@ -1,6 +1,6 @@
 [package]
 name = "init"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [features]
@@ -8,6 +8,8 @@ edition = "2024"
 panic-test = []
 # Boot-time self-tests and METRIC lines (`cargo xtask test`, `budget`, `bench`, `vbox-test`).
 selftest = []
+# an edge device's build: no screen, no USB; ui is the serial console only.
+headless = []
 
 [dependencies]
 abi.workspace = true

@@ -18,7 +18,7 @@ To remove seOS: right-click **seOS** in VirtualBox → **Remove… → Delete al
 
 ## What the VM has
 
-1 CPU, 1 GB of RAM (the least VirtualBox allows for ARM; seOS uses about 32 MB of it with the desktop), a 256 MB disk (it grows as files are written; the OVA holds only what is used), the network through NAT (the Mac's port 8080 reaches seOS's port 80), a USB keyboard and tablet, and the screen at 1920 × 1080. Audio and the serial port are off.
+1 CPU, 1 GB of RAM (the least VirtualBox allows for ARM; seOS uses about 32 MB of it with the desktop), a 256 MB disk (it grows as files are written; the OVA holds only what is used), the network through NAT (the Mac's ports reach seOS's: 8080 its web server on port 80, 8443 its HTTPS server, 2222 its SSH server on port 22), a USB keyboard and tablet, and the screen at 1920 × 1080. Audio and the serial port are off.
 
 ## Troubleshooting
 

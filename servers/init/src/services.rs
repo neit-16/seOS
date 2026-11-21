@@ -45,6 +45,9 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "smc",
             "pci-config",
             "init-alarm",
+            // a virtio-rng, when the machine has one.
+            "pci-device",
+            "dma",
         ],
         Which::Fs => &[
             "console",

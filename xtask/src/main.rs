@@ -9,7 +9,7 @@ use std::sync::{OnceLock, mpsc};
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
 /// `release`: the disk is the same on every build from the same sources.
 static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 /// Every file time in a release disk: 2026-11-17 00:00 UTC.
 const RELEASE_EPOCH: u64 = 1_794_873_600;
 
@@ -91,6 +91,13 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// BOOT_TIMEOUT, whose SFTP steps pushed the session past 120 s: each run then
 /// "timed out" wherever it happened to be, which looked like a lost console.
 const DEMO_TIMEOUT: Duration = Duration::from_secs(600);
+/// `--headless`: init built without screen and USB, and a disk without the desktop.
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn headless() -> bool {
+    HEADLESS.load(Ordering::Relaxed)
+}
+
 /// How long one console session may take; `stress` raises it.
 static SESSION_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(BOOT_TIMEOUT.as_secs());
@@ -162,6 +169,10 @@ const BUDGETS: &[(&str, u64)] = &[
     ("sshd_bytes", 1 << 20),
     // /bin may be 4 MiB (programs with crypto).
     ("bin_bytes", 4 << 20),
+    // the headless build idle with sshd and a shell: 12 MB (stretch 8);
+    // sshd listening within 1 s of the machine starting (init's self-tests left out).
+    ("ram_headless_bytes", 12 << 20),
+    ("sshd_ready_us", 1_000_000),
     // no limit on lines (0: measured and reported only); 32 dependencies.
     ("rust_loc", 0),
     ("deps", 32),
@@ -211,6 +222,7 @@ fn main() {
         let _ = DISK_SIZE_MIB.set(mib);
     }
     let release = flag("--release");
+    HEADLESS.store(flag("--headless"), Ordering::Relaxed);
     let platform = match args.iter().skip_while(|a| *a != "--platform").nth(1) {
         Some(p) if p == "vbox" => Ok(Platform::Vbox),
         Some(p) if p == "qemu-efi" => Ok(Platform::QemuEfi),
@@ -265,7 +277,7 @@ fn main() {
         Some("m1") => m1(platform),
         Some("setup") => setup(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
-        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--disk-mib N]".into()),
+        _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--headless] [--disk-mib N]".into()),
     });
     if let Err(e) = result {
         eprintln!("xtask: {e}");
@@ -688,8 +700,12 @@ fn build_init(release: bool, selftest: bool) -> Result<PathBuf> {
     if release {
         cmd.arg("--release");
     }
-    if selftest {
-        cmd.args(["--features", "selftest"]);
+    let features: Vec<&str> = [("selftest", selftest), ("headless", headless())]
+        .into_iter()
+        .filter_map(|(f, on)| on.then_some(f))
+        .collect();
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
     }
     sh(&mut cmd)?;
     let profile = if release { "release" } else { "debug" };
@@ -786,6 +802,8 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::8443-:8443,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18481-:81,hostfwd=tcp:127.0.0.1:18482-:82,hostfwd=udp:127.0.0.1:15353-:5353"
         })
         .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
+        // the host's random generator (`devices` mixes 64 bytes in at start).
+        .args(["-device", "virtio-rng-pci,addr=0x4"])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
         .args([
             "-device",
@@ -3104,6 +3122,9 @@ fn demo_steps<'a>(
         Step::Expect("cat: /nosuch: no such file or directory"),
         Step::Send("df\r"),
         Step::Expect("MOUNTED ON"),
+        // The whole table first: typing on at once put the next command's echo inside it
+        // (headless builds).
+        Step::Expect("> "),
         // A crash of fs: init starts it again and reconnects the shell.
         Step::Send("sync\r"),
         Step::Send("fscrash\r"),
@@ -3596,7 +3617,12 @@ fn test(verbose: bool) -> Result {
         &demo_steps(
             &typed,
             &junk,
-            qemu_usb_steps(),
+            // Headless: no keyboard, mouse or desktop; every other step the same.
+            if headless() {
+                Vec::new()
+            } else {
+                qemu_usb_steps()
+            },
             ipv6_steps(),
             qemu_net_steps(),
         ),
@@ -3604,8 +3630,10 @@ fn test(verbose: bool) -> Result {
     if verbose {
         print!("{out}");
     }
-    check_desktop_ram(&out)?;
-    check_window_moves(&out)?;
+    if !headless() {
+        check_desktop_ram(&out)?;
+        check_window_moves(&out)?;
+    }
     check_clock(&out)?;
     check_df(&out)?;
     check_keygen(&out)?;
@@ -3665,6 +3693,55 @@ fn check() -> Result {
     sh(cargo().arg("test"))
 }
 
+/// the headless build, idle with `sshd` running and root's shell logged in: RAM
+/// used (`free`), and when `sshd` listened (its log: counter time since the machine started,
+/// less init's self-tests, which a normal build does not run).
+fn headless_metrics() -> Result<(u64, u64)> {
+    HEADLESS.store(true, Ordering::Relaxed);
+    let out = build(Platform::Qemu, true, true).and_then(|loader| {
+        disk_image(&qemu_disk(), None)?;
+        boot(
+            "budget-headless",
+            &loader,
+            &[
+                Step::Expect("INIT READY"),
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root\r"),
+                Step::Expect("New password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect(": "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
+                Step::Send("sleep 2; free; cat /var/log/sshd.log\r"),
+                Step::Expect(" ms after start)"),
+                Step::Expect("> "),
+            ],
+        )
+    });
+    HEADLESS.store(false, Ordering::Relaxed);
+    let out = out?;
+    let used_kib: u64 = out
+        .split("total         used")
+        .nth(1)
+        .and_then(|r| r.lines().nth(1))
+        .and_then(|l| l.split_whitespace().nth(2))
+        .and_then(|n| n.parse().ok())
+        .ok_or("headless: no `free` output")?;
+    let ready_ms: u64 = out
+        .split(" ms after start)")
+        .next()
+        .and_then(|r| r.rsplit('(').next())
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or("headless: no sshd listening line")?;
+    let tests = metrics(&out)
+        .into_iter()
+        .find(|(k, _)| k == "selftest_us")
+        .map_or(0, |(_, v)| v);
+    Ok((used_kib << 10, (ready_ms * 1000).saturating_sub(tests)))
+}
+
 fn budget(save: bool) -> Result {
     let loader = build(Platform::Qemu, true, true)?;
     disk_image(&qemu_disk(), None)?;
@@ -3688,7 +3765,7 @@ fn budget(save: bool) -> Result {
         .iter()
         .map(|a| size(&app_elf(a)))
         .sum::<Result<u64>>()?;
-    let values = [
+    let mut values = vec![
         (
             "init_bytes",
             size(&root().join("target/qemu/rootserver.elf"))?.saturating_sub(embedded),
@@ -3720,6 +3797,9 @@ fn budget(save: bool) -> Result {
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
     ];
+    let (ram, ready) = headless_metrics()?;
+    values.push(("ram_headless_bytes", ram));
+    values.push(("sshd_ready_us", ready));
 
     let baseline = fs::read_to_string(root().join("budget.json")).unwrap_or_default();
     let mut over = Vec::new();
@@ -4305,7 +4385,10 @@ fn install_programs(tree: &Path) -> Result {
     copy("coreutils", "bin/core")?;
     copy("shell", "bin/shell")?;
     copy("demo", "bin/demo")?;
-    copy("desk", "bin/desk")?;
+    // Headless: no desktop programs (the edge device's disk).
+    if !headless() {
+        copy("desk", "bin/desk")?;
+    }
     copy("bench", "bin/bench")?;
     copy("fetch", "bin/fetch")?;
     copy("httpd", "bin/httpd")?;
@@ -4327,7 +4410,12 @@ fn install_programs(tree: &Path) -> Result {
         .iter()
         .map(|&n| (n, "demo"))
         .chain(BENCH_COMMANDS.iter().map(|&n| (n, "bench")))
-        .chain(DESK_COMMANDS.iter().map(|&n| (n, "desk")))
+        .chain(
+            DESK_COMMANDS
+                .iter()
+                .filter(|_| !headless())
+                .map(|&n| (n, "desk")),
+        )
         .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")))
         // ssh-keygen shares sshd's binary (its ed25519).
         .chain([("ssh-keygen", "sshd")]);
@@ -4937,10 +5025,22 @@ fn vbox_test() -> Result {
     let log = vbox_session(
         "vbox-demo",
         Some(true),
-        &demo_steps(&typed, &junk, vbox_usb_steps(), Vec::new(), Vec::new()),
+        &demo_steps(
+            &typed,
+            &junk,
+            if headless() {
+                Vec::new()
+            } else {
+                vbox_usb_steps()
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
     )?;
-    check_desktop_ram(&log)?;
-    check_window_moves(&log)?;
+    if !headless() {
+        check_desktop_ram(&log)?;
+        check_window_moves(&log)?;
+    }
     check_clock(&log)?;
     check_df(&log)?;
     check_keygen(&log)?;
@@ -5057,7 +5157,8 @@ fn vbox_ova_test(ova: &Path) -> Result {
     ])?;
     let log = vbox_session("mvp", None, &mvp_steps(Target::Vbox))?;
     check_desktop_ram(&log)?;
-    check_window_moves(&log)?;
+    // No window-move check: a release build prints no METRIC lines; `test` and
+    // `vbox-test` check it on test builds.
     vbox_session("mvp-again", None, &mvp_again_steps())?;
     println!("MVP script on the OVA: PASS");
     vbox(&["unregistervm", VM, "--delete"])

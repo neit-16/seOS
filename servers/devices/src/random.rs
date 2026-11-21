@@ -1,5 +1,5 @@
-//! Random numbers (for password salts and tokens). Neither target has a hardware
-//! source we can use: VirtualBox ARM has no RNG device, the Apple M1 has no `RNDR`, and a
+//! Random numbers (for password salts and tokens). QEMU can have a virtio-rng
+//! (`rng.rs`, mixed in when present); otherwise there is no hardware source we can use: VirtualBox ARM has no RNG device, the Apple M1 has no `RNDR`, and a
 //! program at EL0 cannot even read `ID_AA64ISAR0_EL1` to look for it under seL4 (the read
 //! traps). So entropy is mixed with SHA-256 into a pool: timing jitter of the counter at start,
 //! the RTC, and the seed `fs` keeps on the disk (`ADD_ENTROPY` at every boot; it then stores a
@@ -71,6 +71,16 @@ impl Random {
         let mut h = Sha256::new();
         h.update(self.pool);
         h.update(v.to_le_bytes());
+        h.update(ticks().to_le_bytes());
+        self.pool = h.finalize().into();
+        self.rng = ChaCha20Rng::from_seed(self.pool);
+    }
+
+    /// Mixes bytes from a hardware source into the pool (virtio-rng).
+    pub fn add_bytes(&mut self, bytes: &[u8]) {
+        let mut h = Sha256::new();
+        h.update(self.pool);
+        h.update(bytes);
         h.update(ticks().to_le_bytes());
         self.pool = h.finalize().into();
         self.rng = ChaCha20Rng::from_seed(self.pool);

@@ -68,19 +68,29 @@ fn slot_at(i: usize) -> usize {
 }
 
 pub fn dma(off: usize, len: usize) -> &'static mut [u8] {
-    // SAFETY: init mapped DMA_SIZE bytes at abi::DMA; fs is single-threaded, and callers keep
+    // SAFETY: init mapped dma_len() bytes at abi::DMA; fs is single-threaded, and callers keep
     // `off + len` inside the region.
     unsafe { core::slice::from_raw_parts_mut((abi::DMA + off) as *mut u8, len) }
 }
 
+/// Bytes of the DMA region: `abi::DMA_SIZE`, or less from `dma_kib=` (headless builds).
+pub static DMA_LEN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(abi::DMA_SIZE);
+
+pub fn dma_len() -> usize {
+    DMA_LEN.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Cache slots that fit in the DMA region after the driver's queues.
-pub const MAX_SLOTS: usize = (abi::DMA_SIZE - nvme::RESERVED) / BLOCK;
+pub fn max_slots() -> usize {
+    (dma_len() - nvme::RESERVED) / BLOCK
+}
 
 impl Cache {
     /// A cache of `slots` blocks over the partition at disk byte `start` of `len` bytes.
     pub fn new(disk: nvme::Nvme, start: u64, len: u64, slots: usize) -> Cache {
         let bs = disk.block_size as u64;
-        let slots = slots.clamp(PER_IO * 2, MAX_SLOTS);
+        let slots = slots.clamp(PER_IO * 2, max_slots());
         Cache {
             start: start / bs,
             per_block: BLOCK as u64 / bs,
@@ -117,7 +127,7 @@ impl Cache {
         if self.flush().is_err() {
             return;
         }
-        let slots = slots.clamp(PER_IO * 2, MAX_SLOTS);
+        let slots = slots.clamp(PER_IO * 2, max_slots());
         self.tag = alloc::vec![u64::MAX; slots];
         self.stamp = alloc::vec![0; slots];
         self.dirty = alloc::vec![false; slots];

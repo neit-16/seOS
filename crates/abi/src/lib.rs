@@ -24,6 +24,11 @@ pub const ARGS_SEPARATOR: u8 = 0x1e;
 /// A program's temporary buffer for the image of a program it starts (`init::EXEC_BUFFER`).
 pub const EXEC: usize = 0x58_0000_0000;
 pub const EXEC_MAX: usize = 4 << 20;
+/// A program's scratch memory (`init::SCRATCH`): fresh pages it hands back whole when done, so
+/// a long-running program does not keep memory it needed only for a moment (Argon2's 8 MiB in
+/// `login` and `sshd`). 2 MiB-aligned: large pages.
+pub const SCRATCH: usize = 0x5a_0000_0000;
+pub const SCRATCH_MAX: usize = 16 << 20;
 
 /// Shared memory of a process's sessions, on the client side (ADR-9): `read`/`write` name an
 /// offset and length in these regions. All three share one 2 MiB page table.
@@ -235,6 +240,9 @@ pub mod init {
     /// `offset` = bytes (at most `EXEC_MAX`): fresh memory mapped at `EXEC` in the caller, for
     /// the image of the next `SPAWN`. Replaces a previous buffer.
     pub const EXEC_BUFFER: u64 = 9;
+    /// `offset` = bytes (at most `SCRATCH_MAX`; 0: none): fresh zeroed memory at `SCRATCH` in
+    /// the caller, replacing the previous scratch memory, which goes back to the pool.
+    pub const SCRATCH: u64 = 26;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
