@@ -1,5 +1,15 @@
 # Changelog
 
+## WebAssembly modules
+
+- `run app.wasm [args]` (also `wasm`): a WebAssembly module in a process of its own, with the `wasmi` interpreter (ADR-36). The module's exit code is the command's; a trap ends only the command (code 134). It works in the console, Terminal windows, pipes and SSH sessions.
+- WASI Preview 1, the core: output to stdout and stderr, arguments, environment, clocks, random bytes, exit. Other calls answer `ENOSYS`; the module goes on.
+- On the desktop, File Manager runs a `.wasm` file in a Terminal window; `terminal <command line>` opens a Terminal window running a command, its output and exit code kept in view.
+- Untrusted modules: wasmi's strict limits, and a section's entry count checked against its size before loading (the fuzzer found an 86-byte section that made the loader ask for 44 MB). Memory up to 16 MiB a module.
+- Test modules in Rust (`tests/wasm`, `wasm32-wasip1`) in `/usr/share/wasm`; `cargo xtask fuzz wasm`; `bench` measures `wasm_start_us` (6.4 ms).
+- Tests: steps that need the Internet try again when the Mac's own network was down meanwhile (and only then).
+- Also since `cargo xtask run` keeps its own disk (`target/qemu/my-disk.img`), apart from the tests'; `cargo xtask vbox-mine` makes a VirtualBox VM of your own; a power cut test.
+
 ## the network card's driver as its own process
 
 Open risks:

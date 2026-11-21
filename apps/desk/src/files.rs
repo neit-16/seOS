@@ -78,10 +78,17 @@ impl Files {
             return;
         }
         let path = join(&self.dir, name);
-        match libos::which("editor")
-            .and_then(|e| libos::Command::new(&e).arg(&path).focus(false).spawn())
+        // a WebAssembly module runs in a Terminal window; other files are text.
+        let (tool, args, what) = if name.ends_with(".wasm") {
+            ("terminal", ["run", path.as_str()], "Running")
+        } else {
+            ("editor", [path.as_str(), ""], "Opening")
+        };
+        let args: alloc::vec::Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+        match libos::which(tool)
+            .and_then(|e| libos::Command::new(&e).args(&args).focus(false).spawn())
         {
-            Ok(_) => self.status = format!("Opening {path} in Text Editor"),
+            Ok(_) => self.status = format!("{what} {path}"),
             Err(e) => self.status = format!("Cannot open {path}: {e:?}"),
         }
     }

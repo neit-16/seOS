@@ -2,6 +2,7 @@
 //! desktop, starts what the user picks in the menu, and on log out ends the shell (so `login`
 //! takes over) after the programs it started.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libos::gfx::{self, Request};
@@ -93,9 +94,16 @@ pub fn session(shell: Option<Pid>) -> i64 {
     0
 }
 
-/// `terminal`: a Terminal window running the shell.
-pub fn terminal() -> i64 {
-    let tty = match gfx::open_terminal("Terminal") {
+/// `terminal [command line]`: a Terminal window running the shell. With a command line
+/// (File Manager runs a `.wasm` file so), the window runs it first and says its
+/// exit code, then the shell takes over: the output stays in view.
+pub fn terminal(line: &str) -> i64 {
+    let title = if line.is_empty() {
+        String::from("Terminal")
+    } else {
+        format!("Terminal: {line}")
+    };
+    let tty = match gfx::open_terminal(&title) {
         Ok(t) => t,
         Err(e) => {
             libos::eprintln!("terminal: {e:?}");
@@ -103,6 +111,19 @@ pub fn terminal() -> i64 {
         }
     };
     let home = libos::var("HOME").unwrap_or("/");
+    if !line.is_empty() {
+        // `$?` right after the line: an `echo` before it would report its own 0.
+        let first = format!("{line}; echo \"[exit code $?]\"");
+        if let Ok(pid) = Command::new("/bin/shell")
+            .args(&["-c", &first])
+            .tty(tty)
+            .cwd(home)
+            .focus(true)
+            .spawn()
+        {
+            let _ = libos::wait(pid);
+        }
+    }
     match Command::new("/bin/shell")
         .tty(tty)
         .cwd(home)

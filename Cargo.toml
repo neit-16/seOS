@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "xtask"]
+members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "apps/wasm", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/dns", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
@@ -30,6 +30,9 @@ ring = { version = "0.17.14", default-features = false, features = ["less-safe-g
 getrandom = { version = "0.2.17", default-features = false, features = ["custom"] }
 #.
 sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
+# the WebAssembly interpreter of /bin/wasm (ADR-36).
+# `validate`: modules are untrusted input; `libm`: floats without std.
+wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm"] }
 ed25519-dalek = { version = "3.0", default-features = false }
 getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }

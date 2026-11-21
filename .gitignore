@@ -4,3 +4,5 @@
 /kernel/seL4_tools
 /kernel/util_libs
 /logs
+/tests/wasm/target
+/graphify-out

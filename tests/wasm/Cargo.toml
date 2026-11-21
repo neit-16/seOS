@@ -1,0 +1,14 @@
+# Test modules for `run` (/bin/wasm): built by xtask for wasm32-wasip1 and put in
+# the disk's /usr/share/wasm. Not part of seOS's workspace.
+[workspace]
+
+[package]
+name = "wasm-tests"
+version = "0.2.0"
+edition = "2024"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true

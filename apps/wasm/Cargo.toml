@@ -1,0 +1,8 @@
+[package]
+name = "wasm"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+libos.workspace = true
+wasmi.workspace = true

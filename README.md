@@ -33,6 +33,9 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 | `cargo xtask check` | `fmt --check`, `clippy -D warnings`, unit tests (Definition of Done) |
 | `cargo xtask budget [--save]` | Measure resource and simplicity budgets on QEMU, compare with `budget.json` |
 | `cargo xtask bench [runs] [--save]` | Timings (valid only with HVF/KVM): boot, spawn, IPC; writes `target/bench.json`, `--save` makes it the baseline `bench.json` |
+| `cargo xtask fuzz <target> [secs] [seed]` | Fuzz on QEMU: `init`, `devices`, `fs`, `net`, `ui` with random requests; `wasm`: broken modules to `/bin/wasm`'s loader. Prints `FUZZ <target>: PASS` |
+| `cargo xtask stress [secs]` | Stress run with every fuzz target, memory before and after |
+| `cargo xtask repeat <n> '<command line>'` | One QEMU boot, the command run n times as root, failures and DNS notes counted (rare failures) |
 | `cargo xtask image [--platform qemu-efi] [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img` (or QEMU's, `target/qemu-efi/disk.img`): GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
 | `cargo xtask disk [--disk-mib N]` | A fresh disk for `run`, `target/qemu/my-disk.img`, with `/bin` and `/etc` (what was saved on the old one goes) |
 | `cargo xtask vbox-mine [--fresh]` | Your own VirtualBox VM, `seOS (mine)`: made once from the release OVA, then only started, so what you save stays (the tests' VM `seOS` gets a new disk on every test). `--fresh`: a new one from a new release. Do not run it during `vbox-test`: both forward the same ports |

@@ -2,3 +2,5 @@
 [toolchain]
 channel = "nightly-2026-08-21"
 components = ["rustfmt", "clippy", "rust-src", "llvm-tools-preview"]
+# test modules for /bin/wasm.
+targets = ["wasm32-wasip1"]

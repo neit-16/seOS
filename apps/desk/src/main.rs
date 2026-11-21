@@ -24,7 +24,10 @@ fn main(args: libos::Args) -> i64 {
     let name = args.get(0).unwrap_or("");
     match name.rsplit('/').next().unwrap_or(name) {
         "session" => session::session(arg.and_then(|p| p.parse().ok())),
-        "terminal" => session::terminal(),
+        "terminal" => {
+            let line: alloc::vec::Vec<&str> = args.iter().skip(1).collect();
+            session::terminal(&line.join(" "))
+        }
         "files" => app::run(
             &mut files::Files::new(arg.unwrap_or(libos::cwd())),
             760,

@@ -117,11 +117,16 @@ pub fn _print(n: usize, args: fmt::Arguments) -> bool {
 
 /// Writes bytes to stdout (binary data, or text already formatted).
 pub fn write_stdout(data: &[u8]) -> Result<()> {
-    match fd(1) {
+    write_fd(1, data)
+}
+
+/// Writes bytes to fd `n` (1: stdout, 2: stderr).
+pub fn write_fd(n: usize, data: &[u8]) -> Result<()> {
+    match fd(n) {
         Fd::Console => {
             for chunk in data.chunks(abi::SHM_UI_SIZE) {
                 ui_shm()[..chunk.len()].copy_from_slice(chunk);
-                console(1).write(0, chunk.len())?;
+                console(n).write(0, chunk.len())?;
             }
             Ok(())
         }

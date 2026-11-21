@@ -141,6 +141,8 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("usb_key_to_screen_us", 16_000),
     // a click in the menu to the application's first frame on screen.
     ("app_open_us", 200_000),
+    // `run hello.wasm` from Enter to the prompt again (process, load, run).
+    ("wasm_start_us", 20_000),
 ];
 
 /// MVP budgets from the project plan.
@@ -208,6 +210,11 @@ enum Step<'a> {
     Do(&'a dyn Fn() -> Result),
     /// Waits for the machine to power off: the console closes or `alive` fails.
     Off,
+    /// a command that needs the Internet, and the text that shows it worked. If that
+    /// text is not there within a minute and the Mac itself was offline meanwhile (its network
+    /// dropped for 30-60 s every few minutes, `host_probe`), the command is sent again once the
+    /// Mac is back, up to three times. If the Mac stayed online, it fails as `Expect` would.
+    Online(&'a str, &'a str),
 }
 
 fn main() {
@@ -679,6 +686,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "svcd",
             "-p",
             "sshd",
+            "-p",
+            "wasm",
         ])
         .args([
             "--release",
@@ -1769,6 +1778,52 @@ fn sftp_garbage() -> Result {
     sftp_batch()
 }
 
+/// WebAssembly modules (`run`, /bin/wasm): arguments and exit code, a trap that
+/// ends the command only, the WASI calls offered and one that is not; then over SSH.
+fn wasm_steps() -> Vec<Step<'static>> {
+    vec![
+        Step::Send("run /usr/share/wasm/hello.wasm a b; echo code=$?\r"),
+        Step::Expect("hello from wasm"),
+        Step::Expect("arg 2: b"),
+        Step::Expect("code=3"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/trap.wasm; echo code=$?\r"),
+        Step::Expect("trap: wasm `unreachable` instruction executed"),
+        Step::Expect("code=134"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/probe.wasm\r"),
+        Step::Expect("wall clock: ok"),
+        Step::Expect("monotonic: ok"),
+        Step::Expect("random: ok"),
+        Step::Expect("env HOME: /root"),
+        Step::Expect("sched_yield: 52"),
+        Step::Expect("> "),
+        Step::Send("run /bin/wasm; echo code=$?\r"),
+        Step::Expect("not a WebAssembly module"),
+        Step::Expect("code=1"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/bad-imports.wasm; echo code=$?\r"),
+        Step::Expect("section 2 claims 638280 entries in 86 bytes"),
+        Step::Expect("code=1"),
+        Step::Expect("> "),
+        Step::Do(&wasm_over_ssh),
+    ]
+}
+
+/// `run hello.wasm` in an SSH session: its output and exit code come back (the earlier goal).
+fn wasm_over_ssh() -> Result {
+    let (code, out) = ssh_run(
+        &["root@127.0.0.1", "run /usr/share/wasm/hello.wasm over-ssh"],
+        &[],
+        None,
+    )?;
+    if code != 3 || !out.contains("hello from wasm") || !out.contains("arg 1: over-ssh") {
+        return Err(format!("run hello.wasm over SSH: {code} {out:?}"));
+    }
+    println!("wasm: hello.wasm over SSH, exit code 3");
+    Ok(())
+}
+
 /// SFTP (scp and sftp from the host), ssh-keygen, /tmp's size.
 fn sftp_steps() -> Vec<Step<'static>> {
     vec![
@@ -2029,14 +2084,12 @@ fn netperf_from_host() -> Result {
 /// netperf both ways, and fetch's POST, headers, HEAD, resume, redirects and proxy.
 fn diag_steps() -> Vec<Step<'static>> {
     vec![
-        Step::Send("dig example.com\r"),
-        Step::Expect("status: NOERROR"),
+        Step::Online("dig example.com\r", "status: NOERROR"),
         Step::Expect("ANSWER SECTION"),
         // QEMU: 10.0.2.3; VirtualBox: the host's own server.
         Step::Expect(";; SERVER: "),
         Step::Expect("#53"),
-        Step::Send("dig example.com MX\r"),
-        Step::Expect("IN\tMX\t"),
+        Step::Online("dig example.com MX\r", "IN\tMX\t"),
         Step::Send("dig no-such-name.invalid\r"),
         Step::Expect("status: NXDOMAIN"),
         Step::Send("traceroute -m 3 127.0.0.1\r"),
@@ -2292,12 +2345,13 @@ fn m1_first_boot() -> Vec<Step<'static>> {
         Step::Expect("eth0: link up"),
         Step::Expect("inet 10.0.2.15/24 (DHCP)"),
         Step::Expect("> "),
-        Step::Send("ping -c 5 8.8.8.8\r"),
-        Step::Expect("reply from 8.8.8.8"),
+        Step::Online("ping -c 5 8.8.8.8\r", "reply from 8.8.8.8"),
         Step::Expect("ping statistics"),
         Step::Expect("> "),
-        Step::Send("fetch http://example.com | grep title\r"),
-        Step::Expect("<title>Example Domain</title>"),
+        Step::Online(
+            "fetch http://example.com | grep title\r",
+            "<title>Example Domain</title>",
+        ),
         Step::Expect("> "),
         // Step 7: a program that crashes, one that eats its memory; the system stays.
         Step::Send("crash\r"),
@@ -2640,11 +2694,22 @@ fn desktop_steps(t: Target, stroke: Vec<Step<'static>>) -> Vec<Step<'static>> {
         click(t, 525, 190),
         Step::Expect("> "),
     ]);
+    // a WebAssembly module in a Terminal window (what File Manager does with a
+    // `.wasm` file): its output and exit code stay in view. The screen is kept, not compared.
+    steps.extend([
+        Step::Send("terminal run /usr/share/wasm/hello.wasm desktop &\r"),
+        Step::Expect("> "),
+        pause(1500),
+        snapshot(t, "wasm-terminal"),
+    ]);
     // log out from the taskbar; everything of the session ends; log in again.
     steps.extend([
         click(t, 1870, 1063),
         click(t, 1750, 965),
         Step::Expect("login: "),
+        // The login screen, kept for the user guide (`docs/user-guide/images/login.png`).
+        pause(800),
+        snapshot(t, "login"),
         Step::Send("root\r"),
         Step::Expect("Password: "),
         Step::Send("root-pw\r"),
@@ -2795,6 +2860,21 @@ const SCREEN_TOLERANCE: f64 = 0.001;
 
 /// A step comparing the screen with `tests/screens/<platform>-<name>.ppm.gz`.
 /// `SEOS_BLESS=1` writes the reference from this run instead.
+/// The screen saved as `<platform>-<name>.ppm` in the run's logs, for a look; not compared.
+fn snapshot(t: Target, name: &'static str) -> Step<'static> {
+    Step::Do(Box::leak(Box::new(move || {
+        let shot = log_dir().join(format!("{}-{name}.ppm", t.name()));
+        if t == Target::Vbox {
+            vbox_screenshot(&shot)
+        } else {
+            qmp(&format!(
+                r#"{{"execute":"screendump","arguments":{{"filename":"{}","format":"ppm"}}}}"#,
+                shot.display()
+            ))
+        }
+    })))
+}
+
 fn screen(platform: &'static str, name: &'static str) -> Step<'static> {
     Step::Do(Box::leak(Box::new(move || check_screen(platform, name))))
 }
@@ -2936,14 +3016,27 @@ fn boot_with(log: &str, cmd: Command, steps: &[Step]) -> Result<String> {
 /// the UTC time, into `<log>-host-net.log`. Steps that go out (example.com, 8.8.8.8, NTP)
 /// failed while the Mac's own network was down for a minute (curl alongside showed
 /// the same seconds); a check after the session came too late to show it.
-fn host_probe(log: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (flag, path) = (stop.clone(), log_dir().join(format!("{log}-host-net.log")));
+/// What `host_probe` saw: whether the Mac is online now, and when it last was not (Unix s).
+#[derive(Default)]
+struct Probe {
+    stop: std::sync::atomic::AtomicBool,
+    online: std::sync::atomic::AtomicBool,
+    down_at: std::sync::atomic::AtomicU64,
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn host_probe(log: &str) -> std::sync::Arc<Probe> {
+    let probe = std::sync::Arc::new(Probe::default());
+    probe.online.store(true, Ordering::Relaxed);
+    let (state, path) = (probe.clone(), log_dir().join(format!("{log}-host-net.log")));
     thread::spawn(move || {
-        while !flag.load(Ordering::Relaxed) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+        while !state.stop.load(Ordering::Relaxed) {
+            let secs = unix_secs();
             let out = Command::new("curl")
                 .args(["-s", "-o", "/dev/null", "-m", "4"])
                 .args([
@@ -2954,6 +3047,11 @@ fn host_probe(log: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
+            let ok = out.starts_with("200");
+            state.online.store(ok, Ordering::Relaxed);
+            if !ok {
+                state.down_at.store(secs, Ordering::Relaxed);
+            }
             let line = format!(
                 "{:02}:{:02}:{:02} UTC {out}\n",
                 secs / 3600 % 24,
@@ -2966,7 +3064,7 @@ fn host_probe(log: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
             thread::sleep(Duration::from_secs(5));
         }
     });
-    stop
+    probe
 }
 
 fn drive(
@@ -2976,7 +3074,7 @@ fn drive(
     steps: &[Step],
     alive: &mut dyn FnMut() -> Result,
 ) -> Result<String> {
-    let probe_stop = host_probe(log);
+    let probe = host_probe(log);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -3030,6 +3128,55 @@ fn drive(
                     Err(_) => break,
                 }
             },
+            Step::Online(send, want) => {
+                let mut tries = 0;
+                'attempt: loop {
+                    tries += 1;
+                    let started = unix_secs();
+                    if let Err(e) = input
+                        .write_all(send.as_bytes())
+                        .and_then(|()| input.flush())
+                    {
+                        result = Err(format!("writing to the console: {e}"));
+                        break 'steps;
+                    }
+                    let give_up = Instant::now() + Duration::from_secs(60);
+                    loop {
+                        if let Some(pos) = out[cursor..].find(want) {
+                            cursor += pos + want.len();
+                            break 'attempt;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            result = Err(format!("timed out waiting for {want:?}"));
+                            break 'steps;
+                        }
+                        if now >= give_up {
+                            let mac_down = probe.down_at.load(Ordering::Relaxed) >= started;
+                            if !mac_down || tries == 3 {
+                                result = Err(format!(
+                                    "no {want:?} within a minute ({})",
+                                    if mac_down {
+                                        "the Mac was offline at each of 3 tries"
+                                    } else {
+                                        "the Mac stayed online"
+                                    }
+                                ));
+                                break 'steps;
+                            }
+                            out.push_str("\n[xtask: the Mac was offline; trying again]\n");
+                            let back = Instant::now() + Duration::from_secs(180);
+                            while !probe.online.load(Ordering::Relaxed) && Instant::now() < back {
+                                thread::sleep(Duration::from_secs(1));
+                            }
+                            continue 'attempt;
+                        }
+                        if let Ok(chunk) = rx.recv_timeout(Duration::from_secs(1)) {
+                            take(&mut out, chunk);
+                        }
+                    }
+                }
+            }
             Step::Expect(want) => loop {
                 if let Some(pos) = out[cursor..].find(want) {
                     cursor += pos + want.len();
@@ -3068,7 +3215,7 @@ fn drive(
     }
     let path = log_dir().join(format!("{log}.log"));
     let mut text = out.clone();
-    probe_stop.store(true, Ordering::Relaxed);
+    probe.stop.store(true, Ordering::Relaxed);
     let result =
         result.map_err(|e| format!("{e} (the Mac's own network, every 5 s: {log}-host-net.log)"));
     if let Err(e) = &result {
@@ -3360,12 +3507,13 @@ fn demo_steps<'a>(
         Step::Expect("3 sent, 3 received"),
         // ping reads the keyboard (for Ctrl+C) until it ends: wait for the prompt.
         Step::Expect("> "),
-        Step::Send("ping -c 6 8.8.8.8\r"),
-        Step::Expect("reply from 8.8.8.8"),
+        Step::Online("ping -c 6 8.8.8.8\r", "reply from 8.8.8.8"),
         Step::Expect("ping statistics"),
         Step::Expect("> "),
-        Step::Send("fetch -o /tmp/example.html http://example.com\r"),
-        Step::Expect("fetch: HTTP/1.1 200 OK"),
+        Step::Online(
+            "fetch -o /tmp/example.html http://example.com\r",
+            "fetch: HTTP/1.1 200 OK",
+        ),
         Step::Send("grep title /tmp/example.html\r"),
         Step::Expect("<title>Example Domain</title>"),
         // the clock from SNTP, and HTTPS.
@@ -3463,7 +3611,7 @@ fn demo_steps<'a>(
         .iter()
         .position(|s| matches!(s, Step::Send("SFTP_STEPS")))
         .unwrap();
-    steps.splice(at..=at, sftp_steps());
+    steps.splice(at..=at, sftp_steps().into_iter().chain(wasm_steps()));
     let at = steps
         .iter()
         .position(|s| matches!(s, Step::Send("IPV6_STEPS")))
@@ -3587,10 +3735,12 @@ fn ipv6_steps() -> Vec<Step<'static>> {
         Step::Expect("> "),
         Step::Send("fetch -o /tmp/v6 http://[fec0::2]:18081/bytes/100\r"),
         Step::Expect("fetch: HTTP/1.1 200 OK (100 bytes)"),
-        Step::Send("fetch -v -o /tmp/ex https://example.com\r"),
         // Either family: happy eyeballs takes whichever answers first, which depends on the
         // host's network that day (IPv6 itself is checked above, through fec0::2).
-        Step::Expect("fetch: connected to example.com:443 ("),
+        Step::Online(
+            "fetch -v -o /tmp/ex https://example.com\r",
+            "fetch: connected to example.com:443 (",
+        ),
         Step::Expect("fetch: HTTP/1.1 200 OK"),
         Step::Send("echo x | nc -u -w 2 127.0.0.1 9\r"),
         Step::Expect("nc: read: connection refused"),
@@ -3635,10 +3785,14 @@ fn https_steps() -> Vec<Step<'static>> {
         steps.push(Step::Expect(want));
     }
     steps.extend([
-        Step::Send("fetch https://example.com | grep title\r"),
-        Step::Expect("<title>Example Domain</title>"),
-        Step::Send("fetch https://expired.badssl.com/\r"),
-        Step::Expect("the server's certificate has expired"),
+        Step::Online(
+            "fetch https://example.com | grep title\r",
+            "<title>Example Domain</title>",
+        ),
+        Step::Online(
+            "fetch https://expired.badssl.com/\r",
+            "the server's certificate has expired",
+        ),
         // The clock by hand: in 2100 the certificate has expired; in 2001 the clock is wrong.
         Step::Send("date -s 4102444800; date\r"),
         Step::Expect("2100-01-01 00:00:0"),
@@ -4177,6 +4331,9 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("fetch -v --cacert /tmp/ca.pem -o /root/b https://10.0.2.2:18443/bytes/20000000\r"),
                 Step::Expect("fetch: body in "),
                 Step::Expect("> "),
+                Step::Send("time run /usr/share/wasm/hello.wasm\r"),
+                Step::Expect("real "),
+                Step::Expect("> "),
                 input(
                     r#"[{"type":"abs","data":{"axis":"x","value":9000}},{"type":"abs","data":{"axis":"y","value":9000}}]"#,
                 ),
@@ -4265,6 +4422,15 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
         }
         if l.starts_with("fetch: body in ") {
             m.extend(number(l, ", ").map(|v| ("https_mbps".to_string(), v)));
+        }
+        // `time run hello.wasm`, the only `time` in the session.
+        if let Some(ms) = l
+            .trim()
+            .strip_prefix("real ")
+            .and_then(|r| r.strip_suffix(" ms"))
+            && let Ok(ms) = ms.parse::<f64>()
+        {
+            m.push(("wasm_start_us".to_string(), (ms * 1000.0) as u64));
         }
     }
     m
@@ -4555,6 +4721,31 @@ fn install_programs(tree: &Path) -> Result {
     copy("fetch", "bin/fetch")?;
     copy("httpd", "bin/httpd")?;
     copy("sshd", "bin/sshd")?;
+    copy("wasm", "bin/wasm")?;
+    // test modules for `run` (tests/wasm, Rust for wasm32-wasip1) in /usr/share/wasm.
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+        ])
+        .arg(root().join("tests/wasm/Cargo.toml")))?;
+    let modules = tree.join("usr/share/wasm");
+    fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
+    for m in ["hello", "trap", "probe"] {
+        let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
+        fs::copy(&built, modules.join(format!("{m}.wasm")))
+            .map_err(|e| format!("{}: {e}", built.display()))?;
+    }
+    // The module the fuzzer found: 638,280 imports claimed in 86 bytes.
+    fs::copy(
+        root().join("tests/wasm/bad/import-count.wasm"),
+        modules.join("bad-imports.wasm"),
+    )
+    .map_err(|e| e.to_string())?;
     copy("sample", "home/sample")?;
     copy("login", "bin/login")?;
     fs::create_dir_all(tree.join("sbin")).map_err(|e| e.to_string())?;
@@ -4580,7 +4771,9 @@ fn install_programs(tree: &Path) -> Result {
         )
         .chain(["sudo", "passwd", "useradd", "userdel"].map(|n| (n, "login")))
         // ssh-keygen shares sshd's binary (its ed25519).
-        .chain([("ssh-keygen", "sshd")]);
+        .chain([("ssh-keygen", "sshd")])
+        // `run app.wasm` is /bin/wasm.
+        .chain([("run", "wasm")]);
     for (name, target) in core.chain(others) {
         fs::write(tree.join("bin").join(name), format!("#!/bin/{target}\n"))
             .map_err(|e| e.to_string())?;
@@ -5972,7 +6165,12 @@ fn fuzz_one(server: &str, secs: u64, seed: u64, trace: Option<&str>) -> Result {
     let loader = build(Platform::Qemu, true, false)?;
     disk_image(&qemu_disk(), None)?;
     SESSION_SECS.store(secs + 120, Ordering::Relaxed);
-    let cmd = format!("fuzz {server} {secs} {seed} {}\r", trace.unwrap_or(""));
+    // the WebAssembly loader is fuzzed by /bin/wasm itself.
+    let cmd = if server == "wasm" {
+        format!("wasm --fuzz {secs} {seed}\r")
+    } else {
+        format!("fuzz {server} {secs} {seed} {}\r", trace.unwrap_or(""))
+    };
     let result = boot(
         &format!("fuzz-{server}"),
         &loader,
