@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 libos.workspace = true
 wasmi.workspace = true
+sandbox.workspace = true
+abi.workspace = true

@@ -815,6 +815,13 @@ impl<B: Blocks> Ext2<B> {
 
     /// Removes file `name` from `dir`; its blocks are freed when no link is left.
     pub fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
+        let ino = self.unlink_keep(dir, name, now)?;
+        self.release(ino, now)
+    }
+
+    /// Removes file `name` from `dir` but keeps its inode and blocks: the file is still open
+    ///. `release` frees them once nothing holds it; its inode number.
+    pub fn unlink_keep(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
         let ino = self.lookup(dir, name)?;
         let mut inode = self.read_inode(ino)?;
         if inode.kind() == Kind::Dir {
@@ -822,14 +829,22 @@ impl<B: Blocks> Ext2<B> {
         }
         self.remove_entry(dir, name, now)?;
         inode.links = inode.links.saturating_sub(1);
-        if inode.links == 0 {
-            self.free_tree(&inode)?;
-            inode.block = [0; 15];
-            inode.sectors = 0;
-            inode.size = 0;
-            self.set_dtime(ino, now)?;
-            self.free_inode(ino, false)?;
+        self.write_inode(ino, &inode)?;
+        Ok(ino)
+    }
+
+    /// Frees file `ino`, its blocks and its inode, if no link to it is left.
+    pub fn release(&mut self, ino: u32, now: u32) -> Result<(), Error> {
+        let mut inode = self.read_inode(ino)?;
+        if inode.links != 0 {
+            return Ok(());
         }
+        self.free_tree(&inode)?;
+        inode.block = [0; 15];
+        inode.sectors = 0;
+        inode.size = 0;
+        self.set_dtime(ino, now)?;
+        self.free_inode(ino, false)?;
         self.write_inode(ino, &inode)
     }
 

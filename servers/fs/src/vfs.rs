@@ -28,6 +28,12 @@ pub trait Vfs {
         owner: Option<(u32, u32)>,
     ) -> Result<(), Error>;
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error>;
+    /// removes file `name` but keeps it for the handles still open on it (its
+    /// number); `release` frees it once the last one closes. Freed at once, a later write
+    /// through such a handle took a block for a free inode (ext2), or wrote into the next file
+    /// given the same number (both file systems reuse numbers).
+    fn unlink_keep(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error>;
+    fn release(&mut self, ino: u32, now: u32) -> Result<(), Error>;
     fn rmdir(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error>;
     fn rename(
         &mut self,
@@ -80,6 +86,12 @@ impl Vfs for ext2::Ext2<Cache> {
     }
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         ext2::Ext2::unlink(self, dir, name, now)
+    }
+    fn unlink_keep(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
+        ext2::Ext2::unlink_keep(self, dir, name, now)
+    }
+    fn release(&mut self, ino: u32, now: u32) -> Result<(), Error> {
+        ext2::Ext2::release(self, ino, now)
     }
     fn rmdir(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         ext2::Ext2::rmdir(self, dir, name, now)
@@ -355,6 +367,29 @@ impl Vfs for RamFs {
     }
     fn unlink(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         self.remove(dir, name, Kind::File, now)
+    }
+    fn unlink_keep(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
+        let ino = self.lookup(dir, name)?;
+        if self.node(ino)?.kind != Kind::File {
+            return Err(Error::IsDir);
+        }
+        let d = self.dir(dir)?;
+        d.children.retain(|&c| c != ino);
+        d.mtime = now;
+        // Parent 0: in no directory, its number still taken until released.
+        if let Some(Some(n)) = self.nodes.get_mut(ino as usize) {
+            n.parent = 0;
+        }
+        Ok(ino)
+    }
+    fn release(&mut self, ino: u32, _now: u32) -> Result<(), Error> {
+        if let Some(slot) = self.nodes.get_mut(ino as usize)
+            && slot.as_ref().is_some_and(|n| n.parent == 0)
+        {
+            self.used -= slot.as_ref().map_or(0, |n| n.data.capacity());
+            *slot = None;
+        }
+        Ok(())
     }
     fn rmdir(&mut self, dir: u32, name: &str, now: u32) -> Result<(), Error> {
         self.remove(dir, name, Kind::Dir, now)

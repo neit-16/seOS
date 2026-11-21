@@ -17,6 +17,8 @@ arg 2: b
 | Command | What it does |
 |---|---|
 | `run <module.wasm> [args]` | Runs the module. Its arguments are the path, then `args`. The exit code is the module's own (`exit(n)` in it), 0 when it returns from `main` |
+| `run --dir /data:/ app.wasm` | Gives the module the directory `/data`, seen as `/` inside it (`--dir /data` alone: seen as `/data`). Repeat for more |
+| `run --env NAME --env MODE=fast app.wasm` | Gives it environment variables: copied from yours, or as written. Without `--env` (and no manifest), it gets your whole environment |
 | `wasm <module.wasm> [args]` | The same (`run` is another name for `/bin/wasm`) |
 
 It works in the console, in a Terminal window, in pipes (`run app.wasm | grep x`) and over SSH (`ssh -p 2222 root@127.0.0.1 run /usr/share/wasm/hello.wasm`).
@@ -39,7 +41,12 @@ When something goes wrong:
 | `clock_time_get` | Real time (to the second) and the monotonic clock (nanoseconds) |
 | `random_get` | Yes: the system's random generator |
 | `proc_exit` | Yes: the command's exit code |
-| Files, directories, sockets, reading stdin | Not yet: the call answers `ENOSYS` (52), or a file open fails with an error; the module goes on |
+| Files and directories (open, read, write, seek, list, create, remove) | only inside the directories it is given |
+| Reading stdin | earlier |
+| Sleeping (`std::thread::sleep`) | earlier |
+| Sockets | Not yet: the call answers `ENOSYS` (52); the module goes on |
+
+Nothing leads out of a directory given: `..` past it, an absolute path, a symbolic link (seOS follows none) or a made-up descriptor all fail. A module also gets only what you may: files you cannot read, it cannot either.
 
 Limits: at most 16 MiB of memory a module, 10,000 functions, one memory. There is no time limit yet (Ctrl+C ends a module that loops).
 
@@ -53,3 +60,30 @@ cargo build --release --target wasm32-wasip1
 ```
 
 Copy the `.wasm` file to seOS over SSH (`scp -P 2222 app.wasm root@127.0.0.1:/root/`) and `run /root/app.wasm`. The test modules are in `tests/wasm` of the source tree and on the disk in `/usr/share/wasm`.
+
+## A manifest: what the module is given
+
+A file with the module's name and `.toml` beside it (`app.toml` for `app.wasm`) says what it is given, and `run` gives exactly that (`--dir` and `--env` are then refused):
+
+```
+# app.toml
+dirs = ["/var/lib/app:/", "/tmp"]   # system path[:path the module sees]
+env = ["HOME", "MODE=fast"]          # copied from yours, or as written
+memory_mib = 4                       # at most 16
+```
+
+An unknown key or a malformed line is an error: the module does not run.
+
+## Running a module as a daemon
+
+Add a block to `/etc/services`; `svcd` starts it at the next boot, writes its output to `/var/log/<name>.log`, and starts it again when it ends (a trap too):
+
+```
+[daemon beat]
+binary = /bin/wasm
+args = /usr/share/wasm/beat.wasm
+user = root
+```
+
+`beat.wasm` and its manifest `beat.toml` are on the disk as an example: it counts in `/var/lib/beat/count` every second.
+

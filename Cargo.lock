@@ -1160,6 +1160,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox"
+version = "0.2.0"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1820,7 +1824,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 name = "wasm"
 version = "0.2.0"
 dependencies = [
+ "abi",
  "libos",
+ "sandbox",
  "wasmi",
 ]
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## files, manifests and WebAssembly daemons
+
+- Modules read and write files in the directories they are given (`run --dir /data:/ app.wasm`; ADR-37). Nothing leads out: `..`, absolute paths, symbolic links (seOS follows none) and made-up descriptors all fail. They can also sleep and read stdin.
+- A manifest beside the module (`app.toml`: `dirs`, `env`, `memory_mib`) says what it is given; `run` gives exactly that.
+- A module runs as a daemon from `/etc/services` (`binary = /bin/wasm`); `svcd` starts it again when it traps.
+- Fixed: a file removed while another process had it open was freed at once; a later write through the open handle leaked a disk block or could land in another file. Files removed while open are now kept until their last handle closes, as POSIX has it.
+- Fixed: building the disk followed a symbolic link out of its tree into the Mac's `/etc` (nothing there changed).
+- The user guide's login and desktop screenshots are new (English UI).
+
 ## WebAssembly modules
 
 - `run app.wasm [args]` (also `wasm`): a WebAssembly module in a process of its own, with the `wasmi` interpreter (ADR-36). The module's exit code is the command's; a trap ends only the command (code 134). It works in the console, Terminal windows, pipes and SSH sessions.

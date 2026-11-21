@@ -165,6 +165,37 @@ fn files_dirs_and_fsck() {
     fsck(&tmp, &image);
 }
 
+/// a file removed while still open keeps its blocks for the handle that writes on,
+/// and gives them back when released. Before, `fs` freed them at once and the later write
+/// took a block for a free inode (e2fsck: "Block bitmap differences").
+#[test]
+fn removed_while_open_then_released() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let mut fs = Ext2::mount(Image(fresh_image(&tmp, 8))).unwrap();
+    let now = 1_700_000_000;
+    let free_before = fs.statfs().1;
+    let f = fs.create(ROOT, "crash", ME, now).unwrap();
+    let ino = fs.unlink_keep(ROOT, "crash", now).unwrap();
+    assert_eq!(ino, f);
+    assert_eq!(fs.lookup(ROOT, "crash"), Err(Error::NotFound));
+    // The handle still open writes on: the inode is still the file's.
+    assert_eq!(fs.write(f, 0, b"x\n", now).unwrap(), 2);
+    assert!(fs.statfs().1 < free_before);
+    fs.release(f, now).unwrap();
+    assert_eq!(fs.statfs().1, free_before);
+    // A file still linked elsewhere is not freed.
+    let g = fs.create(ROOT, "kept", ME, now).unwrap();
+    fs.release(g, now).unwrap();
+    assert_eq!(fs.lookup(ROOT, "kept"), Ok(g));
+    fs.sync().unwrap();
+    let image = fs.blocks_mut().0.clone();
+    fsck(&tmp, &image);
+}
+
 #[test]
 fn reads_what_mke2fs_populated() {
     if !e2fsprogs_available() {

@@ -1806,6 +1806,30 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("section 2 claims 638280 entries in 86 bytes"),
         Step::Expect("code=1"),
         Step::Expect("> "),
+        // files in a directory given; every way out of one blocked; a manifest
+        // decides alone.
+        Step::Send("mkdir /tmp/wbox; run --dir /tmp/wbox:/ /usr/share/wasm/files.wasm\r"),
+        Step::Expect("files: all ok"),
+        Step::Expect("> "),
+        // The same on the disk (ext2): the host's e2fsck after the demo checks what a file
+        // removed while open left.
+        Step::Send("mkdir /root/wbox; run --dir /root/wbox:/ /usr/share/wasm/files.wasm\r"),
+        Step::Expect("files: all ok"),
+        Step::Expect("> "),
+        Step::Send("run --dir /usr/share/wasm/box:/ /usr/share/wasm/escape.wasm\r"),
+        Step::Expect("inside: ok"),
+        Step::Expect("escape: all blocked"),
+        Step::Expect("> "),
+        Step::Send("run --dir /tmp:/ /usr/share/wasm/beat.wasm; echo code=$?\r"),
+        Step::Expect("its manifest decides"),
+        Step::Expect("code=2"),
+        Step::Expect("> "),
+        // A WebAssembly daemon for svcd from the next boot (the reboot below).
+        Step::Send(
+            "mkdir /var/lib/beat; echo '[daemon beat]' >> /etc/services; echo 'binary = /bin/wasm' >> /etc/services; echo 'args = /usr/share/wasm/beat.wasm' >> /etc/services; echo 'user = root' >> /etc/services; echo beat-set\r",
+        ),
+        Step::Expect("beat-set"),
+        Step::Expect("> "),
         Step::Do(&wasm_over_ssh),
     ]
 }
@@ -3577,6 +3601,18 @@ fn demo_steps<'a>(
         Step::Expect("xin chao"),
         Step::Send("cat /tmp/t.txt\r"),
         Step::Expect("no such file or directory"),
+        // svcd runs the WebAssembly daemon set before the reboot; when it traps,
+        // svcd starts it again and it counts on.
+        Step::Send("sleep 3; cat /var/lib/beat/count\r"),
+        Step::Expect("beats "),
+        Step::Expect("> "),
+        Step::Send("echo x > /var/lib/beat/crash\r"),
+        Step::Expect("svcd: beat ended"),
+        Step::Expect("starting it again"),
+        Step::Send("sleep 3; cat /var/lib/beat/count; svc list | grep beat\r"),
+        Step::Expect("beats "),
+        Step::Expect("beat "),
+        Step::Expect("> "),
         Step::Send("shutdown\r"),
         Step::Expect("Powering off."),
         Step::Off,
@@ -4735,11 +4771,23 @@ fn install_programs(tree: &Path) -> Result {
         .arg(root().join("tests/wasm/Cargo.toml")))?;
     let modules = tree.join("usr/share/wasm");
     fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
-    for m in ["hello", "trap", "probe"] {
+    for m in ["hello", "trap", "probe", "files", "escape", "beat"] {
         let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
         fs::copy(&built, modules.join(format!("{m}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
+    // beat's manifest (a daemon in the tests); escape's box, with a symbolic link
+    // out of it to /etc (fs follows none).
+    fs::write(
+        modules.join("beat.toml"),
+        "# What beat.wasm is given.\ndirs = [\"/var/lib/beat:/\"]\nmemory_mib = 2\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let boxed = modules.join("box");
+    fs::create_dir_all(&boxed).map_err(|e| e.to_string())?;
+    fs::write(boxed.join("inside.txt"), "inside the box\n").map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(boxed.join("out"));
+    std::os::unix::fs::symlink("/etc", boxed.join("out")).map_err(|e| e.to_string())?;
     // The module the fuzzer found: 638,280 imports claimed in 86 bytes.
     fs::copy(
         root().join("tests/wasm/bad/import-count.wasm"),
@@ -4856,8 +4904,12 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
         for e in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
             let path = e.path();
             let rel = format!("/{}", path.strip_prefix(tree).unwrap().display());
-            let is_dir = path.is_dir();
+            // Not followed: a symbolic link stays one (the earlier box/out -> /etc), and the
+            // Mac's own files are never walked.
+            let kind = e.file_type().map_err(|e| e.to_string())?;
+            let is_dir = kind.is_dir();
             let mode = match rel.as_str() {
+                _ if kind.is_symlink() => 0o120777,
                 "/etc/users" | "/var/lib/random-seed" | "/home/bob/notes.txt" => 0o100600,
                 // The network service's image: init starts it, nobody else needs it.
                 "/sbin/net" => 0o100700,
@@ -4937,8 +4989,14 @@ fn host_check(disk: &Path, path: &str) -> Result<String> {
 fn set_times(dir: &Path) -> Result {
     let t = std::time::UNIX_EPOCH + Duration::from_secs(RELEASE_EPOCH);
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (path, kind) = (entry.path(), entry.file_type().map_err(|e| e.to_string())?);
+        // A symbolic link is left as it is: following one (the earlier box/out -> /etc) would
+        // reach the Mac's own files.
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
             set_times(&path)?;
         }
         fs::File::open(&path)

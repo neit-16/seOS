@@ -182,6 +182,8 @@ struct Fs {
     disk: Option<ext2::Ext2<Cache>>,
     tmp: RamFs,
     opens: Vec<Option<Open>>,
+    /// Files removed while open: freed when their last handle closes.
+    orphans: Vec<(Mount, u32)>,
     pipes: Vec<Option<Pipe>>,
     /// `poll::ARM`s not ready yet: client, handle slot, events (ADR-30).
     armed: Vec<(u64, usize, u64)>,
@@ -500,11 +502,42 @@ impl Fs {
     /// Closes handle slot `i` (pipe ends wake whoever waits on the other end).
     fn close(&mut self, ctx: &mut Ctx, i: usize) {
         self.armed.retain(|&(_, j, _)| j != i);
-        if let Some(open) = self.opens[i].take()
-            && let Some(p) = open.pipe
-        {
-            self.release_end(ctx, p, open.write);
+        if let Some(open) = self.opens[i].take() {
+            match open.pipe {
+                Some(p) => self.release_end(ctx, p, open.write),
+                None => self.forget(open.mount, open.ino),
+            }
         }
+    }
+
+    /// Whether a handle (or a token not redeemed yet) still holds file `ino`.
+    fn is_open(&self, m: Mount, ino: u32) -> bool {
+        let holds = |o: &Open| o.pipe.is_none() && o.mount == m && o.ino == ino;
+        self.opens.iter().flatten().any(holds) || self.shared.iter().any(|s| holds(&s.open))
+    }
+
+    /// A handle on file `ino` went: if the file was removed while open and nothing holds it
+    /// now, it is freed.
+    fn forget(&mut self, m: Mount, ino: u32) {
+        if !self.orphans.contains(&(m, ino)) || self.is_open(m, ino) {
+            return;
+        }
+        self.orphans.retain(|&o| o != (m, ino));
+        let now = self.now();
+        if let Err(e) = self.vfs(m).and_then(|fs| fs.release(ino, now)) {
+            eprintln!("fs: freeing a removed file: {e:?}");
+        }
+    }
+
+    /// Removes file `name` from `dir`: at once, or kept for its open handles.
+    fn remove_file(&mut self, m: Mount, dir: u32, name: &str, now: u32) -> Result<(), Error> {
+        let ino = self.vfs(m)?.lookup(dir, name)?;
+        if !self.is_open(m, ino) {
+            return self.vfs(m)?.unlink(dir, name, now);
+        }
+        let ino = self.vfs(m)?.unlink_keep(dir, name, now)?;
+        self.orphans.push((m, ino));
+        Ok(())
     }
 
     /// One reference to a pipe end is gone (a closed handle or a dropped token).
@@ -873,11 +906,13 @@ impl Fs {
                     gid: c.gid,
                     perm: 0o755,
                 };
-                let fs = self.vfs(m).map_err(to_status)?;
                 match req.handle {
-                    api::MKDIR => fs.mkdir(dir, &name, owner, now).map(drop),
-                    api::RMDIR => fs.rmdir(dir, &name, now),
-                    _ => fs.unlink(dir, &name, now),
+                    api::MKDIR => self
+                        .vfs(m)
+                        .and_then(|fs| fs.mkdir(dir, &name, owner, now))
+                        .map(drop),
+                    api::RMDIR => self.vfs(m).and_then(|fs| fs.rmdir(dir, &name, now)),
+                    _ => self.remove_file(m, dir, &name, now),
                 }
                 .map(|()| 0)
                 .map_err(to_status)
@@ -916,6 +951,17 @@ impl Fs {
                 let (m2, d2, n2) = self.parent_for_change(c, to, false).map_err(perm_status)?;
                 if m1 != m2 {
                     return Err(Status::NotPermitted); // no moves between file systems
+                }
+                // A file replaced while open is kept for its handles, as `rm` keeps it.
+                let replaced = self.vfs(m1).and_then(|fs| fs.lookup(d2, &n2));
+                if let Ok(old) = replaced
+                    && self.is_open(m1, old)
+                    && self
+                        .vfs(m1)
+                        .and_then(|fs| fs.stat(old))
+                        .is_ok_and(|s| s.kind == Kind::File)
+                {
+                    self.remove_file(m1, d2, &n2, now).map_err(to_status)?;
                 }
                 let fs = self.vfs(m1).map_err(to_status)?;
                 fs.rename(d1, &n1, d2, &n2, now)
@@ -1059,8 +1105,9 @@ impl Fs {
         while k < self.shared.len() {
             if gone(self.shared[k].issuer) {
                 let open = self.shared.swap_remove(k).open;
-                if let Some(p) = open.pipe {
-                    self.release_end(ctx, p, open.write);
+                match open.pipe {
+                    Some(p) => self.release_end(ctx, p, open.write),
+                    None => self.forget(open.mount, open.ino),
                 }
             } else {
                 k += 1;
@@ -1409,6 +1456,7 @@ fn main(args: libos::Args) -> i64 {
         disk,
         tmp: RamFs::new(TMP_LIMIT),
         opens: (0..MAX_OPEN).map(|_| None).collect(),
+        orphans: Vec::new(),
         pipes: Vec::new(),
         armed: Vec::new(),
         shared: Vec::new(),

@@ -2,10 +2,15 @@
 //! `wasmi` interpreter, in this process of its own, with a minimal WASI Preview 1: output to
 //! stdout and stderr, arguments, environment, clocks, random bytes, exit. Other WASI calls
 //! answer `ENOSYS`. A module that traps ends this command only, with code 134.
+//!
+//! ADR-37: files in the directories it is given (`files.rs`), from its manifest
+//! (`app.toml` beside `app.wasm`) or, without one, from `--dir` and `--env`.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod files;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,9 +32,9 @@ const EINVAL: i32 = 28;
 const ENOSYS: i32 = 52;
 /// The exit code of a module that trapped (as an abort would).
 const TRAPPED: i64 = 134;
-/// The WASI calls defined here (`define_wasi`); the module's others answer ENOSYS.
+/// The WASI calls defined here (`define_wasi`; files in `files::NAMES`); the module's others
+/// answer ENOSYS.
 const OFFERED: &[&str] = &[
-    "fd_write",
     "args_sizes_get",
     "args_get",
     "environ_sizes_get",
@@ -37,15 +42,17 @@ const OFFERED: &[&str] = &[
     "clock_time_get",
     "random_get",
     "proc_exit",
-    "fd_prestat_get",
 ];
-/// A module's linear memory may grow to this much (earlier brings real limits).
-const MEMORY_MAX: usize = 16 << 20;
+/// A module's linear memory may grow to this much unless its manifest says less (earlier
+/// brings real limits).
+const MEMORY_MAX_MIB: u32 = sandbox::MEMORY_MAX_MIB;
+const USAGE: &str = "usage: run [--dir path[:as]]... [--env NAME[=value]]... <module.wasm> [args]";
 
 struct Wasi {
     args: Vec<String>,
     env: Vec<String>,
     limits: StoreLimits,
+    files: files::Files,
 }
 
 fn main(args: libos::Args) -> i64 {
@@ -54,8 +61,32 @@ fn main(args: libos::Args) -> i64 {
         let num = |i: usize, d: u64| argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
         return fuzz(num(2, 60), num(3, 1));
     }
-    let Some(path) = argv.get(1) else {
-        eprintln!("usage: run <module.wasm> [args]");
+    // Options before the module: what it is given when it has no manifest.
+    let (mut cli, mut i, mut given) = (sandbox::Grants::default(), 1, false);
+    while let Some(&opt) = argv.get(i).filter(|a| a.starts_with("--")) {
+        let Some(&value) = argv.get(i + 1) else {
+            eprintln!("{USAGE}");
+            return 2;
+        };
+        match opt {
+            "--dir" => match sandbox::dir_grant(value) {
+                Ok(d) => cli.dirs.push(d),
+                Err(e) => {
+                    eprintln!("run: {e}");
+                    return 2;
+                }
+            },
+            "--env" => cli.env.push(String::from(value)),
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+        given = true;
+        i += 2;
+    }
+    let Some(&path) = argv.get(i) else {
+        eprintln!("{USAGE}");
         return 2;
     };
     let bytes = match libos::fs::read(path) {
@@ -65,13 +96,44 @@ fn main(args: libos::Args) -> i64 {
             return 1;
         }
     };
+    let manifest = manifest_of(path);
+    let has_manifest = matches!(manifest, Ok(Some(_)));
+    let grants = match manifest {
+        Ok(Some(_)) if given => {
+            eprintln!("run: {path}: its manifest decides what it is given (no --dir or --env)");
+            return 2;
+        }
+        Ok(Some(m)) => m,
+        Ok(None) => cli,
+        Err(e) => {
+            eprintln!("run: {e}");
+            return 1;
+        }
+    };
+    // Without a manifest or `--env`, the caller's whole environment (as).
+    let env = if !given && !has_manifest {
+        libos::vars()
+            .map(|(k, v)| alloc::format!("{k}={v}"))
+            .collect()
+    } else {
+        grants
+            .env
+            .iter()
+            .filter_map(|e| match e.split_once('=') {
+                Some(_) => Some(e.clone()),
+                None => libos::var(e).map(|v| alloc::format!("{e}={v}")),
+            })
+            .collect()
+    };
+    let mib = grants.memory_mib.unwrap_or(MEMORY_MAX_MIB);
     let state = Wasi {
         // The module's own argv: its path first, as a command's name.
-        args: argv[1..].iter().map(|&a| String::from(a)).collect(),
-        env: libos::vars()
-            .map(|(k, v)| alloc::format!("{k}={v}"))
-            .collect(),
-        limits: StoreLimitsBuilder::new().memory_size(MEMORY_MAX).build(),
+        args: argv[i..].iter().map(|&a| String::from(a)).collect(),
+        env,
+        limits: StoreLimitsBuilder::new()
+            .memory_size((mib as usize) << 20)
+            .build(),
+        files: files::Files::new(grants.dirs),
     };
     match run(&bytes, state) {
         Ok(code) => code,
@@ -79,6 +141,18 @@ fn main(args: libos::Args) -> i64 {
             eprintln!("run: {path}: {e}");
             if e.starts_with("trap") { TRAPPED } else { 1 }
         }
+    }
+}
+
+/// The manifest beside `path` (`app.toml` for `app.wasm`), if there is one.
+fn manifest_of(path: &str) -> Result<Option<sandbox::Grants>, String> {
+    let toml = alloc::format!("{}.toml", path.strip_suffix(".wasm").unwrap_or(path));
+    match libos::fs::read_to_string(&toml) {
+        Ok(text) => sandbox::manifest(&text)
+            .map(Some)
+            .map_err(|e| alloc::format!("{toml}: {e}")),
+        Err(libos::Error::NotFound) => Ok(None),
+        Err(e) => Err(alloc::format!("{toml}: {e:?}")),
     }
 }
 
@@ -96,12 +170,14 @@ fn run(bytes: &[u8], state: Wasi) -> Result<i64, String> {
     store.limiter(|s| &mut s.limits);
     let mut linker = Linker::<Wasi>::new(&engine);
     define_wasi(&mut linker).map_err(|e| alloc::format!("{e}"))?;
+    files::define(&mut linker).map_err(|e| alloc::format!("{e}"))?;
     // WASI calls this interpreter does not offer: ENOSYS (or a trap for other shapes), so a
     // module that only imports them still runs.
     for import in module.imports() {
         if let ExternType::Func(ty) = import.ty()
             && import.module() == WASI
             && !OFFERED.contains(&import.name())
+            && !files::NAMES.contains(&import.name())
         {
             let returns_errno = ty.results() == [wasmi::ValType::I32];
             let name = String::from(import.name());
@@ -245,12 +321,6 @@ fn memory(caller: &Caller<'_, Wasi>) -> Option<Memory> {
     caller.get_export("memory").and_then(Extern::into_memory)
 }
 
-fn read_u32(m: &Memory, c: &Caller<'_, Wasi>, at: u32) -> Option<u32> {
-    let mut b = [0u8; 4];
-    m.read(c, at as usize, &mut b).ok()?;
-    Some(u32::from_le_bytes(b))
-}
-
 /// Writes a list of strings as WASI wants them: pointers at `ptrs`, NUL-ended bytes at `buf`.
 fn put_strings(mut c: Caller<'_, Wasi>, list: Vec<String>, ptrs: u32, buf: u32) -> i32 {
     let Some(m) = memory(&c) else { return EFAULT };
@@ -282,37 +352,6 @@ fn put_sizes(mut c: Caller<'_, Wasi>, list: &[String], count: u32, size: u32) ->
 }
 
 fn define_wasi(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
-    l.func_wrap(
-        WASI,
-        "fd_write",
-        |mut c: Caller<'_, Wasi>, fd: i32, iovs: u32, n: u32, written: u32| -> i32 {
-            if fd != 1 && fd != 2 {
-                return EBADF;
-            }
-            let Some(m) = memory(&c) else { return EFAULT };
-            let mut total = 0u32;
-            for i in 0..n {
-                let (Some(ptr), Some(len)) = (
-                    read_u32(&m, &c, iovs + i * 8),
-                    read_u32(&m, &c, iovs + i * 8 + 4),
-                ) else {
-                    return EFAULT;
-                };
-                let mut data = alloc::vec![0u8; len as usize];
-                if m.read(&c, ptr as usize, &mut data).is_err() {
-                    return EFAULT;
-                }
-                if libos::stdio::write_fd(fd as usize, &data).is_err() {
-                    return EBADF;
-                }
-                total += len;
-            }
-            match m.write(&mut c, written as usize, &total.to_le_bytes()) {
-                Ok(()) => SUCCESS,
-                Err(_) => EFAULT,
-            }
-        },
-    )?;
     l.func_wrap(
         WASI,
         "args_sizes_get",
@@ -379,13 +418,6 @@ fn define_wasi(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                 Err(_) => EFAULT,
             }
         },
-    )?;
-    // No directories are given to modules: EBADF at the first descriptor ends
-    // wasi-libc's search for them; any other answer makes it exit with EX_OSERR (71).
-    l.func_wrap(
-        WASI,
-        "fd_prestat_get",
-        |_: Caller<'_, Wasi>, _fd: i32, _out: u32| EBADF,
     )?;
     l.func_wrap(
         WASI,
