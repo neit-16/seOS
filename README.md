@@ -28,13 +28,14 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 |---|---|
 | `cargo xtask setup` | Check host tools (prints the install command for each missing one), fetch pinned sources, create `.venv` |
 | `cargo xtask build [--platform P] [--release]` | Build kernel, `init` and the elfloader boot image |
-| `cargo xtask run [--platform P] [--release]` | QEMU: boot with HVF/KVM if available, else TCG (`qemu-efi`: rebuild its disk, boot through UEFI), the screen (`ramfb`) in a window, the serial console in the terminal. VirtualBox: rebuild the disk and start the VM window |
+| `cargo xtask run [--platform P] [--release] [--fresh]` | QEMU: boot with HVF/KVM if available, else TCG (`qemu-efi`: rebuild its disk, boot through UEFI), the screen (`ramfb`) in a window, the serial console in the terminal. Its disk, `target/qemu/my-disk.img`, is kept between runs and untouched by the tests; `--fresh` makes a new one (after changing a program). VirtualBox: rebuild the tests' VM disk and start the VM window (nothing kept: use `vbox-mine`) |
 | `cargo xtask test [--verbose]` | Automated QEMU tests (self-test build, fresh disk): boot, drive the shell through the demo (files included), reboot, shutdown, check the disk on the host (`e2fsck`, `debugfs`), power button, panic, UEFI boot from the disk. The USB tablet gets absolute motion through QMP. The screen is compared with `tests/screens/qemu-*.ppm.gz` (QMP `screendump`; `SEOS_BLESS=1` writes new references, to check by eye) |
 | `cargo xtask check` | `fmt --check`, `clippy -D warnings`, unit tests (Definition of Done) |
 | `cargo xtask budget [--save]` | Measure resource and simplicity budgets on QEMU, compare with `budget.json` |
 | `cargo xtask bench [runs] [--save]` | Timings (valid only with HVF/KVM): boot, spawn, IPC; writes `target/bench.json`, `--save` makes it the baseline `bench.json` |
 | `cargo xtask image [--platform qemu-efi] [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img` (or QEMU's, `target/qemu-efi/disk.img`): GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
-| `cargo xtask disk [--disk-mib N]` | A fresh QEMU disk `target/qemu/disk.img` with `/bin` and `/etc` (run it after changing a program); `run` keeps the existing one |
+| `cargo xtask disk [--disk-mib N]` | A fresh disk for `run`, `target/qemu/my-disk.img`, with `/bin` and `/etc` (what was saved on the old one goes) |
+| `cargo xtask vbox-mine [--fresh]` | Your own VirtualBox VM, `seOS (mine)`: made once from the release OVA, then only started, so what you save stays (the tests' VM `seOS` gets a new disk on every test). `--fresh`: a new one from a new release. Do not run it during `vbox-test`: both forward the same ports |
 | `cargo xtask m1 [--platform P]` | The M1 demo script (`docs/demo/m1-script.md`), two boots |
 | `cargo xtask vbox-create` | Create the VirtualBox VM `seOS` with the supported devices |
 | `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP). The pointer is driven, and the screen read (`tests/screens/vbox-*.ppm.gz`), through VirtualBox's bundled Python API (`IMouse`, `IDisplay`) |

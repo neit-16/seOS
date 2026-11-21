@@ -237,9 +237,9 @@ fn main() {
             .and_then(|disk| sh(window(qemu_efi(&disk)).args(["-serial", "mon:stdio"]))),
         // `--fresh`: a new disk first (the old one may hold a /sbin/net from an older build).
         Some("run") => build(platform, release, false).and_then(|loader| {
-            if flag("--fresh") {
+            if flag("--fresh") || !run_disk().exists() {
                 tls_server()?;
-                disk_image(&qemu_disk(), None)?;
+                disk_image(&run_disk(), None)?;
             }
             sh(&mut qemu(&loader))
         }),
@@ -271,8 +271,9 @@ fn main() {
             false,
         ).map(|disk| println!("{}", disk.display())),
         Some("disk") => build_apps()
-            .and_then(|()| disk_image(&qemu_disk(), None))
-            .map(|()| println!("{}", qemu_disk().display())),
+            .and_then(|()| disk_image(&run_disk(), None))
+            .map(|()| println!("{}", run_disk().display())),
+        Some("vbox-mine") => vbox_mine(flag("--fresh")),
         Some("vbox-create") => vbox_create(),
         Some("vbox-test") => match args.get(1).filter(|a| a.ends_with(".ova")) {
             Some(ova) => vbox_ova_test(Path::new(ova)),
@@ -778,10 +779,17 @@ fn accel() -> Option<&'static str> {
     }
 }
 
-/// The disk QEMU attaches as an NVMe drive. `run` keeps it between boots (made when missing);
-/// `test`, `budget` and `bench` start from a fresh one; `cargo xtask disk` makes a fresh one.
+/// The disk QEMU attaches as an NVMe drive for `test`, `budget`, `bench`...: each starts from
+/// a fresh one.
 fn qemu_disk() -> PathBuf {
     root().join("target/qemu/disk.img")
+}
+
+/// `run`'s own disk: kept between boots, made when missing; `run --fresh` and
+/// `cargo xtask disk` make a new one. Apart from the tests' disk, which they make anew each
+/// time: what was saved under `run` stayed only until the next test.
+fn run_disk() -> PathBuf {
+    root().join("target/qemu/my-disk.img")
 }
 
 /// The machine QEMU emulates, with `machine` added to the `-machine` options. The same
@@ -837,7 +845,7 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
 }
 
 fn qemu(loader: &Path) -> Command {
-    let mut cmd = qemu_machine(&qemu_disk(), "");
+    let mut cmd = qemu_machine(&run_disk(), "");
     cmd.args(["-serial", "mon:stdio", "-kernel"]).arg(loader);
     window(cmd)
 }
@@ -2924,17 +2932,41 @@ fn boot_with(log: &str, cmd: Command, steps: &[Step]) -> Result<String> {
 /// each expected string in order, sends input. `alive` is polled every second while waiting, to
 /// fail fast when the machine stops. Returns everything printed, and saves it, pass or fail, to
 /// `log_dir()/<log>.log`.
-/// Whether the Mac reaches https://example.com now (curl, 5 s), for failure messages.
-fn host_online() -> &'static str {
-    let ok = Command::new("curl")
-        .args(["-s", "-o", "/dev/null", "-m", "5", "https://example.com"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        "the Mac reached example.com just after"
-    } else {
-        "the Mac did NOT reach example.com just after: its own network may be down"
-    }
+/// While a session runs: whether the Mac itself reaches https://example.com, every 5 s, with
+/// the UTC time, into `<log>-host-net.log`. Steps that go out (example.com, 8.8.8.8, NTP)
+/// failed while the Mac's own network was down for a minute (curl alongside showed
+/// the same seconds); a check after the session came too late to show it.
+fn host_probe(log: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (flag, path) = (stop.clone(), log_dir().join(format!("{log}-host-net.log")));
+    thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let out = Command::new("curl")
+                .args(["-s", "-o", "/dev/null", "-m", "4"])
+                .args([
+                    "-w",
+                    "%{http_code} connect %{time_connect}s",
+                    "https://example.com",
+                ])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let line = format!(
+                "{:02}:{:02}:{:02} UTC {out}\n",
+                secs / 3600 % 24,
+                secs / 60 % 60,
+                secs % 60
+            );
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+    });
+    stop
 }
 
 fn drive(
@@ -2944,6 +2976,7 @@ fn drive(
     steps: &[Step],
     alive: &mut dyn FnMut() -> Result,
 ) -> Result<String> {
+    let probe_stop = host_probe(log);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -3035,10 +3068,9 @@ fn drive(
     }
     let path = log_dir().join(format!("{log}.log"));
     let mut text = out.clone();
-    // Whether the Mac itself reached the Internet just then: steps that go out (example.com,
-    // 8.8.8.8, NTP) failed while its own network was down for a minute (with curl
-    // alongside: the same seconds).
-    let result = result.map_err(|e| format!("{e} ({})", host_online()));
+    probe_stop.store(true, Ordering::Relaxed);
+    let result =
+        result.map_err(|e| format!("{e} (the Mac's own network, every 5 s: {log}-host-net.log)"));
     if let Err(e) = &result {
         text.push_str(&format!("\n--- FAILED: {e}\n"));
     }
@@ -3755,6 +3787,30 @@ fn test(verbose: bool) -> Result {
     let steps = power_button_steps(&press);
     boot("power-button", &loader, &steps)?;
     println!("power button test: PASS");
+
+    // a file saved 2 s before the power is cut (the session ends by killing QEMU)
+    // is on the disk: fs writes back within a second.
+    boot(
+        "power-cut",
+        &loader,
+        &[
+            Step::Expect("login: "),
+            Step::Send("root\r"),
+            Step::Expect("Password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("/root> "),
+            Step::Send("echo kept > /root/kept.txt; sleep 2; echo saved-before-cut\r"),
+            Step::Expect("saved-before-cut"),
+            Step::Expect("> "),
+        ],
+    )?;
+    let kept = host_check(&qemu_disk(), "/root/kept.txt")?;
+    if kept != "kept\n" {
+        return Err(format!(
+            "after the power cut, /root/kept.txt holds {kept:?}"
+        ));
+    }
+    println!("power cut test: PASS (a file saved 2 s before is on the disk)");
 
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
@@ -4702,6 +4758,46 @@ fn set_times(dir: &Path) -> Result {
 /// `target/dist/os-VERSION/`: the OVA (OVF + streamOptimized VMDK of a 256 MiB
 /// disk with the system installed), release notes, changelog, licences, SHA-256 sums. Made
 /// without VirtualBox: `qemu-img` and `tar`. The disk is the same on every build.
+/// the user's own VirtualBox VM, `seOS (mine)`, made once from the release OVA. Its
+/// disk is in VirtualBox's folder, apart from the tests' VM `seOS`, whose disk every test makes
+/// anew. Later runs only start it, so what was saved stays. `--fresh`: a new one from a new
+/// release (what was saved goes).
+fn vbox_mine(fresh: bool) -> Result {
+    const MINE: &str = "seOS (mine)";
+    let state = || {
+        let out = Command::new("VBoxManage")
+            .args(["showvminfo", MINE, "--machinereadable"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+            l.strip_prefix("VMState=")
+                .map(|v| v.trim_matches('"').to_string())
+        })
+    };
+    if fresh && state().is_some() {
+        vbox_quiet(&["controlvm", MINE, "poweroff"]);
+        while state().is_some_and(|s| s != "poweroff" && s != "aborted") {
+            thread::sleep(Duration::from_millis(200));
+        }
+        vbox(&["unregistervm", MINE, "--delete"])?;
+    }
+    if state().is_none() {
+        make_release()?;
+        let ova = root().join(format!("target/dist/os-{VERSION}/os-{VERSION}.ova"));
+        vbox(&[
+            "import",
+            &ova.display().to_string(),
+            "--vsys",
+            "0",
+            "--vmname",
+            MINE,
+        ])?;
+    }
+    vbox(&["startvm", MINE])
+}
+
 fn make_release() -> Result {
     let _ = DISK_SIZE_MIB.set(256);
     let _ = REPRODUCIBLE.set(true);
