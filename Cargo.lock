@@ -800,6 +800,15 @@ dependencies = [
  "libos",
  "server",
  "smoltcp",
+]
+
+[[package]]
+name = "nic"
+version = "0.2.0"
+dependencies = [
+ "abi",
+ "libos",
+ "server",
  "virtio-net",
 ]
 

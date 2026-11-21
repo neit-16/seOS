@@ -180,6 +180,9 @@ pub struct DevPage {
     pub waiting: Waiting,
     pub wall_base_us: core::sync::atomic::AtomicU64,
     pub clock_source: core::sync::atomic::AtomicU64,
+    /// the virtio-net cards `devices` found on PCI bus 0, as `bdf + 1` (0: none),
+    /// written before `DEVICES_READY`. `init` starts a `nic` for each.
+    pub nics: [core::sync::atomic::AtomicU32; nic::MAX],
 }
 
 /// Where `devices` maps its `DevPage`.
@@ -444,6 +447,59 @@ pub struct FsPage {
 pub struct NetPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
     pub waiting: Waiting,
+    /// the cards `init` starts a `nic` for (written before `net` starts).
+    pub ports: core::sync::atomic::AtomicU32,
+}
+
+/// ADR-35: a network card's driver (`nic`, one process per card) and `net` share a
+/// region per card: a `NicPage`, then received frames (`nic` writes, `net` reads), then frames
+/// to send (`net` writes, `nic` reads). Counters run free; a frame's slot is `counter % SLOTS`.
+/// The region belongs to `init`, so it outlives either process starting again.
+pub mod nic {
+    /// Cards (ports) `net` handles.
+    pub const MAX: usize = 4;
+    pub const SLOTS: u32 = 64;
+    /// A slot: one Ethernet frame (at most 1514 bytes).
+    pub const SLOT: usize = 2048;
+    pub const RX: usize = super::PAGE;
+    pub const TX: usize = RX + SLOTS as usize * SLOT;
+    pub const SIZE: usize = TX + SLOTS as usize * SLOT;
+    /// In `nic`: its card's region.
+    pub const REGION: usize = 0x5b_0000_0000;
+    /// In `nic` of a virtio-mmio card (`mmio=<address>`): the page holding its registers.
+    pub const MMIO: usize = 0x5d_0000_0000;
+    /// Bytes of one virtio-mmio transport (registers, then the device configuration at 0x100).
+    pub const MMIO_SIZE: usize = 0x200;
+    /// In `net`: card `i`'s region at `PORTS + i * STRIDE`.
+    pub const PORTS: usize = 0x5c_0000_0000;
+    pub const STRIDE: usize = 1 << 20;
+    /// `net`'s notification bit for card `i`: `NOTIFY_FIRST << i` (frames in, link change).
+    pub const NOTIFY_FIRST: u64 = 256;
+    /// `nic`'s notification bit: frames to send.
+    pub const NOTIFY_TX: u64 = 256;
+    /// In `net`: a send cap to card `i`'s `nic` notification at `CAP_FIRST + i`.
+    pub const CAP_FIRST: usize = 26;
+    /// In `nic`: a send cap to `net`'s notification (its card's bit).
+    pub const CAP_NET: usize = 26;
+}
+
+/// The first page of a card's shared region (`nic`).
+#[repr(C)]
+pub struct NicPage {
+    /// Bumped by `nic` each time it starts, once the card is set up (0: not yet).
+    pub generation: core::sync::atomic::AtomicU32,
+    /// 1: the link is up.
+    pub link: core::sync::atomic::AtomicU32,
+    /// The card's MAC address in the low 48 bits.
+    pub mac: core::sync::atomic::AtomicU64,
+    pub rx_head: core::sync::atomic::AtomicU32,
+    pub rx_tail: core::sync::atomic::AtomicU32,
+    pub tx_head: core::sync::atomic::AtomicU32,
+    pub tx_tail: core::sync::atomic::AtomicU32,
+    /// `net` found no room to send: `nic` signals it once it has taken frames.
+    pub tx_full: core::sync::atomic::AtomicU32,
+    pub rx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
+    pub tx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
 }
 
 /// Where `net` maps its `NetPage`.

@@ -359,8 +359,15 @@ fn main(args: libos::Args) -> i64 {
         slew: None,
         sleepers: [None; SLEEPERS],
     };
-    // virtio-rng, when there is one.
     let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);
+    // The network cards, for init to start a `nic` for each.
+    let cards = list
+        .iter()
+        .filter(|d| d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1041));
+    for (slot, card) in dev_page().nics.iter().zip(cards) {
+        slot.store(card.bdf as u32 + 1, Ordering::Release);
+    }
+    // virtio-rng, when there is one.
     match rng::read(list) {
         Ok(bytes) => {
             devices.random.add_bytes(&bytes);

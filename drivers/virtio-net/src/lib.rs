@@ -303,3 +303,85 @@ impl T for Transport {
         self.inner.write_config_space(offset, value)
     }
 }
+
+/// The bus a card sits on: PCI (QEMU, VirtualBox) or virtio-mmio (QEMU
+/// `virt`'s `virtio-net-device`). The driver above sees one `Transport` either way.
+pub enum Bus {
+    Pci(Transport),
+    Mmio(virtio_drivers::transport::mmio::MmioTransport<'static>),
+}
+
+/// Calls `$method` on whichever transport `$bus` holds.
+macro_rules! on_bus {
+    ($bus:expr, $t:ident => $call:expr) => {
+        match $bus {
+            Bus::Pci($t) => $call,
+            Bus::Mmio($t) => $call,
+        }
+    };
+}
+
+impl T for Bus {
+    fn device_type(&self) -> DeviceType {
+        on_bus!(self, t => t.device_type())
+    }
+    fn read_device_features(&mut self) -> u64 {
+        on_bus!(self, t => t.read_device_features())
+    }
+    fn write_driver_features(&mut self, features: u64) {
+        on_bus!(self, t => t.write_driver_features(features))
+    }
+    fn max_queue_size(&mut self, queue: u16) -> u32 {
+        on_bus!(self, t => t.max_queue_size(queue))
+    }
+    fn notify(&mut self, queue: u16) {
+        on_bus!(self, t => t.notify(queue))
+    }
+    fn get_status(&self) -> DeviceStatus {
+        on_bus!(self, t => t.get_status())
+    }
+    fn set_status(&mut self, status: DeviceStatus) {
+        on_bus!(self, t => t.set_status(status))
+    }
+    fn set_guest_page_size(&mut self, size: u32) {
+        on_bus!(self, t => t.set_guest_page_size(size))
+    }
+    fn requires_legacy_layout(&self) -> bool {
+        on_bus!(self, t => t.requires_legacy_layout())
+    }
+    fn queue_set(
+        &mut self,
+        queue: u16,
+        size: u32,
+        descriptors: PhysAddr,
+        driver_area: PhysAddr,
+        device_area: PhysAddr,
+    ) {
+        on_bus!(self, t => t.queue_set(queue, size, descriptors, driver_area, device_area))
+    }
+    fn queue_unset(&mut self, queue: u16) {
+        on_bus!(self, t => t.queue_unset(queue))
+    }
+    fn queue_used(&mut self, queue: u16) -> bool {
+        on_bus!(self, t => t.queue_used(queue))
+    }
+    fn ack_interrupt(&mut self) -> InterruptStatus {
+        on_bus!(self, t => t.ack_interrupt())
+    }
+    fn read_config_generation(&self) -> u32 {
+        on_bus!(self, t => t.read_config_generation())
+    }
+    fn read_config_space<V: zerocopy::FromBytes + zerocopy::IntoBytes>(
+        &self,
+        offset: usize,
+    ) -> virtio_drivers::Result<V> {
+        on_bus!(self, t => t.read_config_space(offset))
+    }
+    fn write_config_space<V: zerocopy::IntoBytes + zerocopy::Immutable>(
+        &mut self,
+        offset: usize,
+        value: V,
+    ) -> virtio_drivers::Result<()> {
+        on_bus!(self, t => t.write_config_space(offset, value))
+    }
+}

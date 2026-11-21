@@ -599,6 +599,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("UI_ELF", app_elf("ui"))
         .env("DEVICES_ELF", app_elf("devices"))
         .env("FS_ELF", app_elf("fs"))
+        .env("NIC_ELF", app_elf("nic"))
         .env("LOGIN_SHA256", digest("login").0)
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
@@ -663,6 +664,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "login",
             "-p",
             "net",
+            "-p",
+            "nic",
             "-p",
             "fetch",
             "-p",
@@ -802,6 +805,15 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::8443-:8443,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18481-:81,hostfwd=tcp:127.0.0.1:18482-:82,hostfwd=udp:127.0.0.1:15353-:5353"
         })
         .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
+        // a second card, on virtio-mmio and its own network:
+        // eth1, 10.0.3.15, the host at 10.0.3.2; its SSH port at the host's 2223.
+        .arg("-netdev")
+        .arg(if machine.contains("dumpdtb") {
+            "user,id=n1,net=10.0.3.0/24"
+        } else {
+            "user,id=n1,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:2223-:22"
+        })
+        .args(["-device", "virtio-net-device,netdev=n1"])
         // the host's random generator (`devices` mixes 64 bytes in at start).
         .args(["-device", "virtio-rng-pci,addr=0x4"])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
@@ -977,6 +989,21 @@ fn host_server() -> Result {
                     head.push(byte[0]);
                 }
                 let head = String::from_utf8_lossy(&head);
+                // Every connection and its request line, with the time: evidence for a fetch
+                // that times out (VirtualBox, 2 runs in 46).
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_dir().join("host-server.log"))
+                {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let peer = conn.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                    let line = head.lines().next().unwrap_or("(no request)");
+                    let _ = writeln!(f, "{stamp} {peer} {line}");
+                }
                 // the test CA, for `fetch --cacert`.
                 if head.starts_with("GET /ca.pem ") {
                     let pem = fs::read(tls_dir().join("ca.pem")).unwrap_or_default();
@@ -1329,11 +1356,22 @@ fn ssh_tool(
     stdin: &[&str],
     askpass: Option<&str>,
 ) -> Result<(i32, String)> {
+    ssh_tool_at("2222", tool, args, stdin, askpass)
+}
+
+/// `ssh_tool` to the host's `port` (2222: the guest's eth0, 2223: its eth1).
+fn ssh_tool_at(
+    port: &str,
+    tool: &str,
+    args: &[&str],
+    stdin: &[&str],
+    askpass: Option<&str>,
+) -> Result<(i32, String)> {
     use std::io::Write;
     let mut cmd = Command::new(tool);
     cmd.args([
         if tool == "ssh" { "-p" } else { "-P" },
-        "2222",
+        port,
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
@@ -1530,6 +1568,25 @@ fn sftp_big() -> Result {
         return Err(format!("scp round trip: {a} != {b}"));
     }
     println!("sftp: 48 MiB up ({mbps_up} MB/s) and back ({mbps_down} MB/s), same SHA-256");
+    // the card's driver ends during a download (another SSH session restarts it, through
+    // the same card): the session answers and the file arrives whole (TCP sends the lost frames).
+    let _ = fs::remove_file(&down);
+    let target = down.display().to_string();
+    let copy = std::thread::spawn(move || scp_timed("root@127.0.0.1:/root/big", &target));
+    std::thread::sleep(Duration::from_millis(500));
+    let (code, out) = ssh_run(&["root@127.0.0.1", "svc restart nic0"], &[], None)?;
+    let during = !copy.is_finished();
+    if code != 0 || !out.contains("nic0 restarted") {
+        return Err(format!("svc restart nic0 over SSH: {code} {out:?}"));
+    }
+    if !during {
+        return Err("the download ended before nic0 restarted: nothing tested".into());
+    }
+    let mbps = copy.join().map_err(|_| "scp thread panicked")??;
+    if sha256_file(&down)? != a {
+        return Err("download through a nic restart: SHA-256 differs".into());
+    }
+    println!("sftp: 48 MiB down through a nic0 restart ({mbps} MB/s), same SHA-256");
     let _ = fs::remove_file(&up);
     let _ = fs::remove_file(&down);
     Ok(())
@@ -3391,6 +3448,18 @@ fn qemu_net_steps() -> Vec<Step<'static>> {
         Step::Expect("192.0.2.0/24 via 10.0.2.2 dev eth0"),
         Step::Send("ip route del 192.0.2.0/24 via 10.0.2.2; echo route-gone\r"),
         Step::Expect("route-gone"),
+        // the second card, on virtio-mmio, has its own network:
+        // its address by DHCP; 10.0.3.2 (the host there) only through it, both ways.
+        Step::Send("ip addr\r"),
+        Step::Expect("eth1: <UP,LOWER_UP>"),
+        Step::Expect("inet 10.0.3.15/24 dynamic"),
+        Step::Expect("> "),
+        Step::Send(
+            "fetch -o /tmp/e1 http://10.0.3.2:18081/bytes/100000; ls -l /tmp/e1; rm /tmp/e1\r",
+        ),
+        Step::Expect("100000"),
+        Step::Expect("> "),
+        Step::Do(&ssh_eth1),
         Step::Do(&|| qemu_monitor("set_link n0 off")),
         Step::Expect("net: eth0 link down"),
         Step::Do(&|| qemu_monitor("set_link n0 on")),
@@ -3399,6 +3468,22 @@ fn qemu_net_steps() -> Vec<Step<'static>> {
         Step::Send("hostname seos\r"),
         Step::Expect("> "),
     ]
+}
+
+/// SSH from the host to the guest's eth1 (port 2223, forwarded to its 10.0.3.15:22).
+fn ssh_eth1() -> Result {
+    let (code, out) = ssh_tool_at(
+        "2223",
+        "ssh",
+        &["root@127.0.0.1", "echo via-eth1"],
+        &[],
+        None,
+    )?;
+    if code != 0 || !out.contains("via-eth1") {
+        return Err(format!("ssh through eth1: {code} {out:?}"));
+    }
+    println!("ssh: a session through eth1 (port 2223)");
+    Ok(())
 }
 
 /// a DNS query from the host to the guest's mDNS responder (UDP 5353 forwarded from
@@ -3761,7 +3846,7 @@ fn budget(save: bool) -> Result {
             .map_err(|e| format!("{}: {e}", p.display()))
     };
     // The root task embeds the servers (and, in this self-test build, `demo`).
-    let embedded: u64 = ["ui", "fs", "devices", "demo"]
+    let embedded: u64 = ["ui", "fs", "devices", "nic", "demo"]
         .iter()
         .map(|a| size(&app_elf(a)))
         .sum::<Result<u64>>()?;

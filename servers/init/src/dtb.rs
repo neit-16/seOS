@@ -47,7 +47,18 @@ pub fn device(dtb: &Fdt, compat: &str) -> Option<Device> {
 
 /// First node with `compatible` string `compat`, as the DTB says.
 fn node(dtb: &Fdt, compat: &str) -> Option<Device> {
-    let node = dtb.find_compatible(&[compat])?;
+    device_of(&dtb.find_compatible(&[compat])?)
+}
+
+/// Every node with `compatible` string `compat` (QEMU `virt`'s 32 virtio-mmio transports).
+pub fn all(dtb: &Fdt, compat: &str) -> Vec<Device> {
+    dtb.all_nodes()
+        .filter(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == compat)))
+        .filter_map(|n| device_of(&n))
+        .collect()
+}
+
+fn device_of(node: &fdt::node::FdtNode) -> Option<Device> {
     let reg = node.reg()?.next()?;
     // GIC binding: <type number flags>; type 0 = SPI (ID number + 32), 1 = PPI (number + 16).
     let irq = node.property("interrupts").and_then(|p| {

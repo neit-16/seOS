@@ -20,7 +20,10 @@ ui         running         1        0   2048 KiB
 devices    running         2        0   2048 KiB
 fs         running        12        0   6144 KiB
 login      running        40        0  16384 KiB
+nic0       running         5        0   2048 KiB
 ```
+
+`nic0`, `nic1`... drive the network cards, one each; `net` keeps TCP/IP. `svc restart nic0` (or a crash) starts the card's driver again: open connections and SSH sessions carry on, and TCP sends again what was lost. A `[nic]` block in `/etc/services` sets them all.
 
 ## `/etc/services`
 

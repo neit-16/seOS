@@ -193,7 +193,7 @@ fn daemons() {
 
 /// `svc list`, `svc restart <name>`.
 fn svc(args: &[&str]) -> i64 {
-    let mut list = [abi::ServiceInfo::default(); 8];
+    let mut list = [abi::ServiceInfo::default(); 16];
     let n = match libos::sys::services(&mut list) {
         Ok(n) => n,
         Err(e) => return fail("svc", "services", e),

@@ -449,7 +449,7 @@ fn netcrash() -> i64 {
         s.write_all(b"GET /bytes/4194304 HTTP/1.1\r\nHost: host\r\n\r\n")?;
         let mut buf = [0u8; 4096];
         s.read(&mut buf)?;
-        let mut list = [abi::ServiceInfo::default(); 8];
+        let mut list = [abi::ServiceInfo::default(); 16];
         let n = libos::sys::services(&mut list)?;
         let net = list[..n]
             .iter()

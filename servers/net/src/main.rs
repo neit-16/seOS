@@ -20,7 +20,6 @@ use core::cell::Cell;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::Ordering;
 
-use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
@@ -30,9 +29,6 @@ use smoltcp::wire::{
     EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion,
     Ipv4Cidr, Ipv6Cidr,
 };
-use virtio_net::virtio_drivers::transport::pci::PciTransport;
-use virtio_net::virtio_drivers::transport::pci::bus::{DeviceFunction, PciRoot};
-use virtio_net::virtio_drivers::transport::{InterruptStatus, Transport as _};
 
 use nic::Nic;
 
@@ -40,17 +36,12 @@ libos::entry!(main);
 
 /// Each TCP socket's buffers: 16 KiB each way (the plan's budget).
 const TCP_BUF: usize = 16 << 10;
-/// TCP buffer pairs: as many as fit in `abi::DMA_SIZE` (52), or `tcp_buffers=` (headless builds,
-///); the DMA region is then only as large as they need.
-static TCP_CHUNKS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new((abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF));
+/// TCP buffer pairs: 52 (what fitted beside the card's driver in a 2 MiB DMA region before
+///), or `tcp_buffers=` (headless builds). Allocated once at start.
+static TCP_CHUNKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(52);
 
 fn tcp_chunks() -> usize {
     TCP_CHUNKS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-fn dma_len() -> usize {
-    virtio_net::DRIVER_AREA + tcp_chunks() * 2 * TCP_BUF
 }
 /// Sockets of all kinds, all clients together.
 const MAX_SOCKETS: usize = 64;
@@ -208,11 +199,6 @@ fn tcp_state(s: tcp::State) -> u8 {
     }
 }
 
-fn ipc_buffer() -> &'static mut seL4_IPCBuffer {
-    // SAFETY: init maps the IPC buffer there; net is single-threaded.
-    unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
-}
-
 fn net_page() -> &'static abi::NetPage {
     // SAFETY: init maps the NetPage at NET_PAGE before starting net; its fields are atomics.
     unsafe { &*(abi::NET_PAGE as *const abi::NetPage) }
@@ -235,8 +221,8 @@ impl Chunks {
     /// The two buffers of chunk `i`.
     fn buffers(&self, i: usize) -> (&'static mut [u8], &'static mut [u8]) {
         let at = self.base + i * 2 * TCP_BUF;
-        // SAFETY: chunk `i` is inside the mapped DMA region and handed to one socket at a time;
-        // it is given back only after that socket was removed from the set.
+        // SAFETY: chunk `i` is inside the buffers' region (leaked at start, never freed) and
+        // handed to one socket at a time; it is given back only after that socket was removed.
         unsafe {
             (
                 core::slice::from_raw_parts_mut(at as *mut u8, TCP_BUF),
@@ -363,6 +349,9 @@ struct Net {
     no_buffers_noted: u64,
     pending: Vec<Pending>,
     dhcp: Option<SocketHandle>,
+    /// eth1...: their DHCP and addresses (index `k - 1` for eth`k`). They give an
+    /// address in the card's network; the gateway and DNS stay eth0's.
+    links: Vec<LinkDhcp>,
     resolver: resolver::Settings,
     cache: resolver::Cache,
     /// DHCP's domain (option 15), searched after `/etc/resolver`'s.
@@ -390,6 +379,16 @@ struct Net {
     traces: Vec<(Probe, u64, IpAddress, u64)>,
     /// The sequence number of the next ICMP `traceroute` probe.
     trace_seq: u16,
+}
+
+/// DHCP for eth`k` (k > 0) on an interface of its own (`nic::LinkDevice`): smoltcp gives DHCP's
+/// answers to the first DHCP socket of an interface only. shortcut: it renews by broadcast
+/// (rebinding) only, as it has no address to answer ARP with; fine for leases of hours.
+struct LinkDhcp {
+    iface: Box<Interface>,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    addr: Option<Ipv4Cidr>,
 }
 
 /// The caller's session with `net`: only `SHM_NET_SIZE` bytes of its region are mapped.
@@ -529,7 +528,12 @@ impl Net {
                 a.addr[..4].copy_from_slice(&v4.octets());
                 a.flags = if LOOPBACK.contains_addr(&v4) {
                     abi::ifaddr::LOOPBACK
-                } else if self.info.config == 1 && v4.to_bits() == self.info.ip {
+                } else if (self.info.config == 1 && v4.to_bits() == self.info.ip)
+                    || self
+                        .links
+                        .iter()
+                        .any(|l| l.addr.is_some_and(|c| c.address() == v4))
+                {
                     DHCP
                 } else {
                     STATIC
@@ -979,22 +983,39 @@ impl Net {
                 let Some(iface) = self.iface.as_ref() else {
                     return Err(Status::NotFound);
                 };
-                let mut info = abi::IfInfo {
-                    mac: self.info.mac,
-                    link: self.info.link,
-                    mtu: self.nic.as_ref().map_or(1500, |n| n.mtu()) as u16,
-                    ..abi::IfInfo::default()
+                let Some(nic) = self.nic.as_ref() else {
+                    return Err(Status::NotFound);
                 };
-                info.name[..4].copy_from_slice(b"eth0");
-                if let Some(nic) = &self.nic {
-                    (info.rx_packets, info.tx_packets) = (nic.rx.get(), nic.tx.get());
+                // eth1...'s own addresses are theirs; every other one is eth0's.
+                let extra = self.extra4();
+                for (k, link) in nic.links.iter().enumerate() {
+                    let mut info = abi::IfInfo {
+                        mac: link.mac,
+                        link: nic.link_up(k) as u8,
+                        mtu: nic.mtu() as u16,
+                        rx_packets: link.rx.get(),
+                        tx_packets: link.tx.get(),
+                        ..abi::IfInfo::default()
+                    };
+                    let name = alloc::format!("eth{k}");
+                    info.name[..name.len()].copy_from_slice(name.as_bytes());
+                    let mine = |c: &&IpCidr| match (k, c) {
+                        (0, IpCidr::Ipv4(c)) => !extra.contains(c),
+                        (0, _) => true,
+                        (k, IpCidr::Ipv4(c)) => self.links[k - 1].addr == Some(*c),
+                        _ => false,
+                    };
+                    for (slot, cidr) in info
+                        .addrs
+                        .iter_mut()
+                        .zip(iface.ip_addrs().iter().filter(mine))
+                    {
+                        *slot = self.if_addr(cidr);
+                        info.naddr += 1;
+                    }
+                    put_struct(shm, k * core::mem::size_of::<abi::IfInfo>(), &info);
                 }
-                for (slot, cidr) in info.addrs.iter_mut().zip(iface.ip_addrs()) {
-                    *slot = self.if_addr(cidr);
-                    info.naddr += 1;
-                }
-                put_struct(shm, 0, &info);
-                now(Reply::Now(Response::ok(1)))
+                now(Reply::Now(Response::ok(nic.links.len() as u64)))
             }
             abi::net::ROUTES => {
                 let routes = self.routes();
@@ -1680,7 +1701,7 @@ impl Net {
     /// The cable was plugged or pulled: back up, DHCP starts again (a new network
     /// may be there); down, the addresses stay (as Linux keeps them) but `ifconfig` says so.
     fn link_changed(&mut self) {
-        let Some(up) = self.nic.as_ref().and_then(|n| n.link_up()) else {
+        let Some(up) = self.nic.as_ref().map(|n| n.link_up(0)) else {
             return;
         };
         let was = self.info.link == 1;
@@ -1987,6 +2008,12 @@ impl Net {
                     })
                     .collect();
                 let keep = if addrs.is_empty() {
+                    // Evidence for `fetch: example.com: not found` (2 test runs in 39).
+                    println!(
+                        "net: dns: {name} type {qtype}: no address from {server} (rcode {}, {} records)",
+                        msg.rcode,
+                        data.len()
+                    );
                     resolver::negative_us()
                 } else {
                     resolver::keep_us(ttl)
@@ -1997,6 +2024,7 @@ impl Net {
                 continue 'outer;
             }
             if at >= job.deadline {
+                println!("net: dns: {name} type {qtype}: no answer from {server} in time");
                 if !job.next_server(servers.len()) {
                     job.advance(false);
                 }
@@ -2076,10 +2104,11 @@ impl Net {
             Some(dhcpv4::Event::Deconfigured) => Some(None),
             None => None,
         };
+        let extra = self.extra4();
         let iface = self.iface.as_mut().unwrap();
         match event {
             Some(Some((cidr, gw, dns, mtu, ntp_servers, domain))) => {
-                apply(iface, cidr, gw);
+                apply(iface, cidr, gw, &extra);
                 self.info.config = 1;
                 self.set_addresses(cidr, gw, dns);
                 if let (Some(mtu), Some(nic)) = (mtu, &self.nic) {
@@ -2098,10 +2127,13 @@ impl Net {
             Some(None) => {
                 iface.update_ip_addrs(|a| {
                     a.retain(|a| matches!(a, IpCidr::Ipv6(_)));
+                    for &c in &extra {
+                        let _ = a.push(IpCidr::Ipv4(c));
+                    }
                     let _ = a.push(IpCidr::Ipv4(LOOPBACK));
                 });
                 if let Some(nic) = &self.nic {
-                    nic.ip.set(0);
+                    nic.links[0].ip.set(0);
                 }
                 iface.routes_mut().remove_default_ipv4_route();
                 (self.info.ip, self.info.config) = (0, 0);
@@ -2110,10 +2142,51 @@ impl Net {
         }
     }
 
+    /// eth1...'s addresses, kept when eth0's change.
+    fn extra4(&self) -> Vec<Ipv4Cidr> {
+        self.links.iter().filter_map(|l| l.addr).collect()
+    }
+
+    /// DHCP of eth1...: each card's address comes and goes; eth0's (first: smoltcp's source
+    /// for other networks), theirs, then 127.0.0.1/8.
+    fn link_dhcp_events(&mut self) {
+        let Some(nic) = self.nic.as_ref() else { return };
+        for i in 0..self.links.len() {
+            let l = &mut self.links[i];
+            let mut dev = nic::LinkDevice { nic, k: i + 1 };
+            l.iface.poll(instant(), &mut dev, &mut l.sockets);
+            let cidr = match l.sockets.get_mut::<dhcpv4::Socket>(l.dhcp).poll() {
+                Some(dhcpv4::Event::Configured(c)) => Some(c.address),
+                Some(dhcpv4::Event::Deconfigured) if l.addr.is_some() => None,
+                _ => continue,
+            };
+            l.addr = cidr;
+            nic.links[i + 1]
+                .ip
+                .set(cidr.map_or(0, |c| c.address().to_bits()));
+            let eth0 = (self.info.ip != 0)
+                .then(|| Ipv4Cidr::new(Ipv4Addr::from_bits(self.info.ip), self.info.prefix));
+            let extra = self.extra4();
+            if let Some(iface) = self.iface.as_mut() {
+                iface.update_ip_addrs(|a| {
+                    a.retain(|a| matches!(a, IpCidr::Ipv6(_)));
+                    for c in eth0.iter().chain(&extra) {
+                        let _ = a.push(IpCidr::Ipv4(*c));
+                    }
+                    let _ = a.push(IpCidr::Ipv4(LOOPBACK));
+                });
+            }
+            match cidr {
+                Some(c) => println!("net: eth{} {c} via DHCP", i + 1),
+                None => println!("net: eth{} lost its address", i + 1),
+            }
+        }
+    }
+
     fn set_addresses(&mut self, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>, dns: Option<Ipv4Addr>) {
         self.info.ip = cidr.address().to_bits();
         if let Some(nic) = &self.nic {
-            nic.ip.set(self.info.ip);
+            nic.links[0].ip.set(self.info.ip);
         }
         self.info.prefix = cidr.prefix_len();
         self.info.gateway = gw.map_or(0, Ipv4Addr::to_bits);
@@ -2311,6 +2384,7 @@ impl Net {
         };
         iface.poll(instant(), nic, &mut self.sockets);
         self.dhcp_events();
+        self.link_dhcp_events();
         self.icmp_copies();
         self.note_ipv6();
         self.mdns_answer();
@@ -2485,13 +2559,20 @@ impl Net {
         let stack = iface
             .poll_delay(instant(), &self.sockets)
             .map(|d| at + d.total_micros());
+        // eth1...'s DHCP (its timers: retries, renewal).
+        let links = self
+            .links
+            .iter_mut()
+            .filter_map(|l| l.iface.poll_delay(instant(), &l.sockets))
+            .map(|d| at + d.total_micros())
+            .min();
         // Looped frames left after `pump`'s rounds: run again at once.
         let looped = self
             .nic
             .as_ref()
             .is_some_and(|n| n.has_looped())
             .then_some(at + 1);
-        let next = [stack, looped]
+        let next = [stack, looped, links]
             .into_iter()
             .chain(self.pending.iter().map(|p| p.deadline))
             .chain(self.pending.iter().map(|p| match &p.wait {
@@ -2547,10 +2628,13 @@ impl Net {
 
 /// Our address, then 127.0.0.1/8: smoltcp takes the first address as the source for other
 /// networks, so the real one must come first.
-fn apply(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>) {
+fn apply(iface: &mut Interface, cidr: Ipv4Cidr, gw: Option<Ipv4Addr>, extra: &[Ipv4Cidr]) {
     iface.update_ip_addrs(|addrs| {
         addrs.retain(|a| matches!(a, IpCidr::Ipv6(_)));
         let _ = addrs.push(IpCidr::Ipv4(cidr));
+        for &c in extra {
+            let _ = addrs.push(IpCidr::Ipv4(c));
+        }
         let _ = addrs.push(IpCidr::Ipv4(LOOPBACK));
     });
     match gw {
@@ -2580,15 +2664,9 @@ impl Handler for Net {
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
-        if bits & abi::NOTIFY_IRQ != 0
-            && let Some(nic) = &self.nic
-        {
-            // Clear the card's interrupt before acknowledging the line (it may be shared).
-            let status = nic.card.borrow_mut().ack_interrupt();
-            ipc_buffer().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
-            if status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
-                self.link_changed();
-            }
+        // Card 0's nic: frames came, frames were taken, the link changed, or it started again.
+        if bits & abi::nic::NOTIFY_FIRST != 0 {
+            self.link_changed();
         }
         if bits & abi::NOTIFY_TIMER != 0 {
             self.alarm = None;
@@ -2702,78 +2780,66 @@ fn static_config(text: &str) -> Option<Static> {
 }
 
 /// Finds the virtio-net card, maps it, and starts the driver.
-fn start_card() -> Result<(nic::Card, u8, u16, usize), String> {
-    let mut list = [abi::PciInfo::default(); 32];
-    let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
-    let dev = list[..n]
-        .iter()
-        .find(|d| d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1041))
-        .ok_or_else(|| String::from("no virtio-net card on the PCIe bus"))?;
-    let config = libos::sys::map_pci(dev.bdf, abi::init::PCI_CONFIG_BAR)
-        .map_err(|e| alloc::format!("configuration page: {e:?}"))?;
-    let mut bar_va = [0usize; 6];
-    for (bar, slot) in bar_va.iter_mut().enumerate() {
-        if dev.bar_len[bar] != 0
-            && let Ok(va) = libos::sys::map_pci(dev.bdf, bar as u8)
-        {
-            virtio_net::add_bar(dev.bar[bar], va);
-            *slot = va;
-        }
-    }
-    let dma_pa = libos::sys::dma_alloc(dma_len()).map_err(|e| alloc::format!("DMA: {e:?}"))?;
-    virtio_net::init_dma(abi::DMA, dma_pa, dma_len());
-    let mut root = PciRoot::new(virtio_net::Config { va: config });
-    let function = DeviceFunction {
-        bus: 0,
-        device: (dev.bdf >> 3) as u8,
-        function: (dev.bdf & 7) as u8,
-    };
-    let (bar, offset) = virtio_net::common_cfg(&virtio_net::Config { va: config })
-        .ok_or_else(|| String::from("virtio: no common configuration"))?;
-    let common = bar_va
-        .get(bar as usize)
-        .filter(|&&va| va != 0)
-        .ok_or_else(|| String::from("virtio: common configuration in an unmapped BAR"))?
-        + offset as usize;
-    // The device configuration (link status), when the card has one we mapped.
-    let device_cfg = virtio_net::device_cfg(&virtio_net::Config { va: config })
-        .and_then(|(bar, off)| {
-            Some(*bar_va.get(bar as usize).filter(|&&va| va != 0)? + off as usize)
-        })
-        .unwrap_or(0);
-    let mut transport = virtio_net::Transport {
-        inner: PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
-            .map_err(|e| alloc::format!("virtio: {e:?}"))?,
-        common,
-    };
-    // virtio_net_config: mac[6], then status (bit 0: link up). The status means something
-    // only if the card offers VIRTIO_NET_F_STATUS (bit 16): VirtualBox's does not (its field
-    // reads 0), so without it the link is up and no change is ever seen.
-    let has_status = transport.read_device_features() & (1 << 16) != 0;
-    let status: u16 = if has_status {
-        transport.read_config_space(6).unwrap_or(1)
-    } else {
-        1
-    };
-    let device_cfg = if has_status { device_cfg } else { 0 };
-    // The line first, then the card's queues: once the card can interrupt, its driver must be
-    // there to answer (the line may be shared with the disk, ADR-24).
-    libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
-    let card = nic::Card::new(transport, nic::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
-    Ok((card, (status & 1) as u8, dev.irq, device_cfg))
-}
-
 fn main(args: libos::Args) -> i64 {
     if let Some(n) = args
         .iter()
         .find_map(|a| a.strip_prefix("tcp_buffers="))
         .and_then(|v| v.parse::<usize>().ok())
     {
-        let most = (abi::DMA_SIZE - virtio_net::DRIVER_AREA) / (2 * TCP_BUF);
-        TCP_CHUNKS.store(n.clamp(4, most), core::sync::atomic::Ordering::Relaxed);
+        TCP_CHUNKS.store(
+            n.clamp(4, MAX_SOCKETS),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
     let mut net = setup();
     server::run_owing(&mut *net, Some(&net_page().waiting))
+}
+
+/// Card 0's shared region once its `nic` has set the card up, and the card's MAC address. init
+/// starts the `nic`s right after net: wait for it, at most 5 s.
+/// The cards init gave (eth0 first), each once its `nic` has set it up: up to 5 s in all. A
+/// card whose `nic` is not up by then is left out, with those after it.
+fn cards() -> Result<Vec<(nic::Port, [u8; 6])>, String> {
+    let n = net_page().ports.load(Ordering::Acquire) as usize;
+    if n == 0 {
+        return Err(String::from("no network card"));
+    }
+    let mut cards = Vec::new();
+    for _ in 0..500 {
+        while cards.len() < n {
+            let port = nic::Port { index: cards.len() };
+            let Some(mac) = port.mac() else { break };
+            cards.push((port, mac));
+        }
+        if cards.len() == n {
+            break;
+        }
+        let _ = libos::sleep(core::time::Duration::from_millis(10));
+    }
+    if cards.is_empty() {
+        return Err(String::from("the card's nic did not start"));
+    }
+    Ok(cards)
+}
+
+/// Memory for the TCP buffers: scratch memory from init, a whole 2 MiB large page (one CSlot of
+/// init's, as the DMA region it replaces) once `len` is past half of one; the heap's 4 KiB pages
+/// would take one each, about 400.
+fn tcp_memory(len: usize) -> usize {
+    const LARGE: usize = 2 << 20;
+    let len = if len > LARGE / 2 {
+        len.next_multiple_of(LARGE)
+    } else {
+        len
+    };
+    match libos::Scratch::new(len) {
+        Ok(mut s) => {
+            let base = s.bytes().as_mut_ptr() as usize;
+            core::mem::forget(s); // for net's whole life
+            base
+        }
+        Err(e) => panic!("net: no memory for TCP buffers: {e:?}"),
+    }
 }
 
 /// Everything before the event loop, in its own frame: building the interface and the card
@@ -2813,13 +2879,14 @@ fn setup() -> Box<Net> {
         sockets,
         socks: (0..MAX_SOCKETS).map(|_| None).collect(),
         chunks: Chunks {
-            base: abi::DMA + virtio_net::DRIVER_AREA,
+            base: tcp_memory(chunks * 2 * TCP_BUF),
             used: vec![false; chunks],
         },
         closing: Vec::new(),
         no_buffers_noted: 0,
         pending: Vec::new(),
         dhcp: None,
+        links: Vec::new(),
         resolver: resolver::Settings::default(),
         cache: resolver::Cache::default(),
         dhcp_domain: None,
@@ -2845,16 +2912,13 @@ fn setup() -> Box<Net> {
     net.resolver = resolver_settings();
     net.hostname = hostname_setting();
     let fw = firewall_setting();
-    match start_card() {
-        Ok((mut card, link, irq, device_cfg)) => {
-            let mac = card.mac_address();
-            card.enable_interrupts();
-            let mut nic = Nic::new(card, mac);
-            nic.device_cfg = device_cfg;
+    match cards() {
+        Ok(cards) => {
+            let macs: Vec<[u8; 6]> = cards.iter().map(|c| c.1).collect();
+            let mac = macs[0];
+            let mut nic = Nic::new(cards);
             nic.fw.borrow_mut().config = fw;
-            // The status read before the driver set the card up may not be valid yet:
-            // VirtualBox's reads 0 until then (link down at boot, up after a restart of net).
-            let link = nic.link_up().map_or(link, u8::from);
+            let link = nic.link_up(0) as u8;
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
             let mut seed = [0u8; 8];
             let _ = libos::random(&mut seed);
@@ -2872,15 +2936,30 @@ fn setup() -> Box<Net> {
             net.info.mac = mac;
             net.info.link = link;
             println!(
-                "net: virtio-net {}, link {}, irq {irq}, {chunks} TCP buffers",
+                "net: eth0 {} (nic), link {}, {chunks} TCP buffers",
                 EthernetAddress(mac),
                 if link == 1 { "up" } else { "down" }
             );
+            for (k, m) in macs.iter().enumerate().skip(1) {
+                let up = if nic.link_up(k) { "up" } else { "down" };
+                println!("net: eth{k} {} (nic), link {up}", EthernetAddress(*m));
+                let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(*m)));
+                let mut dev = nic::LinkDevice { nic: &nic, k };
+                let iface = Box::new(Interface::new(config, &mut dev, instant()));
+                let mut sockets = SocketSet::new(Vec::new());
+                let dhcp = sockets.add(dhcpv4::Socket::new());
+                net.links.push(LinkDhcp {
+                    iface,
+                    sockets,
+                    dhcp,
+                    addr: None,
+                });
+            }
             net.nic = Some(nic);
             net.iface = Some(iface);
             match settings {
                 Some((cidr, gw, dns)) => {
-                    apply(net.iface.as_mut().unwrap(), cidr, gw);
+                    apply(net.iface.as_mut().unwrap(), cidr, gw, &[]);
                     net.info.config = 2;
                     net.set_addresses(cidr, gw, dns);
                     println!("net: {cidr} (static)");

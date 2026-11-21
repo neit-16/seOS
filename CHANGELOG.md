@@ -1,5 +1,18 @@
 # Changelog
 
+## the network card's driver as its own process
+
+- `nic` (ADR-35): the virtio-net driver runs as its own process, one per card (`nic0`... in `svc list`, `[nic]` in `services.conf`). Frames go through shared rings; `net` keeps TCP/IP, the firewall, `capture` and loopback.
+- A crashed or restarted `nic` comes back without breaking connections: a 48 MiB `scp` through `svc restart nic0` arrives whole, the SSH sessions stay open.
+- virtio-mmio cards (QEMU `virt`) as well as PCI: `init` finds them in the DTB; `virtio_net::Bus` drives both.
+- Several cards: eth0, eth1... each with its own DHCP address; a packet leaves on the card whose network holds its destination. `ip addr` and `ip link` list them. QEMU's tests run two cards (eth1 on virtio-mmio, SSH at the host's port 2223).
+- TCP through NAT: 84 MB/s (88).
+- Fixed:
+  - `net`'s TCP buffers on the heap cost `init` about 400 CSlots, and a fourth desktop window could not open: they come from scratch memory again (one large page). `init` reports running out of CSlots as `NoMemory` and logs why a surface failed;
+  - VirtualBox downloads were slower while `nic` ran above `net`'s priority: it now runs at the same priority;
+  - `svc` listed at most 8 services.
+- `net` logs why a DNS lookup found nothing (an empty answer or no answer in time); the test's host server logs its connections.
+
 ## 0.2.0 — headless, less RAM, virtio-rng
 
 Version 0.2.0: SSH and a headless build for edge devices.

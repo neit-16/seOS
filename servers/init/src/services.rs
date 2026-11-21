@@ -20,6 +20,8 @@ pub enum Which {
     Fs,
     Net,
     Login,
+    /// Card `i`'s driver (ADR-35); `[nic]` in the configuration sets them all.
+    Nic(u8),
 }
 
 /// The caps `init`'s code gives each service; the configuration must say the same.
@@ -57,13 +59,16 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "dma",
             "fs-page",
         ],
-        Which::Net => &[
+        Which::Net => &["console", "devices", "net-page", "nic-ports"],
+        Which::Nic(_) => &[
             "console",
             "devices",
             "pci-device",
             "pci-irq",
             "dma",
-            "net-page",
+            "nic-region",
+            // a virtio-mmio card's registers and interrupt instead of PCI's.
+            "virtio-mmio",
         ],
         Which::Login => &["console", "devices", "fs", "net", "set-user"],
     }
@@ -84,6 +89,9 @@ pub struct Service {
     pub stopped: bool,
     /// Counter tick at which it should start again.
     pub due: Option<u64>,
+    /// It has something to run on: a `nic` only for a card that was found (`svc list` shows
+    /// only these).
+    pub present: bool,
 }
 
 pub fn table() -> Vec<Service> {
@@ -93,6 +101,10 @@ pub fn table() -> Vec<Service> {
         ("fs", Which::Fs),
         ("net", Which::Net),
         ("login", Which::Login),
+        ("nic0", Which::Nic(0)),
+        ("nic1", Which::Nic(1)),
+        ("nic2", Which::Nic(2)),
+        ("nic3", Which::Nic(3)),
     ]
     .into_iter()
     .map(|(name, which)| Service {
@@ -106,6 +118,7 @@ pub fn table() -> Vec<Service> {
         restarts_pending: false,
         stopped: false,
         due: None,
+        present: !matches!(which, Which::Nic(_)),
     })
     .collect();
     if let Err(e) = apply(&mut list, CONFIG, true) {
@@ -118,7 +131,8 @@ pub fn table() -> Vec<Service> {
 /// `after` and `caps`, which are checked against `init`'s code; `/etc/services` may only change
 /// `restart` and `memory`.
 pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), String> {
-    let mut current: Option<usize> = None;
+    // The services a block sets: one, or every `nic` for `[nic]`.
+    let mut current: Vec<usize> = Vec::new();
     let mut daemon = false;
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -129,16 +143,20 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             // `[daemon <name>]`: `svcd`'s, not a system service; skipped here.
             if name.starts_with("daemon ") && !built_in {
-                current = None;
+                current.clear();
                 daemon = true;
                 continue;
             }
             daemon = false;
-            current = Some(
-                list.iter()
-                    .position(|s| s.name == name)
-                    .ok_or_else(|| err("unknown service"))?,
-            );
+            current = (0..list.len())
+                .filter(|&i| {
+                    list[i].name == name
+                        || (name == "nic" && matches!(list[i].which, Which::Nic(_)))
+                })
+                .collect();
+            if current.is_empty() {
+                return Err(err("unknown service"));
+            }
             continue;
         }
         if daemon {
@@ -148,54 +166,58 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
             .split_once('=')
             .ok_or_else(|| err("expected key = value"))?;
         let (key, value) = (key.trim(), value.trim());
-        let i = current.ok_or_else(|| err("a key before any [service]"))?;
-        match key {
-            "restart" => {
-                list[i].restart = match value {
-                    "always" => true,
-                    "never" => false,
-                    _ => return Err(err("restart is always or never")),
-                }
-            }
-            "memory" => {
-                let kib: u32 = value
-                    .parse()
-                    .map_err(|_| err("memory is a number of KiB"))?;
-                if !(512..=65536).contains(&kib) {
-                    return Err(err("memory must be 512..65536 KiB"));
-                }
-                list[i].memory_kib = kib;
-            }
-            "binary" | "after" | "caps" if !built_in => {
-                return Err(err("only restart and memory can change at run time"));
-            }
-            "binary" => {}
-            "after" => {
-                // Services start in table order: a dependency must come before.
-                for dep in value.split(',').map(str::trim).filter(|d| !d.is_empty()) {
-                    let d = list
-                        .iter()
-                        .position(|s| s.name == dep)
-                        .ok_or_else(|| err("unknown dependency"))?;
-                    if d >= i {
-                        return Err(err("a dependency must be listed earlier"));
+        if current.is_empty() {
+            return Err(err("a key before any [service]"));
+        }
+        for &i in &current {
+            match key {
+                "restart" => {
+                    list[i].restart = match value {
+                        "always" => true,
+                        "never" => false,
+                        _ => return Err(err("restart is always or never")),
                     }
                 }
-            }
-            "caps" => {
-                let mut asked: Vec<&str> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                let mut given: Vec<&str> = caps_of(list[i].which).to_vec();
-                asked.sort_unstable();
-                given.sort_unstable();
-                if asked != given {
-                    return Err(err("caps differ from what init gives this service"));
+                "memory" => {
+                    let kib: u32 = value
+                        .parse()
+                        .map_err(|_| err("memory is a number of KiB"))?;
+                    if !(512..=65536).contains(&kib) {
+                        return Err(err("memory must be 512..65536 KiB"));
+                    }
+                    list[i].memory_kib = kib;
                 }
+                "binary" | "after" | "caps" if !built_in => {
+                    return Err(err("only restart and memory can change at run time"));
+                }
+                "binary" => {}
+                "after" => {
+                    // Services start in table order: a dependency must come before.
+                    for dep in value.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                        let d = list
+                            .iter()
+                            .position(|s| s.name == dep)
+                            .ok_or_else(|| err("unknown dependency"))?;
+                        if d >= i {
+                            return Err(err("a dependency must be listed earlier"));
+                        }
+                    }
+                }
+                "caps" => {
+                    let mut asked: Vec<&str> = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .collect();
+                    let mut given: Vec<&str> = caps_of(list[i].which).to_vec();
+                    asked.sort_unstable();
+                    given.sort_unstable();
+                    if asked != given {
+                        return Err(err("caps differ from what init gives this service"));
+                    }
+                }
+                _ => return Err(err("unknown key")),
             }
-            _ => return Err(err("unknown key")),
         }
     }
     Ok(())

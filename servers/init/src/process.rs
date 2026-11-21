@@ -26,6 +26,8 @@ pub type Pid = u64;
 static UI: &[u8] = include_bytes!(env!("UI_ELF"));
 static DEVICES: &[u8] = include_bytes!(env!("DEVICES_ELF"));
 static FS: &[u8] = include_bytes!(env!("FS_ELF"));
+/// The network card driver (ADR-35): one process per card.
+static NIC: &[u8] = include_bytes!(env!("NIC_ELF"));
 /// Test builds: the sample programs (ADR-11) for the process self-tests, which run before
 /// any disk access.
 #[cfg(feature = "selftest")]
@@ -96,6 +98,11 @@ const PRIO_FS: u8 = 185;
 /// wait (a new `net` starting while its card holds the shared line), round robin still gives it
 /// the CPU (ADR-24).
 const PRIO_NET: u8 = PRIO_FS;
+/// A card's driver: the same as `net` (and `fs`, whose line it may share, ADR-24). `net`'s
+/// doorbell then wakes it without preempting `net`, so it sends the frames of a whole pass at
+/// once; one above `net`, it ran for each frame (two switches a frame: VirtualBox downloads
+/// at 13-15 MB/s instead of 19-25).
+const PRIO_NIC: u8 = PRIO_NET;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -121,9 +128,8 @@ impl SpawnError {
         match self {
             SpawnError::NoSuchProgram => Status::NotFound,
             SpawnError::TooManyArgs => Status::TooLarge,
-            SpawnError::Resource(ResError::OutOfMemory) | SpawnError::TooManyProcesses => {
-                Status::NoMemory
-            }
+            SpawnError::Resource(ResError::OutOfMemory | ResError::OutOfSlots)
+            | SpawnError::TooManyProcesses => Status::NoMemory,
             _ => Status::BadRequest,
         }
     }
@@ -144,6 +150,8 @@ enum Kind {
     Devices,
     Fs,
     Net,
+    /// The driver of network card `i`.
+    Nic(u8),
 }
 
 struct Process {
@@ -199,6 +207,14 @@ impl Process {
         let len = self.name.iter().position(|&b| b == 0).unwrap_or(16);
         core::str::from_utf8(&self.name[..len]).unwrap_or("?")
     }
+}
+
+/// A card a `nic` drives: a PCI function, or a virtio-mmio transport: its
+/// registers' address, their page and its IRQ handler, both init's, made at boot.
+#[derive(Clone, Copy)]
+enum NicCard {
+    Pci(u16),
+    Mmio { pa: u64, page: Slot, irq: Slot },
 }
 
 /// The hardware the system servers drive, read from the DTB once.
@@ -328,6 +344,13 @@ pub struct Processes {
     /// `net`: its process, the page it shares with `init`, the send cap to its
     /// notification (`NOTIFY_CLIENTS`).
     net: Option<usize>,
+    /// each card's `nic` process, PCI function and shared region (frames owned by
+    /// init, so the region outlives both `nic` and `net` starting again).
+    nics: [Option<usize>; abi::nic::MAX],
+    nic_cards: Vec<NicCard>,
+    nic_regions: Vec<Vec<Slot>>,
+    /// The virtio-mmio cards found at boot; they come after the PCI ones in `nic_cards`.
+    mmio_nics: Vec<NicCard>,
     net_page: Option<Slot>,
     net_signal: Option<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
@@ -396,6 +419,10 @@ impl Processes {
             fs_log: None,
             log_frames: Vec::new(),
             net: None,
+            nics: [None; abi::nic::MAX],
+            nic_cards: Vec::new(),
+            nic_regions: Vec::new(),
+            mmio_nics: Vec::new(),
             net_page: None,
             net_signal: None,
             hw: None,
@@ -475,6 +502,16 @@ impl Processes {
             .count()
     }
 
+    /// System servers running (the ASID self-test).
+    #[cfg(feature = "selftest")]
+    pub fn servers(&self) -> usize {
+        self.procs
+            .iter()
+            .flatten()
+            .filter(|p| p.kind != Kind::Program)
+            .count()
+    }
+
     /// Starts the system services: `ui` (console: the PL011, its interrupt, `init`'s log
     /// output), `devices` (time, power, PCI, randomness) and `fs` (the disk). The hardware comes
     /// from the DTB; the IRQ handlers are created now, while `init` holds IRQControl, and stay
@@ -512,6 +549,7 @@ impl Processes {
             }
             self.pci_irq_base = pcie.irq;
         }
+        self.mmio_nics = find_mmio_nics(dtb, handler)?;
         // init's own notification, bound to its thread: its timer (restart backoff) arrives on
         // its endpoint, signalled by devices at DevPage::init_deadline.
         let (ntfn, page) = res::with(|r| -> Result<(Slot, Slot), SpawnError> {
@@ -1006,6 +1044,27 @@ impl Processes {
         let fs = self
             .fs
             .and_then(|f| self.procs[f].as_ref().map(|p| (f, p.ep, p.vspace)));
+        // The cards devices found (DevPage), each with its shared region (made once).
+        self.nic_cards = dev_page()
+            .nics
+            .iter()
+            .filter_map(|n| n.load(Ordering::Acquire).checked_sub(1))
+            .map(|bdf| NicCard::Pci(bdf as u16))
+            .chain(self.mmio_nics.iter().copied())
+            .take(abi::nic::MAX)
+            .collect();
+        while self.nic_regions.len() < self.nic_cards.len() {
+            let frames = res::with(|r| -> Result<Vec<Slot>, SpawnError> {
+                (0..abi::nic::SIZE / PAGE)
+                    .map(|_| Ok(r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?))
+                    .collect()
+            })?;
+            self.nic_regions.push(frames);
+        }
+        net_page()
+            .ports
+            .store(self.nic_cards.len() as u32, Ordering::Release);
+        let regions = self.nic_regions.clone();
         let memory = self.memory_of(Kind::Net);
         let net = self.create(
             Kind::Net,
@@ -1041,6 +1100,10 @@ impl Processes {
                     .copy(&abs(page), CapRights::all())
                     .map_err(kernel)?;
                 vspace::map(r, owner, p.vspace, copy, abi::NET_PAGE, Rights::RW)?;
+                for (i, frames) in regions.iter().enumerate() {
+                    let at = abi::nic::PORTS + i * abi::nic::STRIDE;
+                    map_copies(r, owner, p.vspace, frames, at)?;
+                }
                 let send = r.alloc_copy(ROOT)?;
                 abs(send)
                     .mint(
@@ -1078,6 +1141,117 @@ impl Processes {
         self.service_started(crate::services::Which::Net, net);
         self.reconnect_net()?;
         self.ready_restarted(net);
+        // The cards' drivers: started now, or (net started again) connected to the new net.
+        for i in 0..self.nic_cards.len() {
+            let result = if self.nics[i].is_some() {
+                self.connect_nic(i)
+            } else {
+                self.start_nic(i)
+            };
+            if let Err(e) = result {
+                log::error!("nic{i}: cannot start: {e:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts card `i`'s driver: the card's PCI function as argument, its shared region at
+    /// `abi::nic::REGION`, a handle to `devices` (the PCI list), the console.
+    fn start_nic(&mut self, i: usize) -> Result<(), SpawnError> {
+        let (ui, devices) = (
+            self.ui.ok_or(SpawnError::NoSuchProgram)?,
+            self.devices.ok_or(SpawnError::NoSuchProgram)?,
+        );
+        let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let devices_ep = self.procs[devices].as_ref().unwrap().ep;
+        let card = self.nic_cards[i];
+        let bus = match card {
+            NicCard::Pci(bdf) => alloc::format!("pci={bdf:x}"),
+            NicCard::Mmio { pa, .. } => alloc::format!("mmio={pa:x}"),
+        };
+        let frames = self.nic_regions[i].clone();
+        let memory = self.memory_of(Kind::Nic(i as u8));
+        let mut console_frames = Vec::new();
+        let nic = self.create(
+            Kind::Nic(i as u8),
+            NIC,
+            "nic",
+            &["nic", &bus],
+            PRIO_NIC,
+            None,
+            (0, 0, 0),
+            memory,
+            |r, p| {
+                let owner = owner_of(p.index);
+                console_frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
+                p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
+                let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                map_copies(r, owner, p.vspace, &frames, abi::nic::REGION)?;
+                if let NicCard::Mmio { page, irq, .. } = card {
+                    // Its registers, and its interrupt line (one per transport, not shared).
+                    let regs = r.alloc_copy(owner)?;
+                    abs(regs)
+                        .copy(&abs(page), CapRights::all())
+                        .map_err(kernel)?;
+                    vspace::map(r, owner, p.vspace, regs, abi::nic::MMIO, Rights::Device)?;
+                    let send = r.alloc_copy(owner)?;
+                    abs(send)
+                        .mint(
+                            &abs(ntfn),
+                            CapRights::write_only(),
+                            abi::NOTIFY_BADGE | abi::NOTIFY_IRQ,
+                        )
+                        .map_err(kernel)?;
+                    cap::<sel4::cap_type::IrqHandler>(irq)
+                        .irq_handler_set_notification(cap(send))
+                        .map_err(kernel)?;
+                    p.copy(abi::CAP_IRQ, irq)?;
+                    // A line left masked by a driver that ended before acknowledging it.
+                    let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
+                }
+                Ok(())
+            },
+        )?;
+        self.procs[nic].as_mut().unwrap().ui_frames = console_frames;
+        self.nics[i] = Some(nic);
+        let which = crate::services::Which::Nic(i as u8);
+        if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
+            s.present = true;
+        }
+        self.service_started(which, nic);
+        self.connect_nic(i)
+    }
+
+    /// Card `i`'s `nic` and `net` get send caps to each other's notification: `net` rings the
+    /// driver (frames to send), the driver signals `net` (frames in, link change).
+    fn connect_nic(&mut self, i: usize) -> Result<(), SpawnError> {
+        let (Some(nic), Some(net)) = (self.nics[i], self.net) else {
+            return Ok(());
+        };
+        let n = self.procs[nic].as_ref().unwrap();
+        let t = self.procs[net].as_ref().unwrap();
+        let pairs = [
+            (
+                t.cnode,
+                abi::nic::CAP_FIRST + i,
+                n.ntfn,
+                abi::nic::NOTIFY_TX,
+            ),
+            (
+                n.cnode,
+                abi::nic::CAP_NET,
+                t.ntfn,
+                abi::nic::NOTIFY_FIRST << i,
+            ),
+        ];
+        for (cnode, slot, ntfn, bit) in pairs {
+            let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
+            let s = slot_in(cnode, S, slot);
+            let _ = s.delete();
+            s.mint(&abs(ntfn), CapRights::write_only(), abi::NOTIFY_BADGE | bit)
+                .map_err(kernel)?;
+        }
         Ok(())
     }
 
@@ -1161,6 +1335,7 @@ impl Processes {
             Kind::Devices => Which::Devices,
             Kind::Fs => Which::Fs,
             Kind::Net => Which::Net,
+            Kind::Nic(i) => Which::Nic(i),
             Kind::Program => Which::Login,
         };
         self.services
@@ -1236,6 +1411,7 @@ impl Processes {
                 Ok(())
             }),
             Which::Login => self.start_leader(self.leader_args).map(drop),
+            Which::Nic(i) => self.start_nic(i as usize),
             Which::Net => {
                 // Its image is on the disk: fs sends it (NET_IMAGE), which starts it.
                 if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
@@ -1373,7 +1549,7 @@ impl Processes {
         for (j, p) in self.procs.iter().enumerate() {
             let Some(p) = p
                 .as_ref()
-                .filter(|p| matches!(p.kind, Kind::Program | Kind::Fs | Kind::Net))
+                .filter(|p| matches!(p.kind, Kind::Program | Kind::Fs | Kind::Net | Kind::Nic(_)))
             else {
                 continue;
             };
@@ -1816,6 +1992,15 @@ impl Processes {
                 }
             }
         }
+        // A virtio-mmio card has no bus-master bit: a reset (status 0) stops its DMA.
+        if let Kind::Nic(i) = p.kind
+            && let Some(&NicCard::Mmio { pa, page, .. }) = self.nic_cards.get(i as usize)
+        {
+            let off = pa as usize & (PAGE - 1);
+            // SAFETY: the page holds the transport; Status is a 32-bit register at 0x70.
+            let reset = |va: usize| unsafe { ((va + off + 0x70) as *mut u32).write_volatile(0) };
+            let _ = on_device_page(page, reset);
+        }
         if p.kind == Kind::Devices {
             self.take_back_controls(&p);
         }
@@ -1873,6 +2058,7 @@ impl Processes {
             Kind::Devices => Some(Which::Devices),
             Kind::Fs => Some(Which::Fs),
             Kind::Net => Some(Which::Net),
+            Kind::Nic(i) => Some(Which::Nic(i)),
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
@@ -1892,6 +2078,8 @@ impl Processes {
                 let w = &net_page().waiting;
                 self.fail_owed(&w.current, &w.deferred);
             }
+            // It has no clients; net keeps its frames' region and goes on without the card.
+            Kind::Nic(i) => self.nics[i as usize] = None,
             Kind::Fs => {
                 self.fs = None;
                 // SAFETY: mapped in start_fs; init and fs only touch it atomically.
@@ -2082,7 +2270,10 @@ impl Processes {
             abi::init::SURFACE if Some(index) == self.ui => {
                 match self.surface(index, req.offset as usize, req.len as usize) {
                     Ok(()) => Response::ok(0),
-                    Err(e) => Response::err(e.status()),
+                    Err(e) => {
+                        log::warn!("surface for process {}: {e:?}", req.offset);
+                        Response::err(e.status())
+                    }
                 }
             }
             abi::init::DEVICES_READY if Some(index) == self.devices => {
@@ -2168,6 +2359,7 @@ impl Processes {
                 let records: Vec<abi::ServiceInfo> = self
                     .services
                     .iter()
+                    .filter(|s| s.present)
                     .map(|s| {
                         let mut name = [0u8; 16];
                         name[..s.name.len()].copy_from_slice(s.name.as_bytes());
@@ -3212,6 +3404,98 @@ fn share(
         vspace::map(r, server, server_vspace, copy, server_at + off, Rights::RW)?;
     }
     Ok(frames)
+}
+
+/// Maps copies of `frames` (owned by someone else) into a process from `at` on.
+/// Runs `f` with device frame `page` mapped in init (at `SCRATCH`; its address is passed).
+fn on_device_page<R>(page: Slot, f: impl FnOnce(usize) -> R) -> Result<R, SpawnError> {
+    res::with(|r| -> Result<R, SpawnError> {
+        let copy = r.alloc_copy(ROOT)?;
+        abs(copy)
+            .copy(&abs(page), CapRights::all())
+            .map_err(kernel)?;
+        vspace::map(r, ROOT, VSPACE.cap(), copy, SCRATCH, Rights::Device)?;
+        let out = f(SCRATCH);
+        cap::<sel4::cap_type::UnspecifiedPage>(copy)
+            .frame_unmap()
+            .map_err(kernel)?;
+        r.free(copy)?;
+        Ok(out)
+    })
+}
+
+/// The virtio-mmio network cards: QEMU `virt` describes 32 transports whether or not
+/// a device sits behind them, so each one's registers are read (magic, device ID 1 = network).
+/// A card keeps its registers' page and an IRQ handler (`handler`, made while init still holds
+/// IRQControl); the other pages are freed.
+fn find_mmio_nics(
+    dtb: &fdt::Fdt,
+    handler: impl Fn(usize) -> Result<Slot, SpawnError>,
+) -> Result<Vec<NicCard>, SpawnError> {
+    const MAGIC: u32 = 0x7472_6976; // "virt"
+    let mut pages: Vec<(u64, Slot)> = Vec::new();
+    let mut cards = Vec::new();
+    for d in crate::dtb::all(dtb, "virtio,mmio") {
+        let base = d.paddr & !(PAGE as u64 - 1);
+        let page = match pages.iter().find(|p| p.0 == base) {
+            Some(&(_, page)) => page,
+            None => {
+                let page = res::with(|r| {
+                    r.alloc_device(ROOT, FrameObjectType::GRANULE.blueprint(), base)
+                })?;
+                pages.push((base, page));
+                page
+            }
+        };
+        let off = (d.paddr - base) as usize;
+        // SAFETY: the page holds the transport; magic and device ID are 32-bit registers at
+        // offsets 0 and 8.
+        let read =
+            |va: usize, at: usize| unsafe { ((va + off + at) as *const u32).read_volatile() };
+        let (magic, id) = on_device_page(page, |va| (read(va, 0), read(va, 8)))?;
+        if magic == MAGIC
+            && id == 1
+            && let Some(spi) = d.irq
+        {
+            log::info!(
+                "virtio-mmio: network card at {:#x}, interrupt {spi}",
+                d.paddr
+            );
+            cards.push(NicCard::Mmio {
+                pa: d.paddr,
+                page,
+                irq: handler(spi)?,
+            });
+        }
+    }
+    let kept = |page: Slot| {
+        cards
+            .iter()
+            .any(|c| matches!(c, NicCard::Mmio { page: p, .. } if *p == page))
+    };
+    for (_, page) in pages {
+        if !kept(page) {
+            res::with(|r| r.free(page))?;
+        }
+    }
+    Ok(cards)
+}
+
+fn map_copies(
+    r: &mut Allocator<Sel4>,
+    owner: Owner,
+    vspace: sel4::cap::VSpace,
+    frames: &[Slot],
+    at: usize,
+) -> Result<(), SpawnError> {
+    for (k, &frame) in frames.iter().enumerate() {
+        let copy = r.alloc_copy(owner)?;
+        abs(copy)
+            .copy(&abs(frame), CapRights::all())
+            .map_err(kernel)?;
+        vspace::map(r, owner, vspace, copy, at + k * PAGE, Rights::RW)?;
+    }
+    Ok(())
 }
 
 /// Allocates a frame for a process and maps it, refusing to eat into the system reserve.
