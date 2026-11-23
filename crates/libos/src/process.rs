@@ -150,6 +150,7 @@ pub struct Command {
     ids: (u32, u32),
     tty: u32,
     session: bool,
+    daemon: bool,
 }
 
 impl Command {
@@ -164,6 +165,7 @@ impl Command {
             ids: (u32::MAX, u32::MAX),
             tty: u32::MAX,
             session: false,
+            daemon: false,
         }
     }
 
@@ -223,6 +225,13 @@ impl Command {
     /// (only a root process may: `login`).
     pub fn session(&mut self) -> &mut Command {
         self.session = true;
+        self
+    }
+
+    /// Starts it as a daemon (`svcd`): it may take the daemons' share of memory and
+    /// of the servers' tables (only a root process may ask).
+    pub fn daemon(&mut self) -> &mut Command {
+        self.daemon = true;
         self
     }
 
@@ -287,6 +296,7 @@ impl Command {
                 gid: self.ids.1,
                 tty: self.tty,
                 session: self.session as u32,
+                daemon: self.daemon as u32,
             };
             // SAFETY: plain repr(C) data into the session page, unaligned write.
             unsafe { (shm.as_mut_ptr() as *mut abi::SpawnHeader).write_unaligned(header) };

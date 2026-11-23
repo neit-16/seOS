@@ -215,8 +215,9 @@ pub fn pipe() -> Result<(File, File)> {
     Ok((File { handle: read }, File { handle: write }))
 }
 
-/// A single-use token giving another process its own handle to what `handle` refers to.
-pub(crate) fn share(handle: u64) -> Result<u64> {
+/// A single-use token giving another process its own handle to what `handle` refers to (public
+/// for `grab`, an earlier test of `fs`'s share of tokens).
+pub fn share(handle: u64) -> Result<u64> {
     server().call(ipc::Op::Control, api::SHARE, 0, handle)
 }
 

@@ -1,6 +1,21 @@
 # seOS — an operating system on seL4, written in Rust
 
-Architecture decisions: [`docs/adr/`](docs/adr/).
+seOS is a small, fortified operating system for ARM64 edge devices. It runs on the seL4 microkernel. Its own code is all Rust (`no_std` user space); the non-Rust parts that run are the seL4 kernel, the boot loader and the `ring` crate's cryptography. Applications are WebAssembly modules, and each one is protected twice:
+
+- by the WebAssembly sandbox: it sees only its own memory and what it is given (directories, network ports, memory, CPU);
+- by its own seL4 process, isolated by capabilities and the MMU.
+
+What it does today:
+
+- boots to a shell in about 10 ms of the VM's time;
+- runs headless in about 8 MB of RAM, managed over SSH (with SFTP);
+- has TCP/IP (IPv4, IPv6), TLS, DNS and a firewall;
+- runs WebAssembly modules (WASI Preview 1, plus sockets) with per-module permissions, also as daemons;
+- has a desktop, kept as an option.
+
+It runs on QEMU and on VirtualBox (Apple silicon). Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/`](docs/user-guide/).
+
+**License:** MIT (the seL4 kernel inside the image stays GPL-2.0): see [LICENSING.md](LICENSING.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## First-time setup
 

@@ -75,6 +75,12 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
                     kib(m.total - m.free),
                     kib(m.free)
                 );
+                println!(
+                    "programs may take {} KiB more; {} capability slots free; {} heap pieces in 4 KiB pages (fragmentation)",
+                    kib(m.programs_free),
+                    m.slots_free,
+                    m.small_fallbacks
+                );
                 0
             }
             Err(e) => fail("free", "memory", e),

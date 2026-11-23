@@ -206,6 +206,9 @@ pub struct SpawnHeader {
     /// 1: the user's desktop session, the one program allowed `ui::DESKTOP`. Only a
     /// root process (`login`) may ask for it.
     pub session: u32,
+    /// 1: a daemon (`svcd`): it may take the daemons' share of memory and of the
+    /// servers' tables (ADR-39). Only a root process may ask for it.
+    pub daemon: u32,
 }
 
 /// Terminals `ui` keeps: 0 is the console (serial port, the screen's text console), the others
@@ -246,6 +249,12 @@ pub mod init {
     /// `offset` = bytes (at most `SCRATCH_MAX`; 0: none): fresh zeroed memory at `SCRATCH` in
     /// the caller, replacing the previous scratch memory, which goes back to the pool.
     pub const SCRATCH: u64 = 26;
+    /// `offset` = how many steps below its priority the caller runs from now on (    /// `/bin/wasm` runs modules below the other programs and `sshd`). Only down: never above
+    /// the priority it was started with.
+    pub const NICE: u64 = 27;
+    /// `offset` = new end of the caller's heap (on a 2 MiB boundary, past its first 2 MiB):
+    /// the memory above it goes back to the pool (ADR-39).
+    pub const SHRINK: u64 = 28;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
@@ -925,6 +934,13 @@ pub struct ServiceInfo {
 pub struct MemInfo {
     pub total: u64,
     pub free: u64,
+    /// what programs may still take (beyond the reserve, ADR-39), and `init`'s free
+    /// CSlots (each frame a program maps takes one).
+    pub programs_free: u64,
+    pub slots_free: u64,
+    /// 2 MiB pieces of heaps mapped with 4 KiB pages since boot because no free
+    /// 2 MiB block was left (fragmentation).
+    pub small_fallbacks: u64,
 }
 
 /// Page shared by `init` and `ui`: `init`'s log ring (bytes `init` writes and `ui` prints), the

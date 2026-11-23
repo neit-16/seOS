@@ -18,7 +18,7 @@ use libos::fs::{File, Kind};
 use libos::net::{Shutdown, TcpListener, TcpStream};
 use wasmi::{Caller, Linker};
 
-use crate::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory};
+use crate::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory, refuel};
 
 const EACCES: i32 = 2;
 const EADDRINUSE: i32 = 3;
@@ -414,6 +414,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_read",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, out: u32| {
+            refuel(&mut c);
             let Some(list) = iovecs(&c, iovs, n) else {
                 return EFAULT;
             };
@@ -458,6 +459,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_write",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, out: u32| {
+            refuel(&mut c);
             let Some(list) = iovecs(&c, iovs, n) else {
                 return EFAULT;
             };
@@ -538,6 +540,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_readdir",
         |mut c: Caller<'_, Wasi>, fd: u32, buf: u32, len: u32, cookie: u64, out: u32| {
+            refuel(&mut c);
             let files = &mut c.data_mut().files;
             let host = match files.get(fd) {
                 Some(Entry::Dir { root, rel }) => {
@@ -608,6 +611,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "poll_oneoff",
         |mut c: Caller<'_, Wasi>, subs: u32, events: u32, n: u32, out: u32| {
+            refuel(&mut c);
             if n == 0 {
                 return EINVAL;
             }
@@ -661,6 +665,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         SEOS,
         "listen",
         |mut c: Caller<'_, Wasi>, port: u32, out: u32| {
+            refuel(&mut c);
             let Ok(port) = u16::try_from(port).map_err(drop).and_then(|p| match p {
                 0 => Err(()),
                 p => Ok(p),
@@ -681,6 +686,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         SEOS,
         "connect",
         |mut c: Caller<'_, Wasi>, at: u32, len: u32, port: u32, out: u32| {
+            refuel(&mut c);
             let host = match get_str(&c, at, len) {
                 Ok(h) => h,
                 Err(e) => return e,
@@ -704,6 +710,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         WASI,
         "sock_accept",
         |mut c: Caller<'_, Wasi>, fd: u32, _flags: u32, out: u32| {
+            refuel(&mut c);
             let got = match c.data_mut().files.get(fd) {
                 Some(Entry::Listener(l)) => l.accept(),
                 Some(_) => return ENOTSOCK,
@@ -719,6 +726,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         WASI,
         "sock_recv",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, flags: u32, out: u32, oflags: u32| {
+            refuel(&mut c);
             // RECV_PEEK and RECV_WAITALL are not offered.
             if flags != 0 {
                 return ENOSYS;
@@ -750,6 +758,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         WASI,
         "sock_send",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, _flags: u32, out: u32| {
+            refuel(&mut c);
             let Some(list) = iovecs(&c, iovs, n) else {
                 return EFAULT;
             };

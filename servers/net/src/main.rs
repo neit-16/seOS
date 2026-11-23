@@ -241,6 +241,9 @@ enum Kind {
 
 struct Sock {
     client: u64,
+    /// Its user, and whether it is a daemon (`ipc::may_take_net`).
+    uid: u64,
+    daemon: bool,
     kind: Kind,
     /// `SET_TIMEOUT`, in µs.
     timeout: Option<u64>,
@@ -254,10 +257,23 @@ struct Sock {
     refused: bool,
 }
 
+/// A client, its user, and whether it is a daemon.
+type Who = (u64, u64, bool);
+
+fn who(badge: u64) -> Who {
+    (
+        client_of(badge),
+        ipc::badge_uid(badge),
+        ipc::badge_daemon(badge),
+    )
+}
+
 impl Sock {
-    fn new(client: u64, kind: Kind) -> Sock {
+    fn new((client, uid, daemon): Who, kind: Kind) -> Sock {
         Sock {
             client,
+            uid,
+            daemon,
             kind,
             timeout: None,
             nonblocking: false,
@@ -344,7 +360,8 @@ struct Net {
     socks: Vec<Option<Sock>>,
     chunks: Chunks,
     /// Closed TCP sockets sending their last data: socket, chunk, when to drop them anyway.
-    closing: Vec<(SocketHandle, usize, u64)>,
+    /// Closed TCP sockets waiting for their last ACKs: until when, and whose buffer it still is.
+    closing: Vec<(SocketHandle, usize, u64, Who)>,
     /// When `note_no_buffers` last spoke (µs).
     no_buffers_noted: u64,
     pending: Vec<Pending>,
@@ -446,7 +463,40 @@ impl Net {
             .ok_or(Status::BadHandle)
     }
 
+    /// Sockets and TCP buffers: in all, `who`'s own, and its user's.
+    fn held(&self, (client, uid, _): Who) -> [usize; 6] {
+        let mut n = [0; 6];
+        let mut count = |c: u64, u: u64, socks: usize, chunks: usize| {
+            n[0] += socks;
+            n[3] += chunks;
+            if c == client {
+                n[1] += socks;
+                n[4] += chunks;
+            }
+            if u == uid {
+                n[2] += socks;
+                n[5] += chunks;
+            }
+        };
+        for s in self.socks.iter().flatten() {
+            let chunks = match &s.kind {
+                Kind::Tcp(..) => 1,
+                Kind::Listen(_, ready) => ready.len(),
+                Kind::Udp(_) => 0,
+            };
+            count(s.client, s.uid, 1, chunks);
+        }
+        for &(_, _, _, (c, u, _)) in &self.closing {
+            count(c, u, 0, 1);
+        }
+        n
+    }
+
     fn add_sock(&mut self, sock: Sock) -> Result<u64, Status> {
+        let [used, mine, users, ..] = self.held((sock.client, sock.uid, sock.daemon));
+        if !ipc::may_take_net(MAX_SOCKETS, used, mine, users, sock.uid, sock.daemon) {
+            return Err(Status::NoMemory);
+        }
         let i = self
             .socks
             .iter()
@@ -471,7 +521,12 @@ impl Net {
         })
     }
 
-    fn new_tcp(&mut self) -> Result<(SocketHandle, usize), Status> {
+    /// A TCP socket with a buffer, for `who` (within its share: `ipc::may_take_net`).
+    fn new_tcp(&mut self, who: Who) -> Result<(SocketHandle, usize), Status> {
+        let [.., used, mine, users] = self.held(who);
+        if !ipc::may_take_net(tcp_chunks(), used, mine, users, who.1, who.2) {
+            return Err(Status::NoMemory);
+        }
         let chunk = self.chunks.take().ok_or(Status::NoMemory)?;
         let (rx, tx) = self.chunks.buffers(chunk);
         let socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
@@ -492,8 +547,12 @@ impl Net {
         match sock.kind {
             Kind::Tcp(handle, chunk) => {
                 self.sockets.get_mut::<tcp::Socket>(handle).close();
-                self.closing
-                    .push((handle, chunk, now_us() + LINGER_MS * 1000));
+                self.closing.push((
+                    handle,
+                    chunk,
+                    now_us() + LINGER_MS * 1000,
+                    (sock.client, sock.uid, sock.daemon),
+                ));
             }
             Kind::Listen(_, ready) => {
                 for (handle, chunk) in ready {
@@ -717,8 +776,8 @@ impl Net {
                 if remotes.is_empty() {
                     return Err(Status::NotPermitted);
                 }
-                let (handle, chunk) = self.new_tcp()?;
-                let h = match self.add_sock(Sock::new(client_of(badge), Kind::Tcp(handle, chunk))) {
+                let (handle, chunk) = self.new_tcp(who(badge))?;
+                let h = match self.add_sock(Sock::new(who(badge), Kind::Tcp(handle, chunk))) {
                     Ok(h) => h,
                     Err(e) => {
                         self.drop_tcp(handle, chunk);
@@ -748,7 +807,7 @@ impl Net {
                 }
                 let mut ready = Vec::new();
                 for _ in 0..BACKLOG {
-                    let Ok((handle, chunk)) = self.new_tcp() else {
+                    let Ok((handle, chunk)) = self.new_tcp(who(badge)) else {
                         break;
                     };
                     let _ = self.sockets.get_mut::<tcp::Socket>(handle).listen(port);
@@ -757,7 +816,7 @@ impl Net {
                 if ready.is_empty() {
                     return Err(Status::NoMemory);
                 }
-                let h = self.add_sock(Sock::new(client_of(badge), Kind::Listen(port, ready)))?;
+                let h = self.add_sock(Sock::new(who(badge), Kind::Listen(port, ready)))?;
                 now(Reply::Now(Response::ok(h)))
             }
             abi::net::ACCEPT => {
@@ -788,7 +847,7 @@ impl Net {
                 let mut socket = udp::Socket::new(buffer(), buffer());
                 socket.bind(port).map_err(|_| Status::BadRequest)?;
                 let handle = self.sockets.add(socket);
-                let h = self.add_sock(Sock::new(client_of(badge), Kind::Udp(handle)));
+                let h = self.add_sock(Sock::new(who(badge), Kind::Udp(handle)));
                 if h.is_err() {
                     drop(self.sockets.remove(handle));
                 }
@@ -1368,7 +1427,7 @@ impl Net {
                     let socket = if *next == 0 {
                         Some(first)
                     } else {
-                        self.new_tcp().ok().map(|(s, c)| {
+                        self.new_tcp(who(badge)).ok().map(|(s, c)| {
                             more.push((s, c));
                             s
                         })
@@ -1457,7 +1516,7 @@ impl Net {
                 }
             }
             Wait::Accept { h } => {
-                let client = client_of(badge);
+                let owner = who(badge);
                 let Some(Sock {
                     kind: Kind::Listen(port, ready),
                     ..
@@ -1473,7 +1532,7 @@ impl Net {
                 let (handle, chunk) = ready.remove(i);
                 let peer = self.sockets.get::<tcp::Socket>(handle).remote_endpoint();
                 // A fresh listening socket takes its place, when memory allows.
-                if let Ok((s, c)) = self.new_tcp() {
+                if let Ok((s, c)) = self.new_tcp(owner) {
                     let _ = self.sockets.get_mut::<tcp::Socket>(s).listen(port);
                     if let Some(Sock {
                         kind: Kind::Listen(_, ready),
@@ -1483,7 +1542,7 @@ impl Net {
                         ready.push((s, c));
                     }
                 }
-                match self.add_sock(Sock::new(client, Kind::Tcp(handle, chunk))) {
+                match self.add_sock(Sock::new(owner, Kind::Tcp(handle, chunk))) {
                     Ok(new) => {
                         if let Some(peer) = peer {
                             write_addr(shm, 0, peer);
@@ -2448,7 +2507,7 @@ impl Net {
     /// burst then finds a listening socket instead of a reset.
     fn reap_closing(&mut self, at: u64) {
         let mut closing = core::mem::take(&mut self.closing);
-        closing.retain(|&(handle, chunk, until)| {
+        closing.retain(|&(handle, chunk, until, _)| {
             let socket = self.sockets.get::<tcp::Socket>(handle);
             let st = socket.state();
             // Both FINs exchanged: the peer has nothing more to say, only ACKs are missing. They
@@ -2489,7 +2548,7 @@ impl Net {
                 *counts.entry(st).or_default() += 1;
             }
         }
-        for &(h, _, _) in &self.closing {
+        for &(h, ..) in &self.closing {
             let st = alloc::format!("closing {}", self.sockets.get::<tcp::Socket>(h).state());
             *counts.entry(st).or_default() += 1;
         }
@@ -2508,12 +2567,15 @@ impl Net {
         for i in 0..self.socks.len() {
             let Some(Sock {
                 kind: Kind::Listen(port, ready),
+                client,
+                uid,
+                daemon,
                 ..
             }) = self.socks[i].as_mut()
             else {
                 continue;
             };
-            let port = *port;
+            let (port, owner) = (*port, (*client, *uid, *daemon));
             for &(s, _) in ready.iter() {
                 let socket = self.sockets.get_mut::<tcp::Socket>(s);
                 if socket.state() == tcp::State::Closed {
@@ -2526,12 +2588,12 @@ impl Net {
                 // and it is only waiting for ACKs; a listener with no socket would refuse every
                 // new connection (a burst of 40 connections through VirtualBox's NAT
                 // left 18 in CLOSING, and the retries that came with them were reset).
-                let new = match self.new_tcp() {
+                let new = match self.new_tcp(owner) {
                     Ok(n) => Ok(n),
                     Err(_) if !self.closing.is_empty() => {
-                        let (handle, chunk, _) = self.closing.remove(0);
+                        let (handle, chunk, ..) = self.closing.remove(0);
                         self.drop_tcp(handle, chunk);
-                        self.new_tcp()
+                        self.new_tcp(owner)
                     }
                     Err(e) => Err(e),
                 };

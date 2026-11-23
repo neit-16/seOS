@@ -278,3 +278,159 @@ fn halves_are_kept_while_slots_are_plenty() {
     assert_eq!(a.slots_free(), slots - 21);
     a.free(q).unwrap();
 }
+
+/// ADR-39: programs (guarded) take memory freely, but never what a service may
+/// still take up to its limit, nor the fixed reserve; a service then reaches its whole limit.
+#[test]
+fn programs_never_take_the_reserve() {
+    let mut a = setup(4096, &[(0x10_0000, 20, false)]); // 1 MiB: 256 pages
+    let service = 3;
+    a.set_limit(service, 16 * 4096);
+    a.set_reserve(8 * 4096, 64);
+    for p in [5, 6] {
+        a.set_guarded(
+            p,
+            Some(Guard {
+                uid: 0,
+                daemon: true,
+            }),
+        );
+    }
+    let mut taken = 0usize;
+    while a.alloc(5 + (taken % 2) as Owner, Obj::Page).is_ok() {
+        taken += 1;
+    }
+    assert_eq!(taken, 256 - 16 - 8, "programs stop at the reserve");
+    for _ in 0..16 {
+        a.alloc(service, Obj::Page)
+            .expect("the service reaches its limit");
+    }
+    assert_eq!(a.alloc(service, Obj::Page), Err(Error::OutOfMemory));
+    assert_eq!(a.ram_free(), 8 * 4096, "the fixed reserve is left");
+    a.free_owner(5).unwrap();
+    assert!(
+        a.alloc(5, Obj::Page).is_ok(),
+        "freed memory is the programs' again"
+    );
+}
+
+#[test]
+fn programs_never_take_the_last_slots() {
+    let mut a = setup(200, &[(0x10_0000, 20, false)]);
+    a.set_reserve(0, 50);
+    a.set_guarded(
+        7,
+        Some(Guard {
+            uid: 0,
+            daemon: false,
+        }),
+    );
+    while a.alloc_copy(7).is_ok() {}
+    assert_eq!(a.slots_free(), 50);
+    assert!(a.alloc_copy(1).is_ok(), "init and services still get slots");
+}
+
+/// Random allocations and frees by programs and two services: after every step, what the
+/// services may still take is free, and no program got memory from the reserve.
+#[test]
+fn reserve_holds_under_random_load() {
+    let mut a = setup(8192, &[(0x10_0000, 22, false)]); // 4 MiB
+    let services = [(2u8, 64 * 4096u64), (3, 32 * 4096)];
+    for &(s, limit) in &services {
+        a.set_limit(s, limit);
+    }
+    let programs = [10u8, 11, 12];
+    for (&p, uid) in programs.iter().zip([0, 1000, 1001]) {
+        a.set_guarded(p, Some(Guard { uid, daemon: false }));
+    }
+    a.set_reserve(16 * 4096, 256);
+    let mut held: Vec<(Slot, Owner)> = Vec::new();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for step in 0..20_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let who = match x % 5 {
+            0 => services[0].0,
+            1 => services[1].0,
+            n => programs[n as usize - 2],
+        };
+        if x % 3 == 0 && !held.is_empty() {
+            let (s, _) = held.swap_remove((x >> 8) as usize % held.len());
+            a.free(s).unwrap();
+        } else if x % 7 == 0 {
+            a.free_owner(who).unwrap();
+            held.retain(|&(_, o)| o != who);
+        } else {
+            let obj = if x % 11 == 0 { Obj::Large } else { Obj::Page };
+            if let Ok(s) = a.alloc(who, obj) {
+                held.push((s, who));
+            }
+        }
+        assert!(
+            a.ram_free() >= a.reserved_ram(),
+            "step {step}: {} free, {} reserved",
+            a.ram_free(),
+            a.reserved_ram()
+        );
+        assert!(a.slots_free() >= 256, "step {step}: slots");
+        // The running sums `within_reserve` uses stay equal to a pass over the owners.
+        a.check_sums();
+    }
+}
+
+/// Programs share what is left beyond the reserve: a program a quarter, a user other than
+/// root half, and the last eighth stays for daemons (`sshd`), however many programs grab.
+#[test]
+fn no_program_starves_sshd() {
+    let mut a = setup(4096, &[(0x10_0000, 20, false)]); // 256 pages, no reserve
+    for (owner, uid) in [(10, 1000), (11, 1000), (12, 0), (13, 0), (14, 0)] {
+        a.set_guarded(owner, Some(Guard { uid, daemon: false }));
+    }
+    let sshd = 20;
+    a.set_guarded(
+        sshd,
+        Some(Guard {
+            uid: 0,
+            daemon: true,
+        }),
+    );
+    let mut got = [0; 5];
+    for (i, owner) in (10..15).enumerate() {
+        while a.alloc(owner, Obj::Page).is_ok() {
+            got[i] += 1;
+        }
+    }
+    // A quarter each, user 1000 stopped at half; root's programs too stop at the eighth.
+    assert_eq!(got, [64, 64, 64, 32, 0]);
+    for _ in 0..32 {
+        a.alloc(sshd, Obj::Page)
+            .expect("the daemons' eighth is there");
+    }
+}
+
+/// halves freed while slots were plenty stay split; once slots run short, they are
+/// merged back before the next allocation.
+#[test]
+fn kept_halves_merge_when_slots_run_short() {
+    let mut a = setup(400, &[(0x10_0000, 20, false)]); // 1 MiB, 399 free slots
+    a.set_merge_below(100);
+    let start = a.slots_free();
+    let pages: Vec<Slot> = (0..64).map(|_| a.alloc(1, Obj::Page).unwrap()).collect();
+    for p in pages {
+        a.free(p).unwrap();
+    }
+    let kept = a.slots_free();
+    assert!(
+        kept < start - 100,
+        "halves kept while slots are plenty ({kept} of {start})"
+    );
+    // Copies take slots until fewer than 100 are free: the next allocation merges them all.
+    while a.slots_free() >= 100 {
+        a.alloc_copy(2).unwrap();
+    }
+    a.alloc_copy(2).unwrap();
+    a.free_owner(2).unwrap();
+    assert_eq!(a.slots_free(), start, "every half merged back");
+    assert_eq!(a.ram_free(), 1 << 20);
+}

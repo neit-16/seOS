@@ -120,6 +120,7 @@ fn start(d: &mut Daemon) {
     let out = Stdio::Handle(log.handle());
     match Command::new(&d.binary)
         .args(&d.args)
+        .daemon()
         .user(uid, gid)
         .cwd("/")
         .focus(false)

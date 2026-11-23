@@ -11,3 +11,12 @@ brew "mtools"          # FAT32 boot partition without mounting
 brew "e2fsprogs"       # ext2 system partition (mke2fs) and disk checks (e2fsck, debugfs); keg-only
 brew "qemu"
 cask "virtualbox"      # 7.2+, for vbox-create and vbox-test
+# WebAssembly modules in C and Go for `cargo xtask demo-edge` (not needed to build seOS)
+brew "llvm"            # clang --target=wasm32-wasip1 (Apple's clang has no WebAssembly backend)
+brew "lld"             # wasm-ld
+brew "wasi-libc"       # --sysroot $(brew --prefix wasi-libc)/share/wasi-sysroot
+brew "wasi-runtimes"   # compiler-rt for wasm32
+brew "go"              # TinyGo uses Go's packages
+tap "tinygo-org/tools" # then: brew trust --formula tinygo-org/tools/tinygo
+brew "tinygo-org/tools/tinygo"
+# Kani proves `init`'s memory accounting: cargo install --locked kani-verifier && cargo kani setup

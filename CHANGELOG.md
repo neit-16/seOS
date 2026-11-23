@@ -1,5 +1,16 @@
 # Changelog
 
+## resource limits, the crash demo, open source
+
+- Programs get memory as they grow (ADR-39): no fixed 16 MiB limit any more, no overcommit, no swap, no OOM killer. They never take the reserve kept for `init` and the services, and never more than their share: a program a quarter of the programs' RAM, a user other than root half, and the last eighth stays for daemons such as `sshd`. Kani proves the rule (`cargo xtask check`). Heaps give memory back (`SHRINK`).
+- The servers' tables are shared the same way: `fs`'s open files and shared tokens (a quarter per program), `net`'s sockets and TCP buffers (half per program). A program that grabs everything it may cannot lock others out: a new SSH session still logs in and works.
+- WebAssembly modules: memory (`memory_mib` in the manifest, `run --memory`, 16 MiB by default, up to 1 GiB) and CPU (`wasmi` fuel in bursts, `--fuel`); `wasm` runs below `sshd` and the services.
+- `crash.wasm` (out-of-bounds, stack overflow, allocation to exhaustion, endless loops), ten modules at once, and `cargo xtask demo-edge`: modules in Rust, C and Go beside a WebAssembly web server, while `crash.wasm` traps and loops.
+- `free` shows what programs may still take, `init`'s free capability slots, and heap pieces mapped in 4 KiB pages for want of a free 2 MiB block.
+- Headless builds keep `net`'s 52 TCP buffers (they had 20).
+- `bench`: `alloc_32mib_ms` and `grow_2mib_us`. `init` has 32,768 capability slots; its RAM budget is 2.5 MiB (it was 2 MiB).
+- seOS is open source under the MIT license (`LICENSE`, `LICENSING.md`); contributions are signed off under the Developer Certificate of Origin (`CONTRIBUTING.md`). `cargo xtask licenses` checks every dependency's license.
+
 ## networking for WebAssembly
 
 - Modules use TCP sockets (ADR-38): WASI's `sock_accept`, `sock_recv`, `sock_send` and `sock_shutdown`, plus seOS's own `listen` and `connect` (import module `seos`). WASI Preview 1 has no call that opens a socket. Rust's `TcpListener` and `TcpStream` work on the descriptor they return.

@@ -50,6 +50,8 @@ enum Mount {
 #[derive(Clone)]
 struct Open {
     client: u64,
+    /// Its user (`ipc::may_take`).
+    uid: u32,
     mount: Mount,
     ino: u32,
     pos: u64,
@@ -82,12 +84,15 @@ struct Cred {
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
+    /// A daemon or a service (`ipc::BADGE_DAEMON`): its share of handles is larger.
+    daemon: bool,
 }
 
 const ROOT: Cred = Cred {
     uid: 0,
     gid: 0,
     groups: Vec::new(),
+    daemon: true,
 };
 /// The `admin` group of the accounts `xtask` installs: it may read the system log.
 const ADMIN_GID: u32 = 10;
@@ -167,7 +172,12 @@ impl Users {
                 .collect(),
             None => Vec::new(),
         };
-        Cred { uid, gid, groups }
+        Cred {
+            uid,
+            gid,
+            groups,
+            daemon: false,
+        }
     }
 }
 
@@ -364,7 +374,10 @@ impl Fs {
         if self.users.stale {
             self.load_users();
         }
-        self.users.cred(ipc::badge_uid(badge) as u32)
+        Cred {
+            daemon: ipc::badge_daemon(badge),
+            ..self.users.cred(ipc::badge_uid(badge) as u32)
+        }
     }
 
     fn load_users(&mut self) {
@@ -372,6 +385,7 @@ impl Fs {
             uid: 0,
             gid: 0,
             groups: Vec::new(),
+            daemon: true,
         };
         let mut read = |p: &str| -> String {
             let Ok((m, ino)) = self.resolve(&root, p) else {
@@ -389,6 +403,9 @@ impl Fs {
     }
 
     fn open(&mut self, c: &Cred, client: u64, path: &str, flags: u64) -> Result<u64, Perm> {
+        // Before anything is created: a refused open changes nothing.
+        self.may_take(client, c.uid, c.daemon)
+            .map_err(|_| Perm::Fs(Error::NoSpace))?;
         let now = self.now();
         let write = flags & api::open::WRITE != 0;
         let create = flags & api::open::CREATE != 0;
@@ -434,6 +451,7 @@ impl Fs {
             .ok_or(Error::NoSpace)?;
         self.opens[slot] = Some(Open {
             client,
+            uid: c.uid,
             mount: m,
             ino,
             pos,
@@ -444,8 +462,31 @@ impl Fs {
         Ok(slot as u64 + 1)
     }
 
+    /// Whether `client` (of user `uid`) may hold one more handle or shared token: its share of
+    /// `MAX_OPEN` (ADR-39). A token counts for whoever made it until it is redeemed.
+    fn may_take(&self, client: u64, uid: u32, daemon: bool) -> Result<(), Status> {
+        let held = self
+            .opens
+            .iter()
+            .flatten()
+            .map(|o| (o.client, o.uid))
+            .chain(self.shared.iter().map(|s| (s.issuer, s.open.uid)));
+        let (mut used, mut mine, mut users) = (0, 0, 0);
+        for (c, u) in held {
+            used += 1;
+            mine += usize::from(c == client);
+            users += usize::from(u == uid);
+        }
+        if ipc::may_take(MAX_OPEN, used, mine, users, uid as u64, daemon) {
+            Ok(())
+        } else {
+            Err(Status::NoSpace)
+        }
+    }
+
     /// A free handle slot for `open`; its handle number.
-    fn add_open(&mut self, open: Open) -> Result<u64, Status> {
+    fn add_open(&mut self, open: Open, daemon: bool) -> Result<u64, Status> {
+        self.may_take(open.client, open.uid, daemon)?;
         let slot = self
             .opens
             .iter()
@@ -795,6 +836,7 @@ impl Fs {
                 });
                 let end = |write| Open {
                     client,
+                    uid: c.uid,
                     mount: Mount::Tmp,
                     ino: 0,
                     pos: 0,
@@ -802,8 +844,8 @@ impl Fs {
                     dir: false,
                     pipe: Some(p),
                 };
-                let read = self.add_open(end(false));
-                let write = read.and_then(|_| self.add_open(end(true)));
+                let read = self.add_open(end(false), c.daemon);
+                let write = read.and_then(|_| self.add_open(end(true), c.daemon));
                 match (read, write) {
                     (Ok(r), Ok(w)) => {
                         shm[0..8].copy_from_slice(&r.to_le_bytes());
@@ -821,6 +863,7 @@ impl Fs {
             }
             api::SHARE => {
                 let i = self.handle(client, req.len)?;
+                self.may_take(client, c.uid, c.daemon)?;
                 // Whoever redeems it gets the handle without a permission check: unguessable,
                 // from devices' generator, and single use.
                 let token = libos::Handle::from_slot(abi::CAP_DEVICES)
@@ -852,8 +895,8 @@ impl Fs {
                     .position(|s| s.token == req.offset)
                     .ok_or(Status::NotFound)?;
                 let mut open = self.shared.swap_remove(k).open;
-                open.client = client;
-                match self.add_open(open.clone()) {
+                (open.client, open.uid) = (client, c.uid);
+                match self.add_open(open.clone(), c.daemon) {
                     Ok(h) => Ok(h),
                     Err(e) => {
                         if let Some(p) = open.pipe {
@@ -1471,6 +1514,7 @@ fn main(args: libos::Args) -> i64 {
         uid: 0,
         gid: 0,
         groups: Vec::new(),
+        daemon: true,
     };
     if let Ok((m, ino)) = fs.resolve(&root, "/etc/fs") {
         let mut buf = [0u8; 256];

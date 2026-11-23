@@ -190,25 +190,43 @@ fn scheduling(pm: &mut Processes) {
     );
 }
 
-/// a process that eats memory gets `OutOfMemory` from its own pool; nobody else suffers.
+/// it, ADR-39: a process that eats memory takes what is free, gets
+/// `OutOfMemory` at the reserve, and gives it all back; nobody else suffers.
 fn memory_budget(pm: &mut Processes) {
-    let before = res::with(|r| r.ram_free());
-    // Nearly the whole pool: its image, stack and IPC pages take the rest.
-    let min = (crate::process::PROCESS_LIMIT >> 20) - 1;
+    let (before, reserved) = res::with(|r| (r.ram_free(), r.reserved_ram()));
+    // A program's share is a quarter of what programs may take (ADR-39); its image and stack
+    // count in it too: most of it, then.
+    let min = (before - reserved) / 5 >> 20;
+    let init_used = || res::with(|r| r.owner(res::ROOT).used);
+    let init_before = init_used();
+    let hog = |pm: &mut Processes| {
+        assert_eq!(
+            run(pm, "hog", &[&alloc::format!("{min}")]),
+            Exit::Code(0),
+            "hog got less than {min} MiB"
+        );
+    };
+    hog(pm);
+    // The first big program may grow init's own heap (its list of heap frames, for SHRINK):
+    // that stays, as init's heap does. Everything else comes back, now and every time.
+    let (after, init_after) = (res::with(|r| r.ram_free()), init_used());
     assert_eq!(
-        run(pm, "hog", &[&alloc::format!("{min}")]),
-        Exit::Code(0),
-        "hog got less than {min} MiB of its pool"
+        after + (init_after - init_before),
+        before,
+        "hog's memory not returned (init's heap grew {} bytes)",
+        init_after - init_before
     );
+    hog(pm);
     assert_eq!(
         res::with(|r| r.ram_free()),
-        before,
-        "hog's memory not returned"
+        after,
+        "hog's memory not returned the second time"
     );
     assert_eq!(run(pm, "hello", &[]), Exit::Code(0));
     log::info!(
-        "memory budget: hog stopped at its {} MiB pool",
-        crate::process::PROCESS_LIMIT >> 20
+        "memory: hog took at least {min} MiB twice, stopped at its share (reserve {} MiB); init's heap grew {} KiB",
+        reserved >> 20,
+        (init_after - init_before) >> 10
     );
 }
 

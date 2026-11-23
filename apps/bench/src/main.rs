@@ -32,6 +32,9 @@ fn main(args: libos::Args) -> i64 {
             println!("fscrash: {:?}", fs.control(abi::fs::CRASH, 0));
             0
         }
+        "grab" => grab(args.get(1).unwrap_or("")),
+        "shrink" => shrink(),
+        "membench" => membench(),
         "sectest" => sectest(args.get(1)),
         "stress" => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
         "soak" => soak(
@@ -784,9 +787,11 @@ fn soak(seconds: u64, seed: u64) -> i64 {
         eprintln!("soak: {what}: {e:?}");
         errors.set(errors.get() + 1);
     };
+    let free_start = libos::sys::meminfo().map_or(0, |m| m.free >> 10);
+    let crash = "/usr/share/wasm/crash.wasm";
     while (libos::now() - start).as_secs() < seconds {
         let r = rand();
-        match r % 8 {
+        match r % 12 {
             0 => match run("ls", &["-l", "/bin"]) {
                 Ok((0, n)) if n > 0 => {}
                 other => fail("ls", &other),
@@ -841,6 +846,23 @@ fn soak(seconds: u64, seed: u64) -> i64 {
                 Ok(_) => {}
                 Err(e) => fail("hog", &e),
             },
+            // WebAssembly modules that fail on purpose, and one that works.
+            7 => match run("run", &[crash, "oob"]) {
+                Ok((134, _)) => {}
+                other => fail("crash.wasm oob", &other),
+            },
+            8 => match run("run", &["--fuel", "200", crash, "loop"]) {
+                Ok((152, _)) => {}
+                other => fail("crash.wasm loop", &other),
+            },
+            9 => match run("run", &[crash, "alloc"]) {
+                Ok((134, _)) => {}
+                other => fail("crash.wasm alloc", &other),
+            },
+            10 => match run("run", &["/usr/share/wasm/hello.wasm"]) {
+                Ok((3, _)) => {}
+                other => fail("hello.wasm", &other),
+            },
             _ => match run("true", &[]) {
                 Ok((0, _)) => {}
                 other => fail("true", &other),
@@ -859,6 +881,18 @@ fn soak(seconds: u64, seed: u64) -> i64 {
         }
     }
     let _ = fs::remove_dir("/tmp/soak");
+    // every process's memory came back (services' caches may have grown a little).
+    let end = libos::sys::meminfo().ok();
+    let free_end = end.map_or(0, |m| m.free >> 10);
+    println!("soak: free {free_start} KiB at the start, {free_end} KiB at the end");
+    // heap pieces that fell back to 4 KiB pages, since boot.
+    println!(
+        "soak: {} heap pieces in 4 KiB pages for want of a free 2 MiB block",
+        end.map_or(0, |m| m.small_fallbacks)
+    );
+    if free_start.saturating_sub(free_end) > 8 << 10 {
+        fail("memory not given back (KiB)", &(free_start - free_end));
+    }
     let (restarted, errors) = (restarts() - before, errors.get());
     println!(
         "soak: {ops} operations in {seconds} s, {errors} errors, {restarted} service restarts"
@@ -1076,6 +1110,119 @@ fn ptytest() -> i64 {
         0
     } else {
         println!("ptytest: FAIL");
+        1
+    }
+}
+
+/// `grab mem|socks|tcp|files|shares` (ADR-39): takes as much as it is given (RAM in
+/// MiB, UDP sockets, TCP buffers through listeners, open files, shared tokens), says how much,
+/// then holds it until killed. Others must still get theirs.
+fn grab(what: &str) -> i64 {
+    use libos::net::{TcpListener, UdpSocket};
+    let mut held: alloc::vec::Vec<alloc::boxed::Box<dyn core::any::Any>> = alloc::vec::Vec::new();
+    let mut tokens = 0;
+    let file = libos::fs::File::open("/etc/services");
+    for i in 0..16384u16 {
+        let got: Option<alloc::boxed::Box<dyn core::any::Any>> = match what {
+            "mem" => {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                v.try_reserve_exact(1 << 20).ok().map(|()| {
+                    v.resize(1 << 20, 0x5a);
+                    alloc::boxed::Box::new(v) as _
+                })
+            }
+            "socks" => UdpSocket::bind(40000 + i)
+                .ok()
+                .map(|s| alloc::boxed::Box::new(s) as _),
+            "tcp" => TcpListener::bind(42000 + i)
+                .ok()
+                .map(|l| alloc::boxed::Box::new(l) as _),
+            "files" => libos::fs::File::open("/etc/services")
+                .ok()
+                .map(|f| alloc::boxed::Box::new(f) as _),
+            "shares" => match &file {
+                Ok(f) if libos::fs::share(f.handle()).is_ok() => {
+                    tokens += 1;
+                    Some(alloc::boxed::Box::new(()) as _)
+                }
+                _ => None,
+            },
+            _ => {
+                eprintln!("usage: grab mem|socks|tcp|files|shares");
+                return 2;
+            }
+        };
+        match got {
+            Some(g) => held.push(g),
+            None => break,
+        }
+    }
+    println!("grab: holding {} {what}", held.len().max(tokens));
+    let _ = libos::wait(libos::getpid());
+    drop(held);
+    1
+}
+
+/// `shrink` (ADR-39): holds 32 MiB, lets it go, and checks that the system has it
+/// back, but for the slack a heap keeps (8 MiB). Then again, timed: growing and giving back.
+/// what dynamic memory costs. `alloc_32mib_ms`: 32 MiB from `init` at once
+/// (the plan's 256 MiB is more than a program's quarter of a 256 MiB or 1 GB machine,
+/// ADR-39). `grow_2mib_us`: with that held, a block that needs one more 2 MiB piece; the median
+/// of 8 (the first may fit in what the 32 MiB left over).
+fn membench() -> i64 {
+    let start = libos::now();
+    let mut big: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if big.try_reserve_exact(32 << 20).is_err() {
+        println!("membench: FAIL: no 32 MiB");
+        return 1;
+    }
+    println!(
+        "METRIC alloc_32mib_ms={}",
+        (libos::now() - start).as_millis()
+    );
+    let mut times = alloc::vec::Vec::new();
+    let mut held = alloc::vec::Vec::new();
+    for _ in 0..8 {
+        let t = libos::now();
+        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if v.try_reserve_exact((2 << 20) - (64 << 10)).is_err() {
+            println!("membench: FAIL: no 2 MiB more");
+            return 1;
+        }
+        times.push((libos::now() - t).as_micros() as u64);
+        held.push(v);
+    }
+    times.sort_unstable();
+    println!("METRIC grow_2mib_us={}", times[times.len() / 2]);
+    drop((held, big));
+    println!("membench: done");
+    0
+}
+
+fn shrink() -> i64 {
+    let free = || libos::sys::meminfo().map_or(0, |m| m.free >> 20);
+    let before = free();
+    let start = libos::now();
+    let mut held = 0;
+    for _ in 0..4 {
+        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if v.try_reserve_exact(32 << 20).is_err() {
+            println!("shrink: could not get 32 MiB ({before} MiB free)");
+            return 1;
+        }
+        v.resize(32 << 20, 1);
+        held = held.max(before.saturating_sub(free()));
+    }
+    let after = free();
+    let ms = (libos::now() - start).as_millis();
+    println!(
+        "shrink: {before} MiB free, {held} MiB less while holding 32 MiB, {after} MiB after; 4 rounds in {ms} ms"
+    );
+    if before.saturating_sub(after) <= 10 {
+        println!("shrink: given back");
+        0
+    } else {
+        println!("shrink: {} MiB kept", before - after);
         1
     }
 }

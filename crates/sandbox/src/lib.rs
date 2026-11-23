@@ -42,6 +42,9 @@ pub struct Grants {
     pub env: Vec<String>,
     pub memory_mib: Option<u32>,
     pub net: Vec<NetRule>,
+    /// Millions of instructions a module may run without input or output (its CPU
+    /// limit); 0: no limit.
+    pub fuel_millions: Option<u64>,
 }
 
 /// One network permission; `None` is `*` (any).
@@ -101,8 +104,11 @@ impl Grants {
     }
 }
 
-/// The most memory a manifest may ask for, in MiB (a program's own limit is 16 MiB).
-pub const MEMORY_MAX_MIB: u32 = 16;
+/// The most memory a manifest may ask for, in MiB: a program's heap (`abi::HEAP_MAX`, 1 GiB).
+/// Whether it is free is checked when the module starts (ADR-39).
+pub const MEMORY_MAX_MIB: u32 = 1024;
+/// A module's memory when nothing asks for more (no longer also the most).
+pub const MEMORY_DEFAULT_MIB: u32 = 16;
 
 /// `host[:guest]`: a directory of the system and the path the module sees it at (the same one
 /// when `:guest` is left out). Both absolute; no `..` in the system's path.
@@ -119,7 +125,7 @@ pub fn dir_grant(spec: &str) -> Result<(String, String), String> {
 
 /// Reads a manifest: `key = value` lines, `#` comments. Keys: `dirs` (a list of `host[:guest]`),
 /// `env` (a list of `NAME` or `NAME=value`), `memory_mib` (a number), `net` (a list of
-/// `net_rule`s). A TOML subset: strings in
+/// `net_rule`s), `fuel_millions` (a number). A TOML subset: strings in
 /// double quotes, lists on one line.
 pub fn manifest(text: &str) -> Result<Grants, String> {
     let mut g = Grants::default();
@@ -164,16 +170,30 @@ pub fn manifest(text: &str) -> Result<Grants, String> {
                     .parse()
                     .map_err(|_| err("memory_mib is a number"))?;
                 if !(1..=MEMORY_MAX_MIB).contains(&mib) {
-                    return Err(err("memory_mib is 1..16"));
+                    return Err(err("memory_mib is 1..1024"));
                 }
                 g.memory_mib = Some(mib);
+            }
+            "fuel_millions" => {
+                let n: u64 = value
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .parse()
+                    .map_err(|_| err("fuel_millions is a number (0: no limit)"))?;
+                g.fuel_millions = Some(n);
             }
             "net" => {
                 for r in list(value).ok_or_else(|| err("net is a list of strings"))? {
                     g.net.push(net_rule(&r).map_err(|e| err(&e))?);
                 }
             }
-            _ => return Err(err("unknown key (dirs, env, memory_mib, net)")),
+            _ => {
+                return Err(err(
+                    "unknown key (dirs, env, memory_mib, net, fuel_millions)",
+                ));
+            }
         }
     }
     Ok(g)
@@ -311,7 +331,8 @@ mod tests {
             "dirs = [\"tmp\"]",
             "dirs = [\"/a/../etc:/\"]",
             "env = [\"A-B\"]",
-            "memory_mib = 64",
+            "memory_mib = 4096",
+            "memory_mib = 0",
             "memory_mib = lots",
             "dirs = []\ndirs = []",
             "dirs = [\"/a\"] extra",

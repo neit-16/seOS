@@ -90,7 +90,8 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The whole demo session of `test` and `vbox-test` (about 2 minutes). It was
 /// BOOT_TIMEOUT, whose SFTP steps pushed the session past 120 s: each run then
 /// "timed out" wherever it happened to be, which looked like a lost console.
-const DEMO_TIMEOUT: Duration = Duration::from_secs(600);
+/// 900 s (was 600): the ten-module and crash steps add about 2.5 minutes.
+const DEMO_TIMEOUT: Duration = Duration::from_secs(900);
 /// `--headless`: init built without screen and USB, and a disk without the desktop.
 static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -158,8 +159,9 @@ const BUDGETS: &[(&str, u64)] = &[
     // RAM used once booted, idle at the login screen: 16 MB in text mode (M1); 24 MB with the
     // graphical screen.
     ("ram_used_bytes", 24 << 20),
-    // earlier target for the root task after its self-test.
-    ("init_ram_bytes", 2 << 20),
+    // earlier target for the root task after its self-test: 2 MiB; 2.5 MiB
+    //, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory.
+    ("init_ram_bytes", 5 << 19),
     // the shell (release, stripped).
     ("shell_bytes", 256 << 10),
     // /bin/core, and everything in /bin.
@@ -253,6 +255,8 @@ fn main() {
         Some("test") => test(flag("--verbose")),
         Some("check") => check(),
         Some("budget") => budget(flag("--save")),
+        Some("licenses") => licenses(),
+        Some("demo-edge") => demo_edge(),
         Some("bench") => bench(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20),
             flag("--save"),
@@ -1858,9 +1862,65 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Send("run --dir /etc /usr/share/wasm/examples/grep.wasm daemon /etc/services\r"),
         Step::Expect("[daemon httpd]"),
         Step::Expect("> "),
+        // ten modules at once (web, counter and eight ticks) while modules fail on
+        // purpose from an SSH session; every tick finishes on time.
+        Step::Send("run /usr/share/wasm/tick.wasm 1 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 2 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 3 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 4 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 5 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 6 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 7 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("run /usr/share/wasm/tick.wasm 8 90 &\r"),
+        Step::Expect("> "),
+        Step::Send("ps\r"),
+        Step::Expect("> "),
+        Step::Do(&crash_suite),
+        Step::Do(&loop_ping),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        Step::Expect(": done, 90 s in 9"),
+        // The prompt came before the ticks' lines: ask for a new one.
+        Step::Send("\r"),
+        Step::Expect("> "),
         // A process is named as the command was: `run`.
         Step::Send("kill run; echo kill-code=$?\r"),
         Step::Expect("kill-code=0"),
+        Step::Expect("> "),
+        // ADR-39: processes that grab all the RAM, sockets, TCP buffers, open
+        // files and shared tokens they are given; meanwhile a new SSH session logs in and
+        // works. Every process's memory comes back (the host compares the two `free`s).
+        // a heap gives memory back (but for its 8 MiB slack).
+        Step::Send("shrink\r"),
+        Step::Expect("shrink: given back"),
+        Step::Expect("> "),
+        Step::Send("free | grep KiB > /root/free-before; grab mem &\r"),
+        Step::Expect("grab: holding "),
+        Step::Send("grab socks &\r"),
+        Step::Expect("grab: holding "),
+        Step::Send("grab tcp &\r"),
+        Step::Expect("grab: holding "),
+        Step::Send("grab files &\r"),
+        Step::Expect("grab: holding "),
+        Step::Send("grab shares &\r"),
+        Step::Expect("grab: holding "),
+        Step::Do(&ssh_under_grab),
+        Step::Send("kill grab; echo kill-code=$?\r"),
+        Step::Expect("kill-code=0"),
+        Step::Send("sleep 1; free | grep KiB > /root/free-after; echo free-saved\r"),
+        Step::Expect("free-saved"),
         Step::Expect("> "),
         // A WebAssembly daemon for svcd from the next boot (the reboot below).
         Step::Send(
@@ -1902,6 +1962,88 @@ fn wasm_web_from_host() -> Result {
         secs * 1000.0,
         8.0 / secs
     );
+    Ok(())
+}
+
+/// each way `crash.wasm` fails ends that module only, with its own exit code; the
+/// SSH session that ran them goes on. While one loops, the gateway answers `ping` within 1 ms;
+/// afterwards the WebAssembly web server still serves the host.
+fn crash_suite() -> Result {
+    let crash = "/usr/share/wasm/crash.wasm";
+    let line = format!(
+        "run {crash} oob; echo oob=$?; run {crash} stack; echo stack=$?; run {crash} alloc; echo alloc=$?; \
+         run --fuel 200 {crash} clock; echo clock=$?"
+    );
+    let (code, out) = ssh_run(&["root@127.0.0.1", &line], &[], None)?;
+    for want in ["oob=134", "stack=134", "alloc=134", "clock=152"] {
+        if !out.contains(want) {
+            return Err(format!(
+                "crash.wasm over SSH: no {want:?} in {out:?} (exit {code})"
+            ));
+        }
+    }
+    // The endless loop alone, timed on the host (SSH's own time included).
+    let start = Instant::now();
+    let (_, out) = ssh_run(
+        &[
+            "root@127.0.0.1",
+            &format!("run --fuel 200 {crash} loop; echo loop=$?"),
+        ],
+        &[],
+        None,
+    )?;
+    if !out.contains("loop=152") {
+        return Err(format!("crash.wasm loop over SSH: {out:?}"));
+    }
+    println!(
+        "crash: oob, stack, alloc trapped (134); loop and clock stopped (152); 200 M instructions in {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+    wasm_web_from_host()
+}
+
+/// a module loops with no CPU limit while the gateway is pinged; it runs below the
+/// other programs (`init::NICE`), so the replies stay within 1 ms. The ten modules run on.
+fn loop_ping() -> Result {
+    let crash = "/usr/share/wasm/crash.wasm";
+    // A module loops (no CPU limit) while the gateway is pinged.
+    let (_, out) = ssh_run(
+        &[
+            "root@127.0.0.1",
+            // Started as `wasm` so that `kill wasm` ends it alone (web.wasm runs as `run`).
+            &format!("wasm --fuel 0 {crash} loop & ping -c 5 10.0.2.2; kill wasm"),
+        ],
+        &[],
+        None,
+    )?;
+    let times: Vec<f64> = out
+        .lines()
+        .filter_map(|l| l.split("time=").nth(1)?.strip_suffix(" ms")?.parse().ok())
+        .collect();
+    let worst = times.iter().cloned().fold(0.0, f64::max);
+    if times.len() < 5 || worst > 1.0 {
+        return Err(format!("ping while a module loops: {times:?} ms ({out:?})"));
+    }
+    println!("crash: ping to the gateway while a module loops: at most {worst:.3} ms");
+    Ok(())
+}
+
+/// while `grab` processes hold all they were given, a new SSH session from the host
+/// logs in, opens a file, runs a program and reaches the network.
+fn ssh_under_grab() -> Result {
+    let (code, out) = ssh_run(
+        &[
+            "root@127.0.0.1",
+            // `/etc/services` is always there (`/etc/hostname` only once `hostname` set it).
+            "head -1 /etc/services && hello && fetch -o /root/g http://10.0.2.2:18081/ca.pem && echo under-grab-ok",
+        ],
+        &[],
+        None,
+    )?;
+    if code != 0 || !out.contains("under-grab-ok") {
+        return Err(format!("SSH while grab holds everything: {code} {out:?}"));
+    }
+    println!("grab: a new SSH session worked while every share was taken");
     Ok(())
 }
 
@@ -4039,6 +4181,21 @@ fn test(verbose: bool) -> Result {
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The file written in the demo is on the disk, and the host's fsck finds no error.
     let note = host_check(&qemu_disk(), "/docs/note.txt")?;
+    // the `grab` step's memory all came back.
+    let (before, after) = (
+        host_check(&qemu_disk(), "/root/free-before")?,
+        host_check(&qemu_disk(), "/root/free-after")?,
+    );
+    // `free`'s last column (KiB). Services may have grown their caches meanwhile (fs read and
+    // wrote files): a leak of `grab`'s would be its whole take, many MiB.
+    let free_kib = |line: &str| -> Option<u64> { line.split_whitespace().nth(4)?.parse().ok() };
+    let (Some(b), Some(a)) = (free_kib(&before), free_kib(&after)) else {
+        return Err(format!("free before grab {before:?}, after {after:?}"));
+    };
+    if b.abs_diff(a) > 2048 {
+        return Err(format!("grab: {b} KiB free before, {a} KiB after"));
+    }
+    println!("grab: {b} KiB free before, {a} KiB after");
     if note != "xin chao\n" {
         return Err(format!("/docs/note.txt on the disk holds {note:?}"));
     }
@@ -4106,6 +4263,291 @@ fn test(verbose: bool) -> Result {
 }
 
 /// Definition of Done code checks.
+/// the edge plan's target demo, automatic. The headless build boots;
+/// from the Mac, SSH and `scp` put WebAssembly modules written in Rust, C and Go on it; they
+/// run side by side with a web server the Mac's HTTP client reaches; `crash.wasm` fails twice
+/// (a trap, an endless loop) and only it ends. IPv4 from the Mac: QEMU cannot forward a host
+/// IPv6 port; `sshd` listens on IPv6 too.
+fn demo_edge() -> Result {
+    let dir = root().join("target/demo-edge");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // The modules, built on the Mac: Rust (examples/wasm), C (clang, wasi-libc), Go (TinyGo).
+    let examples = root().join("examples/wasm");
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+        ])
+        .arg(examples.join("Cargo.toml")))?;
+    for m in ["web", "wc"] {
+        fs::copy(
+            examples.join(format!("target/wasm32-wasip1/release/{m}.wasm")),
+            dir.join(format!("{m}.wasm")),
+        )
+        .map_err(|e| format!("{m}.wasm: {e}"))?;
+    }
+    let prefix = |formula: &str| -> Result<String> {
+        let out = Command::new("brew")
+            .args(["--prefix", formula])
+            .output()
+            .map_err(|e| format!("brew: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let hint =
+        "C and Go modules need: brew bundle (llvm, lld, wasi-libc, wasi-runtimes, go, tinygo)";
+    sh(Command::new(format!("{}/bin/clang", prefix("llvm")?))
+        .args(["--target=wasm32-wasip1", "-O2"])
+        .arg(format!(
+            "--sysroot={}/share/wasi-sysroot",
+            prefix("wasi-libc")?
+        ))
+        .arg("-o")
+        .arg(dir.join("hello-c.wasm"))
+        .arg(examples.join("c/hello.c")))
+    .map_err(|e| format!("{e} ({hint})"))?;
+    sh(Command::new("tinygo")
+        .args(["build", "-target=wasip1", "-o"])
+        .arg(dir.join("hello-go.wasm"))
+        .arg(examples.join("go/hello.go")))
+    .map_err(|e| format!("{e} ({hint})"))?;
+    HEADLESS.store(true, Ordering::Relaxed);
+    let out = build(Platform::Qemu, true, true).and_then(|loader| {
+        disk_image(&qemu_disk(), None)?;
+        boot(
+            "demo-edge",
+            &loader,
+            &[
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root\r"),
+                Step::Expect("New password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect(": "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
+                ssh_authorize_step(),
+                Step::Expect("keys-set"),
+                Step::Expect("> "),
+                Step::Do(&edge_upload),
+                // The web server, from the console: it outlives the SSH sessions below.
+                Step::Send("run --net 'listen tcp 80' /root/web.wasm &\r"),
+                Step::Expect("web: serving on port 80"),
+                Step::Do(&edge_run),
+                Step::Send("shutdown\r"),
+                Step::Expect("Powering off."),
+                Step::Off,
+            ],
+        )
+    });
+    HEADLESS.store(false, Ordering::Relaxed);
+    let out = out?;
+    let m = metrics(&out);
+    let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
+    if let Some(prompt) = get("prompt_us") {
+        let ms = prompt.saturating_sub(get("selftest_us").unwrap_or(0)) as f64 / 1000.0;
+        println!("demo-edge: boot to the login prompt in {ms:.1} ms of the VM's time");
+    }
+    println!("DEMO-EDGE: PASS");
+    Ok(())
+}
+
+/// `demo-edge`: the modules go up over SSH.
+fn edge_upload() -> Result {
+    let dir = root().join("target/demo-edge");
+    let files: Vec<String> = ["web", "wc", "hello-c", "hello-go"]
+        .iter()
+        .map(|m| dir.join(format!("{m}.wasm")).display().to_string())
+        .collect();
+    let mut args: Vec<&str> = vec!["-q"];
+    args.extend(files.iter().map(String::as_str));
+    args.push("root@127.0.0.1:/root/");
+    let (code, out) = ssh_tool("scp", &args, &[], None)?;
+    if code != 0 {
+        return Err(format!("scp of the modules: {code} {out:?}"));
+    }
+    println!("demo-edge: scp put 4 modules on seOS (Rust: web, wc; C: hello-c; Go: hello-go)");
+    Ok(())
+}
+
+/// `demo-edge`: the modules run beside the web server; `crash.wasm` fails and ends alone.
+fn edge_run() -> Result {
+    let page = |what: &str| -> Result {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect("127.0.0.1:8080")
+            .map_err(|e| format!("port 8080 ({what}): {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .map_err(|e| e.to_string())?;
+        write!(s, "GET / HTTP/1.0\r\n\r\n").map_err(|e| e.to_string())?;
+        let mut body = String::new();
+        s.read_to_string(&mut body)
+            .map_err(|e| format!("web.wasm ({what}): {e}"))?;
+        if !body.contains("Hello from WebAssembly on seOS") {
+            return Err(format!("web.wasm ({what}) answered {body:?}"));
+        }
+        Ok(())
+    };
+    page("before")?;
+    let crash = "/usr/share/wasm/crash.wasm";
+    let line = format!(
+        "run /root/hello-c.wasm edge; run /root/hello-go.wasm edge; echo one two three | run /root/wc.wasm; \
+         run {crash} oob; echo oob=$?; run --fuel 200 {crash} loop; echo loop=$?; ping -c 3 10.0.2.2"
+    );
+    let (code, out) = ssh_run(&["root@127.0.0.1", &line], &[], None)?;
+    for want in [
+        "hello from C on seOS",
+        "hello from Go on seOS",
+        "      1       3      14",
+        "oob=134",
+        "loop=152",
+    ] {
+        if !out.contains(want) {
+            return Err(format!("demo-edge: no {want:?} in {out:?} (exit {code})"));
+        }
+    }
+    let worst = out
+        .lines()
+        .filter_map(|l| {
+            l.split("time=")
+                .nth(1)?
+                .strip_suffix(" ms")?
+                .parse::<f64>()
+                .ok()
+        })
+        .fold(0.0, f64::max);
+    page("after the crashes")?;
+    println!("demo-edge: hello-c, hello-go and wc ran beside web.wasm, which served the Mac");
+    println!(
+        "demo-edge: crash.wasm trapped (134) and looped (stopped, 152); web.wasm still serves; ping to the gateway at most {worst:.3} ms"
+    );
+    Ok(())
+}
+
+/// every dependency's license, from `cargo metadata`, must allow seOS's
+/// license (MIT): permissive licenses, or MPL-2.0 (file-level).
+fn licenses() -> Result {
+    let out = cargo()
+        .args(["metadata", "--format-version", "1"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    let json = String::from_utf8_lossy(&out.stdout);
+    let (mut ok, mut bad) = (0, Vec::new());
+    // Packages (not their dependency lists) start `{"name":..,"version":..,"id":..,"license":`.
+    for chunk in json.split("{\"name\":\"").skip(1) {
+        let field = |key: &str| -> Option<&str> {
+            let at = chunk.find(&format!("\"{key}\":"))? + key.len() + 3;
+            let rest = &chunk[at..];
+            rest.strip_prefix('"')
+                .map(|r| &r[..r.find('"').unwrap_or(0)])
+        };
+        let Some(id) = field("id") else { continue };
+        if !chunk.contains("\"license\":")
+            || id.starts_with("path+file") && !id.contains("/vendor/")
+        {
+            continue; // seOS's own crates
+        }
+        let name = &chunk[..chunk.find('"').unwrap_or(0)];
+        match field("license") {
+            Some(l) if license_allowed(l) => ok += 1,
+            l => bad.push(format!("{name} ({})", l.unwrap_or("no license field"))),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "licenses: not allowed with MIT: {}",
+            bad.join(", ")
+        ));
+    }
+    println!("licenses: PASS ({ok} dependencies, all permissive or MPL-2.0)");
+    Ok(())
+}
+
+/// Whether an SPDX expression (`A OR B`, `A AND B`, `A WITH exception`, parentheses, the old
+/// `A/B`) leaves seOS free to license its own code as it chooses.
+fn license_allowed(expr: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "MIT",
+        "Apache-2.0",
+        "BSD-1-Clause",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "0BSD",
+        "ISC",
+        "Unlicense",
+        "Zlib",
+        "MPL-2.0",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "CDLA-Permissive-2.0",
+        "OFL-1.1",
+        "BSL-1.0",
+    ];
+    let spaced = expr
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace('/', " OR ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    // or := and (OR and)*; and := atom (AND atom)*; atom := ( or ) | id [WITH id]
+    fn or(t: &[&str], i: &mut usize, ok: &dyn Fn(&str) -> bool) -> bool {
+        let mut v = and(t, i, ok);
+        while t.get(*i) == Some(&"OR") {
+            *i += 1;
+            v |= and(t, i, ok);
+        }
+        v
+    }
+    fn and(t: &[&str], i: &mut usize, ok: &dyn Fn(&str) -> bool) -> bool {
+        let mut v = atom(t, i, ok);
+        while t.get(*i) == Some(&"AND") {
+            *i += 1;
+            v &= atom(t, i, ok);
+        }
+        v
+    }
+    fn atom(t: &[&str], i: &mut usize, ok: &dyn Fn(&str) -> bool) -> bool {
+        match t.get(*i) {
+            Some(&"(") => {
+                *i += 1;
+                let v = or(t, i, ok);
+                *i += 1; // ")"
+                v
+            }
+            Some(id) => {
+                *i += 1;
+                if t.get(*i) == Some(&"WITH") {
+                    *i += 2; // an exception only adds permissions
+                }
+                ok(id)
+            }
+            None => false,
+        }
+    }
+    let mut i = 0;
+    let v = or(&tokens, &mut i, &|id| ALLOWED.contains(&id));
+    v && i == tokens.len()
+}
+
+#[test]
+fn license_expressions() {
+    assert!(license_allowed("MIT OR Apache-2.0"));
+    assert!(license_allowed("MIT/Apache-2.0"));
+    assert!(license_allowed("(MIT OR Apache-2.0) AND Unicode-3.0"));
+    assert!(license_allowed(
+        "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+    ));
+    assert!(license_allowed("MIT OR Apache-2.0 OR LGPL-2.1-or-later"));
+    assert!(!license_allowed("GPL-2.0-only"));
+    assert!(!license_allowed("MIT AND SSPL-1.0"));
+    assert!(!license_allowed(""));
+}
+
 fn check() -> Result {
     build_libsel4()?; // libsel4 headers are needed to type-check the OS crates
     sh(cargo().args(["fmt", "--all", "--check"]))?;
@@ -4113,7 +4555,16 @@ fn check() -> Result {
     build_apps()?;
     sh(cargo_app("clippy").args(["--", "-D", "warnings"]))?;
     sh(cargo_sel4("clippy").args(["--", "-D", "warnings"]))?;
-    sh(cargo().arg("test"))
+    sh(cargo().arg("test"))?;
+    // ADR-39: Kani proves init's admission of program memory (`resource::admit`).
+    if Command::new("cargo-kani").arg("--version").output().is_ok() {
+        sh(cargo().args(["kani", "-p", "resource"]))
+    } else {
+        println!(
+            "WARNING: Kani is not installed: `resource::admit` NOT proven (cargo install --locked kani-verifier && cargo kani setup)"
+        );
+        Ok(())
+    }
 }
 
 /// the headless build, idle with `sshd` running and root's shell logged in: RAM
@@ -4427,6 +4878,9 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("fsbench: done"),
                 Step::Send("pipebench\r"),
                 Step::Expect("pipebench: done"),
+                Step::Send("membench\r"),
+                Step::Expect("membench: "),
+                Step::Expect("> "),
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
@@ -4809,6 +5263,9 @@ const DESK_COMMANDS: &[&str] = &[
 /// Measurement commands installed as `#!/bin/bench` stubs.
 const BENCH_COMMANDS: &[&str] = &[
     "fsbench",
+    "grab",
+    "shrink",
+    "membench",
     "ptytest",
     "fscrash",
     "mkbig",
@@ -4856,7 +5313,7 @@ fn install_programs(tree: &Path) -> Result {
     let modules = tree.join("usr/share/wasm");
     fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
     for m in [
-        "hello", "trap", "probe", "files", "escape", "beat", "netprobe",
+        "hello", "trap", "probe", "files", "escape", "beat", "netprobe", "crash", "tick",
     ] {
         let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
         fs::copy(&built, modules.join(format!("{m}.wasm")))

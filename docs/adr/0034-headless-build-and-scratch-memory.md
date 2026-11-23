@@ -19,7 +19,7 @@ Constraints:
 - `init` has a `headless` feature (`cargo xtask build|run|test|vbox-test|image --headless`).
 - `init` then does not hand `ui` the device `ramfb` is set up through, so `ui` stays the serial console. It also does not signal `ui` to look for USB. `login` already starts the desktop only with a screen.
 - The disk leaves out `/bin/desk` and its commands.
-- Sizes come from `init` as arguments: `fs dma_kib=512` (a 488 KiB cache) and `net tcp_buffers=20` (20 TCP connections, a 1 MiB region). Normal builds pass nothing and keep 2 MiB each.
+- Sizes come from `init` as arguments: `fs dma_kib=512` (a 488 KiB cache) and `net tcp_buffers=20` (20 TCP connections, a 1 MiB region). Normal builds pass nothing and keep 2 MiB each. *Now headless builds keep `net`'s 52 TCP buffers too (ADR-39's shares made 20 too few for a server).*
 
 ### Scratch memory (`init::SCRATCH`)
 - A program asks `init` for N bytes at a fixed address (`abi::SCRATCH`, at most 16 MiB). Asking again replaces the previous memory and frees it; asking for 0 bytes frees it.

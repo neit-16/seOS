@@ -162,8 +162,8 @@ impl Response {
 /// A session badge (ADR-6): the server looks this up, never trusting client-supplied identity.
 /// Bits 0-15: the handle; 16-31: the client (its process index); 32-47: the client's user id,
 /// set by `init` when it starts the client; 48-55: on `ui`, the client's terminal
-///; 56: on `ui`, the desktop session (`BADGE_SESSION`). Bits 62 and 63
-/// are `init`'s fault and notification marks.
+///; 56: on `ui`, the desktop session (`BADGE_SESSION`); 57: a daemon
+/// (`BADGE_DAEMON`). Bits 62 and 63 are `init`'s fault and notification marks.
 pub const BADGE_CLIENT_SHIFT: u64 = 16;
 pub const BADGE_HANDLE_MASK: u64 = (1 << BADGE_CLIENT_SHIFT) - 1;
 pub const BADGE_UID_SHIFT: u64 = 32;
@@ -171,6 +171,13 @@ pub const BADGE_TTY_SHIFT: u64 = 48;
 /// On `ui`: the program `login` started as the user's desktop session; only it may take the
 /// desktop (`ui::DESKTOP`).
 pub const BADGE_SESSION: u64 = 1 << 56;
+/// ADR-39: a daemon `svcd` started (`sshd`, `httpd`...), or a service: it may take
+/// the last eighth of the servers' tables and of the programs' RAM (`within_share`).
+pub const BADGE_DAEMON: u64 = 1 << 57;
+
+pub const fn badge_daemon(badge: u64) -> bool {
+    badge & BADGE_DAEMON != 0
+}
 
 pub const fn badge(client: u64, handle: u64) -> u64 {
     (client << BADGE_CLIENT_SHIFT) | (handle & BADGE_HANDLE_MASK)
@@ -204,6 +211,90 @@ pub const fn badge_uid(badge: u64) -> u64 {
 
 pub const fn badge_handle(badge: u64) -> u64 {
     badge & BADGE_HANDLE_MASK
+}
+
+/// ADR-39: whether a client may take one more entry of a server's fixed table of
+/// `total` (sockets, TCP buffers, open files), holding `by_client` itself and `by_uid` with its
+/// user's other processes, `used` in all. See `within_share`.
+pub fn may_take(
+    total: usize,
+    used: usize,
+    by_client: usize,
+    by_uid: usize,
+    uid: u64,
+    daemon: bool,
+) -> bool {
+    share(
+        total as u64,
+        used as u64,
+        by_client as u64,
+        by_uid as u64,
+        uid,
+        daemon,
+        1,
+        4,
+    )
+}
+
+/// `may_take` for `net`'s sockets and TCP buffers: a program may take half, not a quarter. A
+/// server's connections are its work (a web server: 26 of 52 TCP buffers).
+pub fn may_take_net(
+    total: usize,
+    used: usize,
+    by_client: usize,
+    by_uid: usize,
+    uid: u64,
+    daemon: bool,
+) -> bool {
+    share(
+        total as u64,
+        used as u64,
+        by_client as u64,
+        by_uid as u64,
+        uid,
+        daemon,
+        1,
+        2,
+    )
+}
+
+/// ADR-39: whether a process may take `n` more of something shared by all programs
+/// (`total` of it; `used` taken, `by_client` by this process, `by_uid` by its user's). A program
+/// takes at most a quarter, a user other than root at most half (root runs most programs on
+/// an edge device), and none of them the last eighth: that stays for daemons (`sshd`), which
+/// take at most half each. The same rule for `init`'s RAM and the servers' tables.
+pub fn within_share(
+    total: u64,
+    used: u64,
+    by_client: u64,
+    by_uid: u64,
+    uid: u64,
+    daemon: bool,
+    n: u64,
+) -> bool {
+    share(total, used, by_client, by_uid, uid, daemon, n, 4)
+}
+
+/// `within_share` with a program's part `total / program_part` (rounded up).
+#[allow(clippy::too_many_arguments)]
+fn share(
+    total: u64,
+    used: u64,
+    by_client: u64,
+    by_uid: u64,
+    uid: u64,
+    daemon: bool,
+    n: u64,
+    program_part: u64,
+) -> bool {
+    // `x + n <= limit`, refused when the sum overflows.
+    let fits = |x: u64, limit: u64| x.checked_add(n).is_some_and(|after| after <= limit);
+    if daemon {
+        return fits(used, total) && fits(by_client, total.div_ceil(2));
+    }
+    fits(by_client, total.div_ceil(program_part))
+        && (uid == 0 || fits(by_uid, total.div_ceil(2)))
+        && fits(used, total - total / 8)
 }
 
 #[cfg(test)]
@@ -317,5 +408,42 @@ mod tests {
         // label + 3 words = 4 registers.
         assert!(REQUEST_WORDS + 1 <= 4);
         assert!(RESPONSE_WORDS + 1 <= 4);
+    }
+
+    #[test]
+    fn table_quotas() {
+        // 64 entries: a program 16, a user 32 (root: no user limit), the last 8 for daemons.
+        assert!(may_take(64, 0, 15, 15, 1001, false));
+        assert!(!may_take(64, 16, 16, 16, 1001, false));
+        assert!(!may_take(64, 40, 0, 32, 1001, false));
+        assert!(may_take(64, 40, 0, 40, 0, false));
+        assert!(
+            !may_take(64, 56, 0, 0, 0, false),
+            "root's programs leave the daemons' eighth"
+        );
+        assert!(may_take(64, 56, 0, 0, 0, true));
+        assert!(!may_take(64, 64, 0, 0, 0, true));
+        assert!(!may_take(64, 40, 32, 32, 0, true));
+        // Any number of programs, of any users, leave the daemons their eighth.
+        let mut used = 0;
+        for (i, uid) in (0..10).map(|i| (i, if i % 2 == 0 { 0 } else { 1000 + i })) {
+            let _ = i;
+            let mut mine = 0;
+            for _ in 0..64 {
+                if may_take(64, used, mine, mine, uid, false) {
+                    (used, mine) = (used + 1, mine + 1);
+                }
+            }
+        }
+        assert_eq!(used, 56);
+        // `net`: 52 TCP buffers (desktop and headless), a program 26; 64 sockets, a program 32.
+        assert!(may_take_net(52, 25, 25, 25, 0, false));
+        assert!(!may_take_net(52, 26, 26, 26, 0, false));
+        assert!(may_take_net(64, 31, 31, 31, 1001, false));
+        assert!(!may_take_net(64, 40, 0, 32, 1001, false));
+        assert!(!may_take_net(64, 56, 0, 0, 0, false));
+        // RAM keeps a program to a quarter.
+        assert!(within_share(64, 15, 15, 15, 0, false, 1));
+        assert!(!within_share(64, 16, 16, 16, 0, false, 1));
     }
 }

@@ -12,7 +12,7 @@ pub const ROOT: Owner = 0;
 pub const TEST: Owner = 1;
 
 /// Must match `KernelRootCNodeSizeBits` in kernel/config.cmake.
-pub const CNODE_SLOTS: usize = 1 << 14;
+pub const CNODE_SLOTS: usize = 1 << 15;
 
 // All-zero, so it lives in .bss rather than in the ELF image.
 static mut META: [Meta; CNODE_SLOTS] = [Meta::ZEROED; CNODE_SLOTS];
@@ -35,6 +35,9 @@ pub fn init(bootinfo: &sel4::BootInfo) {
     a.add_free_slots(bootinfo.empty().range());
     // Keep split pieces for reuse (fast) until a quarter of the CNode is left.
     a.set_merge_below(CNODE_SLOTS / 4);
+    // ADR-39: programs never take the last 8 MiB, what the services may still take,
+    // or the last 1,024 CSlots.
+    a.set_reserve(crate::process::SYSTEM_RESERVE, CNODE_SLOTS / 16);
     let first = bootinfo.untyped().start();
     for (i, d) in bootinfo.untyped_list().iter().enumerate() {
         a.add_untyped(

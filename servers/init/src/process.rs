@@ -54,11 +54,13 @@ const PROGRAMS: &[&str] = &[
 /// Owners 0 and 1 are `ROOT` and `TEST`; each process gets one of the rest.
 const FIRST_OWNER: usize = 2;
 const MAX_PROCESSES: usize = resource::MAX_OWNERS - FIRST_OWNER;
-/// RAM pool of each program.
-pub const PROCESS_LIMIT: u64 = 16 << 20;
+/// RAM pool of each program: none since ADR-39. Programs take what is free, but
+/// never the reserve (`resource::Allocator::set_reserve`).
+pub const PROCESS_LIMIT: u64 = u64::MAX;
 /// RAM pool of each system server: their whole budget, fixed at start.
 const SERVER_LIMIT: u64 = 2 << 20;
-/// RAM that programs can never take: kept for the system servers.
+/// RAM that programs can never take, on top of what each service may still take up
+/// to its budget (ADR-39): for `init` itself and what it builds.
 pub const SYSTEM_RESERVE: u64 = 8 << 20;
 /// A large page (heap growth in 2 MiB pieces).
 const LARGE: usize = 2 << 20;
@@ -180,6 +182,8 @@ struct Process {
     net_frames: Vec<Slot>,
     /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
     exec_frames: Vec<Slot>,
+    /// The untyped piece a large `EXEC` buffer's frames were cut from.
+    exec_piece: Option<Slot>,
     /// The frames of its scratch memory (`SCRATCH`), freed when it asks for none.
     scratch_frames: Vec<Slot>,
     /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
@@ -192,6 +196,8 @@ struct Process {
     ruid: u32,
     /// Top of the heap (`GROW`).
     brk: usize,
+    /// The heap's frames and where they are mapped, for `SHRINK`.
+    heap: Vec<(usize, Slot)>,
     priority: u8,
     parent: Option<usize>,
     /// The shell `init` started: restarted when it ends, never ended by Ctrl+C.
@@ -200,6 +206,21 @@ struct Process {
     tty: u8,
     /// The user's desktop session (`SpawnHeader::session`): its console badges say so.
     session: bool,
+    /// A daemon (`SpawnHeader::daemon`): its badges say so (`ipc::BADGE_DAEMON`).
+    daemon: bool,
+}
+
+impl Process {
+    /// Its badge on a server (`fs`, `net`, `devices`): its user, and whether it may take the
+    /// daemons' share (a daemon, or a system service).
+    fn client_badge(&self, index: usize) -> u64 {
+        let mark = if self.daemon || self.kind != Kind::Program {
+            ipc::BADGE_DAEMON
+        } else {
+            0
+        };
+        ipc::badge_with_uid(index as u64, 0, self.uid as u64) | mark
+    }
 }
 
 impl Process {
@@ -480,7 +501,7 @@ impl Processes {
             (0, 0, 0),
             limit,
             Some(0),
-            false,
+            0,
         );
         self.leader_image = Some(image);
         let pid = started?;
@@ -1274,7 +1295,7 @@ impl Processes {
             slot.mint(
                 &abs(net_ep),
                 CapRights::new(true, false, false, true),
-                ipc::badge_with_uid(j as u64, 0, p.uid as u64),
+                p.client_badge(j),
             )
             .map_err(kernel)?;
             let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
@@ -1558,7 +1579,7 @@ impl Processes {
             s.mint(
                 &abs(ep),
                 CapRights::new(true, false, false, true),
-                ipc::badge_with_uid(j as u64, 0, p.uid as u64),
+                p.client_badge(j),
             )
             .map_err(kernel)?;
         }
@@ -1583,7 +1604,7 @@ impl Processes {
             slot.mint(
                 &abs(fs_ep),
                 CapRights::new(true, false, false, true),
-                ipc::badge_with_uid(j as u64, 0, p.uid as u64),
+                p.client_badge(j),
             )
             .map_err(kernel)?;
             let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
@@ -1734,7 +1755,7 @@ impl Processes {
             (0, 0, 0),
             PROCESS_LIMIT,
             None,
-            false,
+            0,
         )
     }
 
@@ -1753,9 +1774,12 @@ impl Processes {
         ids: (u32, u32, u32),
         limit: u64,
         tty: Option<u8>,
-        session: bool,
+        marks: u64,
     ) -> Result<Pid, SpawnError> {
         let uid = ids.0;
+        // `ipc::BADGE_SESSION` (on `ui`), `ipc::BADGE_DAEMON` (on every server).
+        let session = marks & ipc::BADGE_SESSION != 0;
+        let daemon = marks & ipc::BADGE_DAEMON;
         // Its terminal: the one asked for, else its parent's (ui checks who may use it).
         let tty = tty
             .or_else(|| parent.and_then(|i| self.procs[i].as_ref()).map(|p| p.tty))
@@ -1796,10 +1820,18 @@ impl Processes {
                     ui_frames = console(r, p, ui, ep, vspace, (uid, tty, session))?;
                 }
                 if let Some((_, ep, _)) = servers[1] {
-                    p.mint(abi::CAP_DEVICES, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
+                    p.mint(
+                        abi::CAP_DEVICES,
+                        ep,
+                        ipc::badge_with_uid(me, 0, uid as u64) | daemon,
+                    )?;
                 }
                 if let Some((fs, ep, vspace)) = servers[2] {
-                    p.mint(abi::CAP_FS, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
+                    p.mint(
+                        abi::CAP_FS,
+                        ep,
+                        ipc::badge_with_uid(me, 0, uid as u64) | daemon,
+                    )?;
                     let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
                     fs_frames = share(
                         r,
@@ -1813,7 +1845,11 @@ impl Processes {
                     )?;
                 }
                 if let Some((server, ep, vspace)) = servers[3] {
-                    p.mint(abi::CAP_CONNECT, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
+                    p.mint(
+                        abi::CAP_CONNECT,
+                        ep,
+                        ipc::badge_with_uid(me, 0, uid as u64) | daemon,
+                    )?;
                     let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
                     let size = abi::SHM_CONNECT_SIZE;
                     share(
@@ -1828,7 +1864,11 @@ impl Processes {
                     )?;
                 }
                 if let Some((net, ep, vspace)) = servers[4] {
-                    p.mint(abi::CAP_NET, ep, ipc::badge_with_uid(me, 0, uid as u64))?;
+                    p.mint(
+                        abi::CAP_NET,
+                        ep,
+                        ipc::badge_with_uid(me, 0, uid as u64) | daemon,
+                    )?;
                     let at = abi::SESSIONS + p.index * abi::SESSION_STRIDE;
                     net_frames = share(
                         r,
@@ -1852,6 +1892,17 @@ impl Processes {
         self.procs[index].as_mut().unwrap().ui_frames = ui_frames;
         self.procs[index].as_mut().unwrap().tty = tty;
         self.procs[index].as_mut().unwrap().session = session;
+        self.procs[index].as_mut().unwrap().daemon = daemon != 0;
+        // Its share of the programs' RAM: a daemon's is the larger (ADR-39).
+        res::with(|r| {
+            r.set_guarded(
+                owner_of(index),
+                Some(resource::Guard {
+                    uid,
+                    daemon: daemon != 0,
+                }),
+            )
+        });
         if focus {
             self.set_foreground(tty as usize, Some(index));
         }
@@ -1880,7 +1931,16 @@ impl Processes {
             .ok_or(SpawnError::TooManyProcesses)?;
         let owner = owner_of(index);
         let pid = self.next_pid;
-        res::with(|r| r.set_limit(owner, limit));
+        res::with(|r| {
+            r.set_limit(owner, limit);
+            r.set_guarded(
+                owner,
+                (kind == Kind::Program).then_some(resource::Guard {
+                    uid: ids.0,
+                    daemon: false,
+                }),
+            );
+        });
         let init_ep = self.ep;
         let bits = if kind == Kind::Program {
             abi::CNODE_BITS
@@ -1945,17 +2005,20 @@ impl Processes {
             pci: Vec::new(),
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
+            exec_piece: None,
             scratch_frames: Vec::new(),
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
             ruid: ids.2,
             brk: abi::HEAP_BASE,
+            heap: Vec::new(),
             priority,
             parent,
             leader: false,
             tty: 0,
             session: false,
+            daemon: false,
         });
         Ok(index)
     }
@@ -2321,6 +2384,18 @@ impl Processes {
                     }
                 }
             }
+            abi::init::SHRINK => match self.shrink(index, req.offset as usize) {
+                Ok(()) => Response::ok(0),
+                Err(e) => Response::err(e),
+            },
+            abi::init::NICE => {
+                let p = self.procs[index].as_mut().unwrap();
+                p.priority = p.priority.saturating_sub(req.offset.min(255) as u8);
+                let prio = p.priority + u8::from(self.focused == Some(index));
+                let _ = cap::<sel4::cap_type::Tcb>(p.tcb)
+                    .tcb_set_priority(TCB.cap(), prio as sel4::Word);
+                Response::ok(prio as u64)
+            }
             abi::init::SCRATCH => match self.scratch(index, req.offset as usize) {
                 Ok(()) => Response::ok(0),
                 Err(e) => Response::err(e.status()),
@@ -2429,10 +2504,14 @@ impl Processes {
             }
             abi::init::PS => Response::ok(self.ps(index)),
             abi::init::MEMINFO => {
-                let free = res::with(|r| r.ram_free());
+                let (free, reserved, slots) =
+                    res::with(|r| (r.ram_free(), r.reserved_ram(), r.slots_free()));
                 let info = abi::MemInfo {
                     total: self.total_ram,
                     free,
+                    programs_free: free.saturating_sub(reserved),
+                    slots_free: slots as u64,
+                    small_fallbacks: SMALL_FALLBACKS.load(core::sync::atomic::Ordering::Relaxed),
                 };
                 // SAFETY: the caller's session page, mapped in init at spawn; MemInfo is plain data.
                 unsafe { session(index).cast::<abi::MemInfo>().write_unaligned(info) };
@@ -2541,7 +2620,9 @@ impl Processes {
                 // Children run as their parent; a root process may choose another user.
                 let pick = |asked: u32, own: u32| if asked == u32::MAX { own } else { asked };
                 let ids = (pick(h.uid, p.uid), pick(h.gid, p.gid), p.uid);
-                if p.uid != 0 && (ids.0 != p.uid || ids.1 != p.gid || h.session != 0) {
+                if p.uid != 0
+                    && (ids.0 != p.uid || ids.1 != p.gid || h.session != 0 || h.daemon != 0)
+                {
                     self.free_exec(index);
                     return Some(Response::err(Status::NotPermitted));
                 }
@@ -2567,7 +2648,11 @@ impl Processes {
                             ids,
                             PROCESS_LIMIT,
                             (h.tty != u32::MAX).then_some(h.tty.min(255) as u8),
-                            h.session != 0,
+                            if h.session != 0 {
+                                ipc::BADGE_SESSION
+                            } else {
+                                0
+                            } | if h.daemon != 0 { ipc::BADGE_DAEMON } else { 0 },
                         );
                         unmap_exec(copies);
                         r
@@ -2886,9 +2971,6 @@ impl Processes {
         }
         let bits = len.next_power_of_two().trailing_zeros() as usize;
         res::with(|r| -> Result<u64, SpawnError> {
-            if r.ram_free() < SYSTEM_RESERVE + (1 << bits) {
-                return Err(ResError::OutOfMemory.into());
-            }
             let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
             for k in 0..len / PAGE {
                 let frame = r.alloc_copy(owner)?;
@@ -2929,9 +3011,6 @@ impl Processes {
         // No heap use inside res::with: room for the untyped and every page.
         let mut slots = Vec::with_capacity(1 + len.div_ceil(LARGE));
         let result = res::with(|r| -> Result<u64, SpawnError> {
-            if r.ram_free() < SYSTEM_RESERVE + (1 << bits) {
-                return Err(ResError::OutOfMemory.into());
-            }
             let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
             slots.push(ut);
             for k in 0..len.div_ceil(LARGE) {
@@ -3049,8 +3128,24 @@ impl Processes {
         self.free_exec(index);
         let p = self.procs[index].as_ref().unwrap();
         let (owner, vspace) = (owner_of(index), p.vspace);
-        let mut frames = Vec::new();
+        let (mut frames, mut piece) = (Vec::new(), None);
         let mapped = res::with(|r| -> Result<(), SpawnError> {
+            let pages = len.div_ceil(PAGE);
+            if pages >= ONE_PIECE_PAGES {
+                frames = frames_in_one_piece(r, owner, pages)?;
+                piece = Some(frames.remove(0));
+                for (k, &frame) in frames.iter().enumerate() {
+                    vspace::map(
+                        r,
+                        owner,
+                        cap(vspace),
+                        frame,
+                        abi::EXEC + k * PAGE,
+                        Rights::RW,
+                    )?;
+                }
+                return Ok(());
+            }
             for off in (0..len).step_by(PAGE) {
                 frames.push(map_new(
                     r,
@@ -3064,6 +3159,7 @@ impl Processes {
             Ok(())
         });
         self.procs[index].as_mut().unwrap().exec_frames = frames;
+        self.procs[index].as_mut().unwrap().exec_piece = piece;
         if mapped.is_err() {
             self.free_exec(index);
         }
@@ -3109,7 +3205,9 @@ impl Processes {
     fn free_exec(&mut self, index: usize) {
         if let Some(p) = self.procs[index].as_mut() {
             let frames = core::mem::take(&mut p.exec_frames);
-            res::with(|r| frames.iter().try_for_each(|&f| r.free(f))).expect("free EXEC buffer");
+            let piece = p.exec_piece.take();
+            res::with(|r| frames.iter().chain(&piece).try_for_each(|&f| r.free(f)))
+                .expect("free EXEC buffer");
         }
     }
 
@@ -3193,14 +3291,17 @@ impl Processes {
     }
 
     /// Maps `bytes` (rounded up to pages) of fresh RAM at the heap top; 0 if out of memory.
+    /// A 2 MiB piece with no free 2 MiB block left (fragmentation) gets 4 KiB pages instead,
+    /// counted in `SMALL_FALLBACKS`.
     fn grow(&mut self, index: usize, bytes: usize) -> usize {
         let owner = owner_of(index);
         let Some(p) = self.procs[index].as_mut() else {
             return 0;
         };
         let len = bytes.div_ceil(PAGE) * PAGE;
-        // A large request starts at the next 2 MiB boundary (dlmalloc takes separate pieces),
-        // so it is nearly all large pages.
+        // A large request starts at the next 2 MiB boundary, so it is nearly all large pages;
+        // libos asks for amounts that end on one, so the heap stays contiguous past its first
+        // 2 MiB (heap.rs).
         let start = if len >= LARGE {
             p.brk.next_multiple_of(LARGE)
         } else {
@@ -3213,33 +3314,69 @@ impl Processes {
         let end = start + len;
         let mut frames = Vec::new();
         let mut page = start;
+        // Up to here, small pages only: a 2 MiB piece that once held small pages keeps their page
+        // table after a SHRINK, and a large page cannot go there (DeleteFirst).
+        let mut small_until = 0;
+        let mut fell_back = 0;
         while page < end {
             // Whole 2 MiB pieces of the request get one large page each: one CSlot of init's
             // fixed CNode instead of 512 (an 8 MiB Argon2 heap took 2,048).
-            let large = page % LARGE == 0 && end - page >= LARGE;
+            let large = page % LARGE == 0 && end - page >= LARGE && page >= small_until;
             match res::with(|r| map_new(r, owner, vspace, page, Rights::RW, large)) {
-                Ok(frame) => frames.push(frame),
+                Ok(frame) => frames.push((page, frame)),
+                Err(ResError::Kernel(e)) if large && e == sel4::Error::DeleteFirst as u32 => {
+                    small_until = page + LARGE;
+                    continue;
+                }
+                Err(ResError::OutOfMemory) if large => {
+                    // The small pages are refused too if RAM itself is short: all or nothing.
+                    fell_back += 1;
+                    small_until = page + LARGE;
+                    continue;
+                }
                 Err(_) => {
                     // All or nothing: give back what this request already got.
-                    res::with(|r| frames.iter().try_for_each(|&f| r.free(f))).expect("free");
+                    res::with(|r| frames.iter().try_for_each(|&(_, f)| r.free(f))).expect("free");
                     return 0;
                 }
             }
             page += if large { LARGE } else { PAGE };
         }
         p.brk = end;
+        p.heap.extend(frames);
+        SMALL_FALLBACKS.fetch_add(fell_back, core::sync::atomic::Ordering::Relaxed);
         start
+    }
+
+    /// `SHRINK`: the heap of process `index` ends at `end` now; its frames above go back to the
+    /// pool (deleting a frame's cap unmaps it). `end`: on a 2 MiB boundary, past the first
+    /// 2 MiB, not above the heap's top.
+    fn shrink(&mut self, index: usize, end: usize) -> Result<(), Status> {
+        let p = self.procs[index].as_mut().ok_or(Status::BadRequest)?;
+        if !end.is_multiple_of(LARGE) || end < abi::HEAP_BASE + LARGE || end > p.brk {
+            return Err(Status::BadRequest);
+        }
+        let mut gone = Vec::new();
+        p.heap.retain(|&(at, f)| {
+            let keep = at < end;
+            if !keep {
+                gone.push(f);
+            }
+            keep
+        });
+        p.brk = end;
+        res::with(|r| gone.iter().try_for_each(|&f| r.free(f))).expect("free heap frames");
+        Ok(())
     }
 }
 
-/// `net`'s arguments. Headless: 20 TCP connections at once instead of 52, a 1 MiB
-/// DMA region.
+/// Heap pieces mapped with 4 KiB pages for want of a free 2 MiB block (`grow`, `MEMINFO`).
+static SMALL_FALLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `net`'s arguments. Headless builds have the desktop's 52 TCP buffers too since with
+/// 20, a program's half was 10 connections, too few for a web server.
 fn net_args() -> Vec<&'static str> {
-    let mut args = alloc::vec!["net"];
-    if cfg!(feature = "headless") {
-        args.push("tcp_buffers=20");
-    }
-    args
+    alloc::vec!["net"]
 }
 
 /// Whether `image` is the `/bin/login` built with this system: same length, same SHA-256
@@ -3523,14 +3660,11 @@ fn map_new(
     rights: Rights,
     large: bool,
 ) -> Result<Slot, ResError> {
-    let (size, kind) = if large {
-        (LARGE, FrameObjectType::LargePage)
+    let kind = if large {
+        FrameObjectType::LargePage
     } else {
-        (PAGE, FrameObjectType::GRANULE)
+        FrameObjectType::GRANULE
     };
-    if r.ram_free() < SYSTEM_RESERVE + size as u64 {
-        return Err(ResError::OutOfMemory);
-    }
     let frame = r.alloc(owner, kind.blueprint())?;
     vspace::map(r, owner, vspace, frame, vaddr, rights).inspect_err(|_| {
         let _ = r.free(frame);
@@ -3541,6 +3675,47 @@ fn map_new(
 /// Runs `fill` on a frame through a temporary mapping in `init`, then unmaps it. A frame that
 /// will be executed is made visible to instruction fetches: aarch64 caches are not coherent
 /// between data and instructions (Apple cores happen to keep them so; other cores do not).
+/// Images and buffers at least this many pages come in one untyped piece (`frames_in_one_piece`).
+const ONE_PIECE_PAGES: usize = 128;
+
+/// `pages` small frames of `owner` cut from one untyped piece (the next power of
+/// two), each frame in a copy slot: one of init's CSlots a page instead of two or three (each
+/// object in its own piece, with the halves split on the way). `/bin/wasm`'s 223-page image cost
+/// about 800 CSlots a module; ten modules did not fit. The piece is the first slot returned;
+/// freeing all of them, in any order, gives everything back (as `dma_alloc`'s pages).
+fn frames_in_one_piece(
+    r: &mut Allocator<Sel4>,
+    owner: Owner,
+    pages: usize,
+) -> Result<Vec<Slot>, ResError> {
+    let bits = (pages * PAGE).next_power_of_two().trailing_zeros() as usize;
+    let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
+    let mut slots = Vec::with_capacity(pages + 1);
+    slots.push(ut);
+    for _ in 0..pages {
+        let made = r.alloc_copy(owner).and_then(|frame| {
+            slots.push(frame);
+            cap::<sel4::cap_type::Untyped>(ut)
+                .untyped_retype(
+                    &FrameObjectType::GRANULE.blueprint(),
+                    &sel4::init_thread::slot::CNODE
+                        .cap()
+                        .absolute_cptr_for_self(),
+                    frame as usize,
+                    1,
+                )
+                .map_err(|e| ResError::Kernel(e as u32))
+        });
+        if let Err(e) = made {
+            for &s in slots.iter().rev() {
+                let _ = r.free(s);
+            }
+            return Err(e);
+        }
+    }
+    Ok(slots)
+}
+
 fn fill_frame(
     r: &mut Allocator<Sel4>,
     frame: Slot,
@@ -3623,8 +3798,17 @@ fn build(
                 e => kernel(e),
             })?;
 
-        for &(page, flags) in &pages {
-            let frame = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
+        // A large image (`/bin/wasm`): its frames from one piece.
+        let one_piece = if pages.len() >= ONE_PIECE_PAGES {
+            frames_in_one_piece(r, owner, pages.len())?
+        } else {
+            Vec::new()
+        };
+        for (i, &(page, flags)) in pages.iter().enumerate() {
+            let frame = match one_piece.get(i + 1) {
+                Some(&f) => f,
+                None => r.alloc(owner, FrameObjectType::GRANULE.blueprint())?,
+            };
             fill_frame(r, frame, flags & elf::PF_X != 0, |dst| {
                 for s in &segments {
                     // The part of this segment's file data that falls into this page.

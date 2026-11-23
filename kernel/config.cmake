@@ -19,7 +19,9 @@ set(KernelFastpath ON CACHE BOOL "")
 # keeps round-robin at 10 ms as before; one-shot timers (patch 5) fire on ticks, so 10 ms steps.
 set(KernelTimerTickMS 10 CACHE STRING "")
 set(KernelTimeSlice 1 CACHE STRING "")
-set(KernelRootCNodeSizeBits 14 CACHE STRING "")
+# ADR-39: 32,768 slots for init (every frame a program maps takes one; ten
+# WebAssembly modules filled 16,384). init's Meta stays 512 KiB at 16 bytes a slot.
+set(KernelRootCNodeSizeBits 15 CACHE STRING "")
 # User-mode reads of CNTVCT_EL0 for `now()` and boot timing (bench).
 set(KernelArmExportVCNTUser ON CACHE BOOL "")
 # Boot image: seL4_tools elfloader. ELF for QEMU `-kernel`; xtask switches to EFI for VirtualBox.

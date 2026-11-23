@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod fs;
 pub mod gfx;
 mod heap;
+pub use heap::prefer_large_pages;
 pub mod net;
 pub mod poll;
 mod process;
@@ -212,6 +213,16 @@ pub fn grow(bytes: usize) -> Result<*mut u8> {
     init()
         .control(abi::init::GROW, bytes as u64)
         .map(|a| a as *mut u8)
+}
+
+/// Gives the heap above `end` back to `init` (`heap.rs`).
+pub(crate) fn shrink(end: usize) -> Result<()> {
+    init().control(abi::init::SHRINK, end as u64).map(drop)
+}
+
+/// Runs this process `steps` below its priority from now on; never back up.
+pub fn nice(steps: u8) -> Result<()> {
+    init().control(abi::init::NICE, steps as u64).map(drop)
 }
 
 /// Memory needed only for a moment: fresh zeroed pages at `abi::SCRATCH`, given

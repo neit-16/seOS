@@ -34,6 +34,12 @@ const EINVAL: i32 = 28;
 const ENOSYS: i32 = 52;
 /// The exit code of a module that trapped (as an abort would).
 const TRAPPED: i64 = 134;
+/// The exit code of a module stopped by its CPU limit (as Unix's SIGXCPU would).
+const OUT_OF_FUEL: i64 = 152;
+/// Instructions a module may run without input or output, in millions, unless its manifest or
+/// `--fuel` says otherwise: about 30 s of computing on the reference machine
+/// (measured: 3,000 million in 1.0 s, Apple M1 under QEMU with HVF).
+const FUEL_DEFAULT_MILLIONS: u64 = 100_000;
 /// The WASI calls defined here (`define_wasi`; files in `files::NAMES`); the module's others
 /// answer ENOSYS.
 const OFFERED: &[&str] = &[
@@ -45,19 +51,28 @@ const OFFERED: &[&str] = &[
     "random_get",
     "proc_exit",
 ];
-/// A module's linear memory may grow to this much unless its manifest says less (earlier
-/// brings real limits).
-const MEMORY_MAX_MIB: u32 = sandbox::MEMORY_MAX_MIB;
-const USAGE: &str = "usage: run [--dir path[:as]]... [--env NAME[=value]]... [--net 'listen tcp PORT' | 'connect tcp HOST:PORT']... <module.wasm> [args]";
+/// A module's linear memory may grow to this much unless its manifest or `--memory` says
+/// otherwise (ADR-39).
+const MEMORY_DEFAULT_MIB: u32 = sandbox::MEMORY_DEFAULT_MIB;
+const USAGE: &str = "usage: run [--dir path[:as]]... [--env NAME[=value]]... [--net 'listen tcp PORT' | 'connect tcp HOST:PORT']... [--memory MiB] [--fuel millions] <module.wasm> [args]";
 
 struct Wasi {
+    /// Fuel for each burst: refilled on every input or output (`refuel`).
+    fuel: u64,
     args: Vec<String>,
     env: Vec<String>,
     limits: StoreLimits,
     files: files::Files,
 }
 
+/// Steps below the other programs (priority 60) a module runs, so that one that loops cannot
+/// take the CPU from `sshd`, the shell or other programs.
+const NICE: u8 = 10;
+
 fn main(args: libos::Args) -> i64 {
+    // The interpreter and a module take more than 2 MiB: large pages save init's CSlots.
+    libos::prefer_large_pages();
+    let _ = libos::nice(NICE);
     let argv: Vec<&str> = args.iter().collect();
     if argv.get(1) == Some(&"--fuzz") {
         let num = |i: usize, d: u64| argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -79,6 +94,22 @@ fn main(args: libos::Args) -> i64 {
                 }
             },
             "--env" => cli.env.push(String::from(value)),
+            "--memory" => match value.parse() {
+                Ok(mib) if (1..=sandbox::MEMORY_MAX_MIB).contains(&mib) => {
+                    cli.memory_mib = Some(mib)
+                }
+                _ => {
+                    eprintln!("run: --memory is 1..{} (MiB)", sandbox::MEMORY_MAX_MIB);
+                    return 2;
+                }
+            },
+            "--fuel" => match value.parse() {
+                Ok(n) => cli.fuel_millions = Some(n),
+                Err(_) => {
+                    eprintln!("run: --fuel is a number of millions of instructions (0: no limit)");
+                    return 2;
+                }
+            },
             "--net" => match sandbox::net_rule(value) {
                 Ok(r) => cli.net.push(r),
                 Err(e) => {
@@ -110,7 +141,7 @@ fn main(args: libos::Args) -> i64 {
     let grants = match manifest {
         Ok(Some(_)) if given => {
             eprintln!(
-                "run: {path}: its manifest decides what it is given (no --dir, --env or --net)"
+                "run: {path}: its manifest decides what it is given (no --dir, --env, --net, --memory or --fuel)"
             );
             return 2;
         }
@@ -136,9 +167,26 @@ fn main(args: libos::Args) -> i64 {
             })
             .collect()
     };
-    let mib = grants.memory_mib.unwrap_or(MEMORY_MAX_MIB);
+    let mib = grants.memory_mib.unwrap_or(MEMORY_DEFAULT_MIB);
+    // Memory asked for by name is taken now (it stays in this process's heap for the module):
+    // a module that cannot have it does not start, rather than fail later.
+    if grants.memory_mib.is_some() {
+        let mut room: Vec<u8> = Vec::new();
+        if room.try_reserve_exact((mib as usize) << 20).is_err() {
+            let free = libos::sys::meminfo().map_or(0, |m| m.free >> 20);
+            eprintln!(
+                "run: {path}: wants {mib} MiB of memory; not that much is free for it ({free} MiB free in all)"
+            );
+            return 1;
+        }
+    }
+    let fuel = match grants.fuel_millions.unwrap_or(FUEL_DEFAULT_MILLIONS) {
+        0 => u64::MAX,
+        m => m.saturating_mul(1_000_000),
+    };
     let files = files::Files::new(grants);
     let state = Wasi {
+        fuel,
         // The module's own argv: its path first, as a command's name.
         args: argv[i..].iter().map(|&a| String::from(a)).collect(),
         env,
@@ -149,6 +197,13 @@ fn main(args: libos::Args) -> i64 {
     };
     match run(&bytes, state) {
         Ok(code) => code,
+        Err(e) if e.contains("fuel") => {
+            eprintln!(
+                "run: {path}: stopped: {} million instructions without input or output (its CPU limit: fuel_millions, --fuel)",
+                fuel / 1_000_000
+            );
+            OUT_OF_FUEL
+        }
         Err(e) => {
             eprintln!("run: {path}: {e}");
             if e.starts_with("trap") { TRAPPED } else { 1 }
@@ -178,8 +233,10 @@ fn run(bytes: &[u8], state: Wasi) -> Result<i64, String> {
     check_counts(bytes)?;
     let module = Module::new(&engine, bytes)
         .map_err(|e| alloc::format!("bad module: {}", alloc::format!("{e}").replace('\n', " ")))?;
+    let fuel = state.fuel;
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
+    store.set_fuel(fuel).map_err(|e| alloc::format!("{e}"))?;
     let mut linker = Linker::<Wasi>::new(&engine);
     define_wasi(&mut linker).map_err(|e| alloc::format!("{e}"))?;
     files::define(&mut linker).map_err(|e| alloc::format!("{e}"))?;
@@ -321,12 +378,21 @@ fn check_counts(bytes: &[u8]) -> Result<(), String> {
 fn engine() -> Engine {
     let mut config = Config::default();
     config.enforced_limits(EnforcedLimits::strict());
+    // the CPU limit (`refuel`).
+    config.consume_fuel(true);
     Engine::new(&config)
 }
 
 /// `proc_exit`'s code, if that is how the module ended.
 fn ended(e: &wasmi::Error) -> Option<i32> {
     e.i32_exit_status()
+}
+
+/// A new burst: the module did input or output, so its CPU limit starts again. A module that
+/// loops without any (or calling only clocks and the like) runs out.
+pub(crate) fn refuel(c: &mut Caller<'_, Wasi>) {
+    let fuel = c.data().fuel;
+    let _ = c.set_fuel(fuel);
 }
 
 fn memory(caller: &Caller<'_, Wasi>) -> Option<Memory> {

@@ -2,3 +2,9 @@
 name = "resource"
 version = "0.2.0"
 edition = "2024"
+
+[dependencies]
+ipc.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
