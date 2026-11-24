@@ -1,0 +1,8 @@
+[package]
+name = "aotfile"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true

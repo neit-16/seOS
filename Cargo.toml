@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cpubench", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "apps/wasm", "xtask"]
+members = ["crates/abi", "crates/aotfile", "crates/cpubench", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "apps/wasm", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
-default-members = ["crates/abi", "crates/cpubench", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
+default-members = ["crates/abi", "crates/aotfile", "crates/cpubench", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
 [workspace.dependencies]
 sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
@@ -35,6 +35,9 @@ sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # `simd`; `unstable`: handlers dispatched by `become` (guaranteed tail calls; nightly).
 wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd", "unstable"] }
 ed25519-dalek = { version = "3.0", default-features = false }
+# ADR-42: the second WebAssembly engine. `/bin/aot` takes `runtime` (no std, modules
+# compiled ahead of time); `xtask` takes `cranelift` to compile them. One lock file: one version.
+wasmtime = { version = "=51.0.0", default-features = false }
 getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
 # Our own crates (not counted as dependencies).
@@ -64,6 +67,7 @@ font = { path = "crates/font" }
 term = { path = "crates/term" }
 widgets = { path = "crates/widgets" }
 cpubench = { path = "crates/cpubench" }
+aotfile = { path = "crates/aotfile" }
 
 [profile.dev]
 panic = "abort"
