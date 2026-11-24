@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "apps/wasm", "xtask"]
+members = ["crates/abi", "crates/cpubench", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcd", "apps/sshd", "apps/wasm", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
-default-members = ["crates/abi", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
+default-members = ["crates/abi", "crates/cpubench", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
 [workspace.dependencies]
 sel4 = { git = "https://github.com/seL4/rust-sel4", tag = "v6.0.0" }
@@ -63,6 +63,7 @@ accounts = { path = "crates/accounts" }
 font = { path = "crates/font" }
 term = { path = "crates/term" }
 widgets = { path = "crates/widgets" }
+cpubench = { path = "crates/cpubench" }
 
 [profile.dev]
 panic = "abort"
@@ -73,6 +74,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# the CPU benchmarks run at full optimisation, natively as in tests/wasm.
+[profile.release.package.cpubench]
+opt-level = 3
 
 # seOS patches to dependencies, each recorded in docs/deps.md and offered upstream.
 [patch.crates-io]

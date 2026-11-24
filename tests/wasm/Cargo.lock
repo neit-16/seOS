@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "cpubench"
+version = "0.2.0"
+
+[[package]]
 name = "wasm-tests"
 version = "0.2.0"
+dependencies = [
+ "cpubench",
+]

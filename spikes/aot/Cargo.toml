@@ -1,0 +1,20 @@
+# earlier spike: Wasmtime without std on seOS, running code compiled on the host.
+# Its own workspace: not part of seOS, not counted in the dependency budget.
+[workspace]
+
+[package]
+name = "aot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libos = { path = "../../crates/libos" }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["runtime"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

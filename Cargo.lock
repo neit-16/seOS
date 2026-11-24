@@ -97,6 +97,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "bench"
 version = "0.2.0"
 dependencies = [
+ "cpubench",
  "ipc",
  "libos",
 ]
@@ -260,6 +261,10 @@ dependencies = [
  "firewall",
  "libos",
 ]
+
+[[package]]
+name = "cpubench"
+version = "0.2.0"
 
 [[package]]
 name = "cpubits"

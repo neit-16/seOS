@@ -26,6 +26,7 @@ fn main(args: libos::Args) -> i64 {
         "nettest" => nettest(),
         "ptytest" => ptytest(),
         "fsbench" => fsbench(),
+        "cpubench" => cpubench(args.get(1).unwrap_or("")),
         "fscrash" => {
             // Test builds only: fs panics on purpose; init starts it again.
             let fs = libos::Handle::from_slot(abi::CAP_FS);
@@ -51,6 +52,18 @@ fn main(args: libos::Args) -> i64 {
             eprintln!("bench: unknown program {name}");
             127
         }
+    }
+}
+
+/// CPU benchmarks: `crates/cpubench` as native code. `cpu.wasm` (tests/wasm) is the
+/// same source as a WebAssembly module; `cargo xtask bench` runs both and records the ratio.
+fn cpubench(only: &str) -> i64 {
+    let now = || libos::now().as_micros() as u64;
+    if cpubench::run("native", only, now, |a| libos::print!("{a}")) {
+        0
+    } else {
+        eprintln!("cpubench: no kernel {only}");
+        2
     }
 }
 

@@ -7,8 +7,16 @@ name = "wasm-tests"
 version = "0.2.0"
 edition = "2024"
 
+[dependencies]
+# the CPU benchmarks, the same source as the native `cpubench`.
+cpubench = { path = "../../crates/cpubench" }
+
 [profile.release]
 opt-level = "z"
 lto = true
 panic = "abort"
 strip = true
+
+# As in seOS's workspace: the benchmarks at full optimisation.
+[profile.release.package.cpubench]
+opt-level = 3

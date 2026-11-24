@@ -30,6 +30,7 @@ fn disk_sectors() -> u64 {
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+mod aot;
 mod wasi;
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -207,6 +208,7 @@ impl Platform {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Step<'a> {
     Expect(&'a str),
     Send(&'a str),
@@ -300,6 +302,8 @@ fn main() {
             None => Err("usage: cargo xtask wasi-vendor <wasi-testsuite clone, branch prod/testsuite-base>".into()),
         },
         Some("wasi-test") => wasi::quick(),
+        // the Wasmtime spike, against native code and wasmi.
+        Some("aot-spike") => aot::spike(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(5)),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
         _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--headless] [--disk-mib N]".into()),
     });
@@ -4894,6 +4898,8 @@ fn bench(runs: usize, save: bool) -> Result {
     }
     let loader = build(Platform::Qemu, true, true)?;
     tls_server()?;
+    // the CPU benchmarks on wasmi add about a minute to each boot.
+    SESSION_SECS.store(300, Ordering::Relaxed);
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
     for i in 1..=runs {
         disk_image(&qemu_disk(), None)?;
@@ -4932,6 +4938,13 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("time run /usr/share/wasm/hello.wasm\r"),
                 Step::Expect("real "),
                 Step::Expect("> "),
+                // the CPU benchmarks, native then as a module (same source).
+                Step::Send("cpubench\r"),
+                Step::Expect("CPU native coremark "),
+                Step::Expect("> "),
+                Step::Send("run --memory 32 /usr/share/wasm/cpu.wasm\r"),
+                Step::Expect("CPU wasmi coremark "),
+                Step::Expect("> "),
                 // the WebAssembly web server, 8 MB over the loopback (into /root/b: /tmp
                 // holds 2 MiB).
                 Step::Send("run /usr/share/wasm/examples/web.wasm &\r"),
@@ -4964,6 +4977,7 @@ fn bench(runs: usize, save: bool) -> Result {
         )?;
         let mut m = metrics(&out);
         m.extend(fetch_metrics(&out));
+        m.extend(cpu_metrics(&out)?);
         let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
         if let (Some(prompt), Some(tests)) = (get("prompt_us"), get("selftest_us")) {
             m.push(("boot_to_prompt_us".into(), prompt.saturating_sub(tests)));
@@ -5053,6 +5067,59 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
         }
     }
     m
+}
+
+/// `CPU <engine> <kernel> us=<µs> sum=<checksum>` lines (crates/cpubench)
+/// as `cpu_<kernel>_<engine>_us`, and each engine's time against native code as
+/// `<engine>_cpu_ratio_<kernel>_pct` (`wasm_` for wasmi: 1250 = 12.5 times slower). Every engine
+/// must give native code's checksum: anything else is a miscompiled kernel.
+fn cpu_metrics(out: &str) -> Result<Vec<(String, u64)>> {
+    let mut runs: Vec<(String, String, u64, String)> = Vec::new();
+    for l in out.lines() {
+        let mut w = l.trim().split(' ');
+        if w.next() != Some("CPU") {
+            continue;
+        }
+        let (Some(engine), Some(kernel), Some(us), Some(sum)) =
+            (w.next(), w.next(), w.next(), w.next())
+        else {
+            continue;
+        };
+        let (Some(us), Some(sum)) = (
+            us.strip_prefix("us=").and_then(|v| v.parse().ok()),
+            sum.strip_prefix("sum="),
+        ) else {
+            continue;
+        };
+        runs.push((
+            engine.replace('-', "_"),
+            kernel.to_string(),
+            us,
+            sum.to_string(),
+        ));
+    }
+    let mut m = Vec::new();
+    for (engine, kernel, us, sum) in &runs {
+        m.push((format!("cpu_{kernel}_{engine}_us"), *us));
+        if engine == "native" {
+            continue;
+        }
+        let Some((_, _, native, want)) = runs.iter().find(|r| r.0 == "native" && r.1 == *kernel)
+        else {
+            continue;
+        };
+        if sum != want {
+            return Err(format!(
+                "cpu: {kernel} on {engine} gave checksum {sum}, native code {want}"
+            ));
+        }
+        let prefix = if engine == "wasmi" { "wasm" } else { engine };
+        m.push((
+            format!("{prefix}_cpu_ratio_{kernel}_pct"),
+            us * 100 / (*native).max(1),
+        ));
+    }
+    Ok(m)
 }
 
 /// CRC-32 (IEEE), as GPT requires.
@@ -5312,6 +5379,7 @@ const DESK_COMMANDS: &[&str] = &[
 /// Measurement commands installed as `#!/bin/bench` stubs.
 const BENCH_COMMANDS: &[&str] = &[
     "fsbench",
+    "cpubench",
     "grab",
     "shrink",
     "membench",
@@ -5348,6 +5416,10 @@ fn install_programs(tree: &Path) -> Result {
     copy("httpd", "bin/httpd")?;
     copy("sshd", "bin/sshd")?;
     copy("wasm", "bin/wasm")?;
+    // the Wasmtime spike's program, only while `aot-spike` runs.
+    if let Some(elf) = aot::ELF.get() {
+        fs::copy(elf, tree.join("bin/aot")).map_err(|e| format!("{}: {e}", elf.display()))?;
+    }
     // test modules for `run` (tests/wasm, Rust for wasm32-wasip1) in /usr/share/wasm.
     sh(cargo()
         .args([
@@ -5363,6 +5435,7 @@ fn install_programs(tree: &Path) -> Result {
     fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
     for m in [
         "hello", "trap", "probe", "files", "escape", "beat", "netprobe", "crash", "tick", "simd",
+        "cpu",
     ] {
         let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
         fs::copy(&built, modules.join(format!("{m}.wasm")))
@@ -6395,6 +6468,19 @@ fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_cpu_lines() {
+        let out = "/root> cpubench\r\nCPU native lz us=200 sum=00ff\r\n\
+                   CPU wasmi lz us=2500 sum=00ff\r\nCPU aot-fuel lz us=300 sum=00ff\r\n";
+        let m = cpu_metrics(out).unwrap();
+        let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
+        assert_eq!(get("cpu_lz_native_us"), Some(200));
+        assert_eq!(get("wasm_cpu_ratio_lz_pct"), Some(1250));
+        assert_eq!(get("aot_fuel_cpu_ratio_lz_pct"), Some(150));
+        // A different checksum is a miscompiled kernel.
+        assert!(cpu_metrics("CPU native lz us=1 sum=01\nCPU wasmi lz us=2 sum=02\n").is_err());
+    }
 
     #[test]
     fn compares_screens() {
