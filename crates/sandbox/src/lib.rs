@@ -35,6 +35,73 @@ pub fn join(base: &[String], path: &str) -> Result<Vec<String>, Denied> {
     Ok(out)
 }
 
+/// Why a path could not be followed through its symbolic links (ADR-41).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Follow<E> {
+    /// It would leave the directory it starts from: `..` past it, an absolute path or link
+    /// target, a NUL byte.
+    Denied,
+    /// More than `MAX_LINKS` links on the way: a loop, most likely.
+    Loop,
+    /// What `read_link` answered.
+    Io(E),
+}
+
+/// Links followed for one path at most, as Linux's `MAXSYMLINKS`.
+pub const MAX_LINKS: usize = 40;
+
+/// `path` below `base`, as `join` takes it, with the symbolic links on the way followed (ADR-41:
+/// `fs` follows none; `/bin/wasm` follows them here, inside what a module holds).
+/// `read_link(components)` gives the target of the link those components (below the given
+/// directory's root) name, `None` if they name none. A target is taken from the link's
+/// directory; like a `..`, it never leads above `base`, and an absolute one is refused. The
+/// last name is followed only with `follow_last`; trailing `/` and `.` do not count as names.
+pub fn follow<E>(
+    base: &[String],
+    path: &str,
+    follow_last: bool,
+    mut read_link: impl FnMut(&[String]) -> Result<Option<String>, E>,
+) -> Result<Vec<String>, Follow<E>> {
+    if path.starts_with('/') || path.contains('\0') {
+        return Err(Follow::Denied);
+    }
+    let named = |p: &String| !matches!(p.as_str(), "" | ".");
+    let mut out: Vec<String> = base.to_vec();
+    // What is left to walk, the next name last.
+    let mut todo: Vec<String> = path.split('/').rev().map(String::from).collect();
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.as_str() {
+            "" | "." => continue,
+            ".." => {
+                if out.len() == base.len() {
+                    return Err(Follow::Denied);
+                }
+                out.pop();
+                continue;
+            }
+            _ => out.push(part),
+        }
+        if !follow_last && !todo.iter().any(named) {
+            continue;
+        }
+        let Some(target) = read_link(&out).map_err(Follow::Io)? else {
+            continue;
+        };
+        links += 1;
+        if links > MAX_LINKS {
+            return Err(Follow::Loop);
+        }
+        if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+            return Err(Follow::Denied);
+        }
+        // The link's directory, then its target's names before what was left.
+        out.pop();
+        todo.extend(target.split('/').rev().map(String::from));
+    }
+    Ok(out)
+}
+
 /// What a module is given: directories (the system's path, and the path the module sees),
 /// environment variables (`NAME`: copied from the caller's; `NAME=value`: as written) and its
 /// memory limit.
@@ -298,6 +365,146 @@ mod tests {
                     assert_eq!(v.len() as i32, depth);
                 }
                 Err(Denied) => assert!(escapes, "{path:?} refused"),
+            }
+        }
+    }
+
+    /// A file system of links only, for `follow`: path below the root -> target.
+    fn links<'a>(
+        map: &'a [(&'a str, &'a str)],
+    ) -> impl FnMut(&[String]) -> Result<Option<String>, ()> + 'a {
+        move |parts| {
+            let p = parts.join("/");
+            Ok(map
+                .iter()
+                .find(|(k, _)| *k == p)
+                .map(|(_, t)| t.to_string()))
+        }
+    }
+
+    #[test]
+    fn links_are_followed_inside() {
+        let fs = [
+            ("l", "d"),
+            ("sub/up", "../d"),
+            ("sub/self", "."),
+            ("chain", "l/f"),
+            ("dirl", "sub/"),
+        ];
+        let f = |base: &[&str], path: &str, last: bool| follow(&v(base), path, last, links(&fs));
+        // No link: as `join`.
+        assert_eq!(f(&[], "a/./b//c", true), Ok(v(&["a", "b", "c"])));
+        assert_eq!(f(&["a"], "b/../x", true), Ok(v(&["a", "x"])));
+        // `base` is the floor (a directory descriptor's own directory), unlike `join`'s root.
+        assert_eq!(f(&["a"], "../x", true), Err(Follow::Denied));
+        // On the way, and last when asked.
+        assert_eq!(f(&[], "l/f", false), Ok(v(&["d", "f"])));
+        assert_eq!(f(&[], "l", true), Ok(v(&["d"])));
+        assert_eq!(f(&[], "l", false), Ok(v(&["l"])));
+        // Trailing `/` or `.` do not make it a name on the way: the caller decides.
+        assert_eq!(f(&[], "l/", false), Ok(v(&["l"])));
+        assert_eq!(f(&[], "l/.", true), Ok(v(&["d"])));
+        // A target is taken from the link's directory; `..` after a link is the target's.
+        assert_eq!(f(&[], "sub/up/f", true), Ok(v(&["d", "f"])));
+        assert_eq!(f(&[], "sub/self/self/up", true), Ok(v(&["d"])));
+        assert_eq!(f(&[], "l/..", true), Ok(v(&[])));
+        assert_eq!(f(&[], "chain", true), Ok(v(&["d", "f"])));
+        assert_eq!(f(&[], "dirl/up", true), Ok(v(&["d"])));
+    }
+
+    #[test]
+    fn links_never_lead_out() {
+        let fs = [
+            ("out", "/etc"),
+            ("up", "../x"),
+            ("a/up", "../../x"),
+            ("a/side", "../b"),
+            ("loop", "loop"),
+            ("ping", "pong"),
+            ("pong", "ping"),
+            ("a/dot", ".."),
+        ];
+        let f = |base: &[&str], path: &str| follow(&v(base), path, true, links(&fs));
+        assert_eq!(f(&[], "out/users"), Err(Follow::Denied));
+        assert_eq!(f(&[], "out"), Err(Follow::Denied));
+        assert_eq!(f(&[], "up"), Err(Follow::Denied));
+        assert_eq!(f(&[], "a/up"), Err(Follow::Denied));
+        assert_eq!(f(&[], "a/dot/a/dot/up"), Err(Follow::Denied));
+        // Inside the root but above the directory descriptor it starts from: refused, as `..`.
+        assert_eq!(f(&[], "a/side"), Ok(v(&["b"])));
+        assert_eq!(f(&["a"], "side"), Err(Follow::Denied));
+        assert_eq!(f(&["a"], "dot"), Err(Follow::Denied));
+        assert_eq!(f(&[], "loop"), Err(Follow::Loop));
+        assert_eq!(f(&[], "ping/x"), Err(Follow::Loop));
+        assert_eq!(f(&[], "/etc"), Err(Follow::Denied));
+        assert_eq!(f(&[], "a\0b"), Err(Follow::Denied));
+        // Not followed last: the link itself, wherever it points.
+        assert_eq!(follow(&[], "out", false, links(&fs)), Ok(v(&["out"])));
+        // `read_link`'s errors come back as they are.
+        let failing = |_: &[String]| Err::<Option<String>, _>(7);
+        assert_eq!(follow(&[], "a", true, failing), Err(Follow::Io(7)));
+    }
+
+    #[test]
+    fn link_chains_up_to_the_limit() {
+        let names: Vec<String> = (0..=MAX_LINKS + 1)
+            .map(|i| alloc::format!("l{i}"))
+            .collect();
+        let next = |parts: &[String]| -> Result<Option<String>, ()> {
+            let i: usize = parts[0][1..].parse().unwrap();
+            Ok((i < MAX_LINKS + 1).then(|| alloc::format!("l{}", i + 1)))
+        };
+        // From l1, MAX_LINKS links reach the last name; from l0, one more is too many.
+        assert_eq!(
+            follow(&[], &names[1], true, next),
+            Ok(v(&[&names[MAX_LINKS + 1]]))
+        );
+        assert_eq!(follow(&[], &names[0], true, next), Err(Follow::Loop));
+    }
+
+    /// Random links and paths: whatever is followed, the result is names below `base`, and
+    /// it is refused only by the rules (`..` past `base`, absolute target, loop).
+    #[test]
+    fn random_links_never_escape() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let parts = ["..", ".", "a", "b", "", "l", "m"];
+        let path = |next: &mut dyn FnMut() -> u64, n: u64| -> String {
+            let k = next() % n;
+            (0..k)
+                .map(|_| parts[(next() % 7) as usize])
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        for _ in 0..20_000 {
+            // Links named `l` and `m` in any directory, to random targets (some absolute).
+            let (tl, tm) = (path(&mut next, 5), path(&mut next, 5));
+            let tm = if next() % 4 == 0 {
+                alloc::format!("/{tm}")
+            } else {
+                tm
+            };
+            let read = |p: &[String]| -> Result<Option<String>, ()> {
+                Ok(match p.last().map(String::as_str) {
+                    Some("l") => Some(tl.clone()),
+                    Some("m") => Some(tm.clone()),
+                    _ => None,
+                })
+            };
+            let base = v(&["a", "b"][..(next() % 3) as usize]);
+            let p = path(&mut next, 8);
+            match follow(&base, &p, next() % 2 == 0, read) {
+                Ok(out) => {
+                    assert!(out.starts_with(&base), "{p:?} left {base:?}: {out:?}");
+                    assert!(out.iter().all(|c| !matches!(c.as_str(), "" | "." | "..")));
+                }
+                Err(Follow::Denied | Follow::Loop) => {}
+                Err(Follow::Io(())) => unreachable!(),
             }
         }
     }

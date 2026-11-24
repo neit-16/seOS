@@ -40,6 +40,8 @@ fn path_op(code: u64, path: &str) -> Result<()> {
 pub enum Kind {
     File,
     Dir,
+    /// ADR-41: kept and read, never followed by `fs`.
+    Symlink,
     Other,
 }
 
@@ -47,6 +49,7 @@ fn kind(code: u8) -> Kind {
     match code {
         api::KIND_FILE => Kind::File,
         api::KIND_DIR => Kind::Dir,
+        api::KIND_SYMLINK => Kind::Symlink,
         _ => Kind::Other,
     }
 }
@@ -68,6 +71,8 @@ pub struct Metadata {
     /// The file's number, and its file system (1 the disk, 2 `/tmp`).
     pub ino: u64,
     pub dev: u32,
+    /// ADR-41: its names (hard links).
+    pub links: u32,
 }
 
 impl Metadata {
@@ -91,6 +96,7 @@ fn read_stat() -> Metadata {
         atime_ns: st.atime_ns,
         ino: st.ino,
         dev: st.dev,
+        links: st.links,
     }
 }
 
@@ -107,7 +113,7 @@ impl File {
     }
 
     /// Opens with `abi::fs::open` flags (`WRITE`, `CREATE`, `TRUNCATE`, `APPEND`,
-    /// `EXCLUSIVE`; none: read). For servers of other protocols (SFTP).
+    /// `EXCLUSIVE`, `LINK`; none: read). For servers of other protocols (SFTP).
     pub fn open_flags(path: &str, flags: u64) -> Result<File> {
         File::open_with(path, flags)
     }
@@ -297,6 +303,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<()> {
     File::create(path)?.write_all(data)
 }
 
+/// What is at `path`, a symbolic link itself included (`fs` follows none, ADR-41).
 pub fn metadata(path: &str) -> Result<Metadata> {
     path_op(api::STAT_PATH, path)?;
     Ok(read_stat())
@@ -369,6 +376,29 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     server()
         .call(ipc::Op::Control, api::RENAME, 0, len)
         .map(drop)
+}
+
+/// ADR-41: a symbolic link at `path` holding `target` (not followed by `fs`).
+pub fn symlink(target: &str, path: &str) -> Result<()> {
+    let len = put_raw(&alloc::format!("{target}\0{}", crate::absolute(path)))?;
+    server()
+        .call(ipc::Op::Control, api::SYMLINK, 0, len)
+        .map(drop)
+}
+
+/// ADR-41: a second name `to` for the file (or symbolic link) at `from`.
+pub fn hard_link(from: &str, to: &str) -> Result<()> {
+    let (from, to) = (crate::absolute(from), crate::absolute(to));
+    let len = put_raw(&alloc::format!("{from}\0{to}"))?;
+    server().call(ipc::Op::Control, api::LINK, 0, len).map(drop)
+}
+
+/// ADR-41: the target of the symbolic link at `path` (`BadRequest` if it is not one).
+pub fn read_link(path: &str) -> Result<String> {
+    let len = put(path)?;
+    let n = server().call(ipc::Op::Control, api::READLINK, 0, len)? as usize;
+    let bytes = shm().get(..n).ok_or(Error::BadRequest)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| Error::BadRequest)
 }
 
 /// Changes a file's permission bits (its owner or root only).

@@ -377,6 +377,9 @@ pub mod fs {
         pub const APPEND: u64 = 8;
         /// With `CREATE`: fail with `Exists` if the file exists.
         pub const EXCLUSIVE: u64 = 16;
+        /// ADR-41: may open a symbolic link itself (without, one is `Loop`): for its
+        /// metadata and times only; not with `WRITE`.
+        pub const LINK: u64 = 32;
     }
     /// `control` codes (request word 1).
     /// `offset` = new position, `len` = handle.
@@ -414,6 +417,8 @@ pub mod fs {
 
     pub const KIND_FILE: u8 = 1;
     pub const KIND_DIR: u8 = 2;
+    /// ADR-41: a symbolic link. `fs` follows none: a path through one is `Loop`.
+    pub const KIND_SYMLINK: u8 = 3;
     /// Directory records `read` returns: size u64, mtime u32, kind u8, name length u8,
     /// permission bits u16, uid u16, gid u16, inode number u32 (was padding), then
     /// the name; each record padded to 8 bytes.
@@ -431,6 +436,16 @@ pub mod fs {
     /// `len` = handle; `offset` = `open::APPEND` or 0: whether every write goes to
     /// the end of the file.
     pub const SET_APPEND: u64 = 17;
+    /// ADR-41: "target\0path" at (`offset`, `len`): a symbolic link at `path` holding
+    /// `target` (at most `ext2::SYMLINK_MAX` bytes), as making a file there.
+    pub const SYMLINK: u64 = 18;
+    /// ADR-41: "old\0new" at (`offset`, `len`): a hard link `new` to the file (or symbolic
+    /// link) `old`, on the same file system; not a directory. Only the file's owner or root,
+    /// or a user who may read and write a plain file (Linux's `protected_hardlinks`).
+    pub const LINK: u64 = 19;
+    /// ADR-41: path at (`offset`, `len`): the target of that symbolic link at session offset
+    /// 0; reply = its length. `BadRequest` if the path is not one.
+    pub const READLINK: u64 = 20;
 }
 
 /// `stat`/`STAT_PATH`'s answer.
@@ -452,6 +467,8 @@ pub struct FileStat {
     /// the file's number in its file system, and which one (1 the disk, 2 `/tmp`).
     pub ino: u64,
     pub dev: u32,
+    /// ADR-41: its names (hard links); was padding.
+    pub links: u32,
 }
 
 /// `STATFS`'s answer, in bytes.

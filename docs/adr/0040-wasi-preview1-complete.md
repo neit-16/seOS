@@ -13,7 +13,7 @@ After earlier, `run` offered 26 of WASI Preview 1's 46 calls: modules written fo
 - **Descriptors:** stdin, stdout and stderr are entries of the module's table like the others, so they can be closed and renumbered. Each descriptor keeps its flags (`APPEND`, `NONBLOCK`, `SYNC`) and what it was opened for (reading, writing): a write through a descriptor opened for reading fails with `EBADF`. Rights are reported from that (a directory has no `fd_seek` right; stdio has no seek or tell, which is what `isatty` checks).
 - **Rights are not narrowed:** `fd_fdstat_set_rights` answers `ENOTSUP`, as wasmtime does. What a descriptor may do is decided by what it was opened for and by `fs`'s permissions.
 - **`..` may not leave a directory descriptor**, not only the directory given (as cap-std): a descriptor for a subdirectory is a capability for what is below it.
-- **Links:** seOS has none (ADR-37). `path_symlink` and `path_link` answer `ENOTSUP`; `path_readlink` says no file is a link (`EINVAL`). `proc_raise` answers `ENOTSUP` (no signals).
+- **Links:** seOS had none (ADR-37): `path_symlink` and `path_link` answered `ENOTSUP`. ADR-41 adds them, followed inside a directory given only. `proc_raise` answers `ENOTSUP` (no signals).
 - **Waiting:** `poll_oneoff` takes clocks and descriptors: files and stdout are always ready; stdin and sockets are waited on with `libos::poll` until the first clock. Non-blocking sockets (`fd_fdstat_set_flags`, `sock_accept` with `NONBLOCK`) answer `EAGAIN`.
 - **Clocks:** the real-time clock has nanoseconds (the RTC's second plus the counter); `clock_res_get` is the counter's tick (42 ns on QEMU's 24 MHz counter).
 
@@ -24,18 +24,18 @@ After earlier, `run` offered 26 of WASI Preview 1's 46 calls: modules written fo
 
 ### The proof
 - The official `wasi-testsuite` (Preview 1: 72 tests, 46 in Rust, 14 in C, 12 in AssemblyScript) is vendored in `tests/wasi-testsuite` without the modules' custom sections (104 MB down to 4.4 MB), and runs on seOS over SSH in `cargo xtask test` and `cargo xtask wasi-test`, as the official runner runs wasmtime.
-- **Exceptions** (`xtask/src/wasi.rs`, `EXCEPTIONS`; for the maintainer to approve): the 7 tests that need symbolic or hard links (`nofollow_errors`, `path_exists`, `path_link`, `path_symlink_trailing_slashes`, `readlink`, `symlink_create`, `symlink_filestat`). Two tests that mention links pass, as they skip what needs them.
+- **Exceptions** (`xtask/src/wasi.rs`, `EXCEPTIONS`): the 7 tests that needed symbolic or hard links (`nofollow_errors`, `path_exists`, `path_link`, `path_symlink_trailing_slashes`, `readlink`, `symlink_create`, `symlink_filestat`). The maintainer chose to fix them rather than approve them: ADR-41, and the list is empty.
 - Real applications built from their released sources, unchanged (compiler options only), with Q3's tools: SQLite 3.54.1's shell, QuickJS-ng 0.18.0, ripgrep 16.0.0 (`cargo xtask wasi-test`, `test`).
 
 ## Rejected alternatives
-- **Symbolic links in `fs`:** a link is a way out of a directory given (ADR-37); seOS follows none.
+- **Symbolic links in `fs`:** a link is a way out of a directory given (ADR-37). ADR-41 still keeps `fs` from following any; `/bin/wasm` follows them inside a directory given.
 - **Rights narrowed by `fd_fdstat_set_rights`:** Preview 2 drops rights; wasmtime refuses the call. Tests that need it skip it when it answers `ENOTSUP`.
 - **A larger stack for `/bin/wasm`** (`PT_GNU_STACK`, tried): it hid the dispatch's stack growth until a longer run; `become` removes it.
 - **The portable dispatch** (tried): safe on any toolchain, but 3.2 times slower; the soak's endless-loop modules took three times as long.
 - **SQLite's default WASI locks** (`unix-dotfile`): a module killed while writing leaves its lock directory, and its restart is refused "database is locked". Built with `unix-none`: a module owns its directory, and the journal still rolls back (upstream's WASI port weighs the same choice).
 
 ## Consequences
-- Software built for `wasm32-wasip1` runs unchanged unless it needs links, signals, threads or processes.
+- Software built for `wasm32-wasip1` runs unchanged unless it needs signals, threads or processes (links since ADR-41).
 - `explicit_tail_calls` is an incomplete nightly feature: a toolchain update may break it (the build fails then; it cannot silently grow the stack). The portable dispatch is the fallback: one feature in `Cargo.toml`. earlier measures computation against native code (and decides on AOT).
 - SIMD made `/bin/wasm` 380 KB larger (1.3 MB), and a module's start 2.5 ms slower (8.7 to 11.9 ms in `bench`, the image read cold from the disk and copied page by page). Three changes outside `/bin/wasm` brought it to 8.0 ms: an `EXEC` buffer over 1 MiB in 2 MiB pages (`abi::EXEC_LARGE`; 2 ms of mapping), an image's frames made 256 per `untyped_retype` (`resource::alloc_copies`), and `fs`'s read-ahead (the victims chosen in one pass, not one pass per block; the window doubled up to 512 KiB). Every program starts faster for it.
 - CPython 3.14 (10,654 functions) loads, but needs 40 MiB of memory at start: more than a program's quarter of QEMU's 256 MB test machine. On a 1 GB machine it fits.

@@ -94,6 +94,8 @@ pub enum Status {
     // Network.
     TimedOut = 14,
     Refused = 15,
+    /// A symbolic link where a directory or file was wanted: `fs` follows none (ADR-41).
+    Loop = 16,
 }
 
 impl Status {
@@ -114,6 +116,7 @@ impl Status {
             13 => Status::NoSpace,
             14 => Status::TimedOut,
             15 => Status::Refused,
+            16 => Status::Loop,
             _ => Status::BadRequest,
         }
     }
@@ -338,6 +341,7 @@ mod tests {
             Status::NoSpace,
             Status::TimedOut,
             Status::Refused,
+            Status::Loop,
         ] {
             assert_eq!(Status::from_label(s as u64), s);
         }

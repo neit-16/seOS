@@ -1,5 +1,13 @@
 # Changelog
 
+## After links (ADR-41)
+
+- Symbolic and hard links, for WebAssembly modules: `path_symlink`, `path_link`, `path_readlink`, and `LOOKUPFLAGS_SYMLINK_FOLLOW` in `path_open` and the `path_filestat_*` calls. `/bin/wasm` follows links one name at a time inside the directory a path starts from (`sandbox::follow`): a target pointing out, an absolute one or more than 40 links fail.
+- `fs` keeps links on the disk (ext2, as Linux writes them) and in `/tmp`, and follows none, for any program: a path through one fails with the new status `Loop`. New requests `SYMLINK`, `LINK`, `READLINK`, the open flag `LINK`, and the link count in `stat`. A hard link: never a directory, only of the caller's own files or of plain files it may read and write (Linux's `protected_hardlinks`).
+- `wasi-testsuite`: all 72 pass; the 7 exceptions of earlier are gone, and the 9 link tests also run in `/tmp`. `escape.wasm` tries links out of its box.
+- Fixed: `fs` read a symbolic link's inode as file data: a short link's target bytes were taken for block numbers (reading one read other disk blocks; removing one would have freed them).
+- `ls -l` marks links with `l`.
+
 ## all of WASI Preview 1, checked by the official tests
 
 - All 46 calls of WASI Preview 1 (ADR-40): positional reads and writes, `rename`, sizes and times (with nanoseconds), `fsync`, renumbering, append and non-blocking flags, `poll_oneoff` on stdin and sockets, `sched_yield`, `clock_res_get`. Links answer `ENOTSUP` (seOS has none).

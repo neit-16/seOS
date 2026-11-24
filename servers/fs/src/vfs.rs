@@ -51,6 +51,20 @@ pub trait Vfs {
         to_name: &str,
         now: u32,
     ) -> Result<(), Error>;
+    /// ADR-41: symbolic link `name` holding `target`; nothing here follows one.
+    fn symlink(
+        &mut self,
+        dir: u32,
+        name: &str,
+        target: &str,
+        owner: Owner,
+        now: u32,
+    ) -> Result<u32, Error>;
+    /// ADR-41: the target of symbolic link `ino` (`Invalid` if it is not one).
+    fn readlink(&mut self, ino: u32) -> Result<String, Error>;
+    /// ADR-41: another name `name` in `dir` for `ino` (a file or a symbolic link; a directory
+    /// is `IsDir`).
+    fn link(&mut self, dir: u32, name: &str, ino: u32, now: u32) -> Result<(), Error>;
     fn sync(&mut self) -> Result<(), Error>;
     /// Total and free bytes.
     fn statfs(&self) -> (u64, u64);
@@ -122,6 +136,22 @@ impl Vfs for ext2::Ext2<Cache> {
     ) -> Result<(), Error> {
         ext2::Ext2::rename(self, dir, name, to, to_name, now)
     }
+    fn symlink(
+        &mut self,
+        dir: u32,
+        name: &str,
+        target: &str,
+        owner: Owner,
+        now: u32,
+    ) -> Result<u32, Error> {
+        ext2::Ext2::symlink(self, dir, name, target, owner, now)
+    }
+    fn readlink(&mut self, ino: u32) -> Result<String, Error> {
+        ext2::Ext2::readlink(self, ino)
+    }
+    fn link(&mut self, dir: u32, name: &str, ino: u32, now: u32) -> Result<(), Error> {
+        ext2::Ext2::link(self, dir, name, ino, now)
+    }
     fn sync(&mut self) -> Result<(), Error> {
         ext2::Ext2::sync(self)?;
         self.blocks_mut().flush().map_err(|_| Error::Io)
@@ -142,14 +172,19 @@ pub struct RamFs {
 struct Node {
     kind: Kind,
     owner: Owner,
+    /// A directory's parent (its `..`). Files and links have their names in directories only.
     parent: u32,
-    name: String,
+    /// ADR-41: its names in directories (hard links); 0: removed, held open only. A
+    /// directory counts 2.
+    links: u16,
+    /// A file's data, or a symbolic link's target.
     data: Vec<u8>,
     mtime: u32,
     /// nanoseconds of `mtime`, and the access time.
     mtime_ns: u32,
     atime: (u32, u32),
-    children: Vec<u32>,
+    /// A directory's entries: each name and its node (one node may have several names).
+    children: Vec<(String, u32)>,
 }
 
 impl RamFs {
@@ -172,7 +207,7 @@ impl RamFs {
                 perm: 0o1777,
             },
             parent: 1,
-            name: String::new(),
+            links: 2,
             data: Vec::new(),
             mtime: 0,
             mtime_ns: 0,
@@ -202,6 +237,16 @@ impl RamFs {
         Ok(n)
     }
 
+    /// A regular file, for its data (a symbolic link's target is no file data, ADR-41).
+    fn file(&mut self, ino: u32) -> Result<&mut Node, Error> {
+        let n = self.node(ino)?;
+        match n.kind {
+            Kind::File => Ok(n),
+            Kind::Dir => Err(Error::IsDir),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     fn add(
         &mut self,
         dir: u32,
@@ -228,7 +273,7 @@ impl RamFs {
             kind,
             owner,
             parent: dir,
-            name: name.into(),
+            links: if kind == Kind::Dir { 2 } else { 1 },
             data: Vec::new(),
             mtime: now,
             mtime_ns: 0,
@@ -236,25 +281,53 @@ impl RamFs {
             children: Vec::new(),
         });
         let d = self.dir(dir)?;
-        d.children.push(ino);
+        d.children.push((name.into(), ino));
         (d.mtime, d.mtime_ns) = (now, 0);
         Ok(ino)
     }
 
+    /// Takes entry `name` out of `dir` (by name: a node may have two names there); its node.
+    fn take_entry(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
+        let d = self.dir(dir)?;
+        let at = d
+            .children
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or(Error::NotFound)?;
+        let (_, ino) = d.children.remove(at);
+        (d.mtime, d.mtime_ns) = (now, 0);
+        Ok(ino)
+    }
+
+    /// Frees node `ino` and its data.
+    fn free(&mut self, ino: u32) {
+        if let Some(slot) = self.nodes.get_mut(ino as usize)
+            && let Some(n) = slot.take()
+        {
+            self.used -= n.data.capacity();
+        }
+    }
+
     fn remove(&mut self, dir: u32, name: &str, kind: Kind, now: u32) -> Result<(), Error> {
+        if name == "." || name == ".." {
+            return Err(Error::NotEmpty);
+        }
         let ino = self.lookup(dir, name)?;
         let n = self.node(ino)?;
         match (kind, n.kind) {
             (Kind::Dir, Kind::Dir) if !n.children.is_empty() => return Err(Error::NotEmpty),
-            (Kind::Dir, Kind::Dir) | (Kind::File, Kind::File) => {}
+            (Kind::Dir, Kind::Dir) => {}
             (Kind::Dir, _) => return Err(Error::NotDir),
-            _ => return Err(Error::IsDir),
+            (_, Kind::Dir) => return Err(Error::IsDir),
+            // A file or a symbolic link: one name less.
+            _ => {}
         }
-        self.used -= n.data.capacity();
-        self.nodes[ino as usize] = None;
-        let d = self.dir(dir)?;
-        d.children.retain(|&c| c != ino);
-        (d.mtime, d.mtime_ns) = (now, 0);
+        self.take_entry(dir, name, now)?;
+        let n = self.node(ino)?;
+        n.links = n.links.saturating_sub(1);
+        if n.kind == Kind::Dir || n.links == 0 {
+            self.free(ino);
+        }
         Ok(())
     }
 }
@@ -266,19 +339,15 @@ impl Vfs for RamFs {
     fn lookup(&mut self, dir: u32, name: &str) -> Result<u32, Error> {
         let d = self.dir(dir)?;
         match name {
-            "." => return Ok(dir),
-            ".." => return Ok(d.parent),
-            _ => {}
+            "." => Ok(dir),
+            ".." => Ok(d.parent),
+            _ => d
+                .children
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|&(_, ino)| ino)
+                .ok_or(Error::NotFound),
         }
-        let children = d.children.clone();
-        children
-            .into_iter()
-            .find(|&c| {
-                self.nodes[c as usize]
-                    .as_ref()
-                    .is_some_and(|n| n.name == name)
-            })
-            .ok_or(Error::NotFound)
     }
     fn stat(&mut self, ino: u32) -> Result<Stat, Error> {
         let n = self.node(ino)?;
@@ -290,17 +359,14 @@ impl Vfs for RamFs {
             mtime_ns: n.mtime_ns,
             atime: n.atime.0,
             atime_ns: n.atime.1,
-            links: 1,
+            links: n.links,
             uid: n.owner.uid,
             gid: n.owner.gid,
             perm: n.owner.perm,
         })
     }
     fn read(&mut self, ino: u32, pos: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let n = self.node(ino)?;
-        if n.kind == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        let n = self.file(ino)?;
         let from = (pos as usize).min(n.data.len());
         let len = buf.len().min(n.data.len() - from);
         buf[..len].copy_from_slice(&n.data[from..from + len]);
@@ -308,10 +374,7 @@ impl Vfs for RamFs {
     }
     fn write(&mut self, ino: u32, pos: u64, data: &[u8], now: u32) -> Result<usize, Error> {
         let (used, limit) = (self.used, self.limit);
-        let n = self.node(ino)?;
-        if n.kind == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        let n = self.file(ino)?;
         let end = pos as usize + data.len();
         if end > n.data.len() {
             let more = end - n.data.len();
@@ -333,10 +396,7 @@ impl Vfs for RamFs {
     }
     fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
         let (used, limit) = (self.used, self.limit);
-        let n = self.node(ino)?;
-        if n.kind == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        let n = self.file(ino)?;
         let size = usize::try_from(size).map_err(|_| Error::NoSpace)?;
         let before = n.data.capacity();
         if size == 0 {
@@ -376,7 +436,7 @@ impl Vfs for RamFs {
     }
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error> {
         let d = self.dir(ino)?;
-        let (parent, children) = (d.parent, d.children.clone());
+        let parent = d.parent;
         let entry = match pos {
             0 => Entry {
                 ino,
@@ -388,13 +448,13 @@ impl Vfs for RamFs {
                 kind: Kind::Dir,
                 name: "..".into(),
             },
-            p => match children.get(p as usize - 2) {
-                Some(&c) => {
-                    let n = self.node(c)?;
+            p => match d.children.get(p as usize - 2) {
+                Some((name, c)) => {
+                    let (name, c) = (name.clone(), *c);
                     Entry {
                         ino: c,
-                        kind: n.kind,
-                        name: n.name.clone(),
+                        kind: self.node(c)?.kind,
+                        name,
                     }
                 }
                 None => return Ok(None),
@@ -428,24 +488,23 @@ impl Vfs for RamFs {
     }
     fn unlink_keep(&mut self, dir: u32, name: &str, now: u32) -> Result<u32, Error> {
         let ino = self.lookup(dir, name)?;
-        if self.node(ino)?.kind != Kind::File {
+        if self.node(ino)?.kind == Kind::Dir {
             return Err(Error::IsDir);
         }
-        let d = self.dir(dir)?;
-        d.children.retain(|&c| c != ino);
-        (d.mtime, d.mtime_ns) = (now, 0);
-        // Parent 0: in no directory, its number still taken until released.
-        if let Some(Some(n)) = self.nodes.get_mut(ino as usize) {
-            n.parent = 0;
-        }
+        self.take_entry(dir, name, now)?;
+        // At 0 links: in no directory, its number still taken until released.
+        let n = self.node(ino)?;
+        n.links = n.links.saturating_sub(1);
         Ok(ino)
     }
     fn release(&mut self, ino: u32, _now: u32) -> Result<(), Error> {
-        if let Some(slot) = self.nodes.get_mut(ino as usize)
-            && slot.as_ref().is_some_and(|n| n.parent == 0)
+        if self
+            .nodes
+            .get(ino as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.kind != Kind::Dir && n.links == 0)
         {
-            self.used -= slot.as_ref().map_or(0, |n| n.data.capacity());
-            *slot = None;
+            self.free(ino);
         }
         Ok(())
     }
@@ -465,31 +524,93 @@ impl Vfs for RamFs {
             return Ok(());
         }
         self.dir(to)?;
-        // A directory must not move into itself or below it.
-        let mut up = to;
-        while up != 1 {
-            if up == ino {
-                return Err(Error::Invalid);
+        let kind = self.node(ino)?.kind;
+        if kind == Kind::Dir {
+            // A directory must not move into itself or below it.
+            let mut up = to;
+            while up != 1 {
+                if up == ino {
+                    return Err(Error::Invalid);
+                }
+                up = self.node(up)?.parent;
             }
-            up = self.node(up)?.parent;
         }
-        // As POSIX's rename: a file replaces a file, a directory an empty one.
+        // As POSIX's rename: a file replaces a file, a directory an empty one;
+        // two names of one file stay as they are (ADR-41).
         if let Ok(old) = self.lookup(to, to_name) {
             if old == ino {
                 return Ok(());
             }
-            match (self.node(ino)?.kind, self.node(old)?.kind) {
+            match (kind, self.node(old)?.kind) {
                 (Kind::Dir, Kind::Dir) => self.rmdir(to, to_name, now)?,
                 (Kind::Dir, _) => return Err(Error::NotDir),
                 (_, Kind::Dir) => return Err(Error::IsDir),
                 _ => self.unlink(to, to_name, now)?,
             }
         }
-        self.dir(dir)?.children.retain(|&c| c != ino);
-        self.dir(to)?.children.push(ino);
+        if to_name.is_empty() || to_name.len() > 255 {
+            return Err(Error::NameTooLong);
+        }
+        self.take_entry(dir, name, now)?;
+        let d = self.dir(to)?;
+        d.children.push((to_name.into(), ino));
+        (d.mtime, d.mtime_ns) = (now, 0);
+        if kind == Kind::Dir {
+            self.node(ino)?.parent = to;
+        }
+        Ok(())
+    }
+    fn symlink(
+        &mut self,
+        dir: u32,
+        name: &str,
+        target: &str,
+        owner: Owner,
+        now: u32,
+    ) -> Result<u32, Error> {
+        if target.is_empty() || target.len() > ext2::SYMLINK_MAX {
+            return Err(Error::NameTooLong);
+        }
+        let mut data = Vec::new();
+        if self.used + target.len() > self.limit || data.try_reserve_exact(target.len()).is_err() {
+            return Err(Error::NoSpace);
+        }
+        data.extend_from_slice(target.as_bytes());
+        let ino = self.add(dir, name, Kind::Symlink, owner, now)?;
+        self.used += data.capacity();
+        self.node(ino)?.data = data;
+        Ok(ino)
+    }
+    fn readlink(&mut self, ino: u32) -> Result<String, Error> {
         let n = self.node(ino)?;
-        n.parent = to;
-        n.name = to_name.into();
+        if n.kind != Kind::Symlink {
+            return Err(Error::Invalid);
+        }
+        String::from_utf8(n.data.clone()).map_err(|_| Error::Corrupt)
+    }
+    fn link(&mut self, dir: u32, name: &str, ino: u32, now: u32) -> Result<(), Error> {
+        if name.is_empty() || name.len() > 255 {
+            return Err(Error::NameTooLong);
+        }
+        self.dir(dir)?;
+        let n = self.node(ino)?;
+        if n.kind == Kind::Dir {
+            return Err(Error::IsDir);
+        }
+        if n.links == 0 {
+            return Err(Error::NotFound); // removed, held open only
+        }
+        // shortcut: EMLINK reported as NoSpace, as ext2 does here.
+        if n.links == u16::MAX {
+            return Err(Error::NoSpace);
+        }
+        if self.lookup(dir, name).is_ok() {
+            return Err(Error::Exists);
+        }
+        self.node(ino)?.links += 1;
+        let d = self.dir(dir)?;
+        d.children.push((name.into(), ino));
+        (d.mtime, d.mtime_ns) = (now, 0);
         Ok(())
     }
     fn sync(&mut self) -> Result<(), Error> {

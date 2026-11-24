@@ -465,6 +465,7 @@ fn message(e: Error) -> &'static str {
         Error::NoSpace => "disk full",
         Error::NotExecutable => "not a valid program",
         Error::NotPermitted => "permission denied",
+        Error::Loop => "a symbolic link (not followed)",
         _ => "failed",
     }
 }

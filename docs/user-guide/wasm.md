@@ -1,6 +1,6 @@
 # WebAssembly programs
 
-seOS runs WebAssembly modules built for WASI Preview 1 (all of it, ADR-40). Each module runs in a process of its own, so a module that fails ends only its own command. Software built for `wasm32-wasip1` runs unchanged unless it needs links, signals, threads or processes; SQLite, QuickJS and ripgrep run as released (below).
+seOS runs WebAssembly modules built for WASI Preview 1 (all of it, ADR-40). Each module runs in a process of its own, so a module that fails ends only its own command. Software built for `wasm32-wasip1` runs unchanged unless it needs signals, threads or processes; SQLite, QuickJS and ripgrep run as released (below).
 
 ## Running a module
 
@@ -52,13 +52,13 @@ All 46 calls of WASI Preview 1:
 | `fd_fdstat_set_rights` | `ENOTSUP`, as wasmtime: a descriptor does what it was opened for (a write through one opened for reading fails with `EBADF`), within your permissions |
 | `fd_filestat_get`, `path_filestat_get`, `fd_filestat_set_size`, `fd_allocate`, `fd_filestat_set_times`, `path_filestat_set_times`, `fd_advise` | Sizes (cut or grown), times with nanoseconds, inode numbers |
 | `path_open`, `fd_readdir`, `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename`, `fd_prestat_*` | Only inside the directories it is given. `rename` replaces a file, or an empty directory, as POSIX |
-| `path_symlink`, `path_link` | `ENOTSUP`: seOS has no links (ADR-37); `path_readlink` says no file is one |
+| `path_symlink`, `path_link`, `path_readlink` | Symbolic and hard links (ADR-41), followed inside the directory a path starts from only. An absolute target is refused (`ENOTCAPABLE`); more than 40 links on one path is `ELOOP`. A hard link: not a directory, not between `/` and `/tmp`, only of your own files or of plain files you may read and write |
 | `poll_oneoff` | Clocks, stdin and sockets; files and stdout are always ready |
 | `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` | only as its `net` rules allow |
 
 A call that is not in Preview 1 answers `ENOSYS`; the module goes on.
 
-Nothing leads out of a directory given: `..` past the directory descriptor it starts from, an absolute path, a symbolic link (seOS follows none) or a made-up descriptor all fail with `ENOTCAPABLE` or `EBADF`. A module also gets only what you may: files you cannot read, it cannot either.
+Nothing leads out of a directory given: `..` past the directory descriptor it starts from, an absolute path, a symbolic link pointing out of it (followed one name at a time inside it; an absolute target never) or a made-up descriptor all fail with `ENOTCAPABLE` or `EBADF`. `fs` itself follows no link, for any program (ADR-41). A module also gets only what you may: files you cannot read, it cannot either.
 
 Limits:
 - **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`).
@@ -68,12 +68,7 @@ Limits:
 
 ### The official test suite
 
-`wasi-testsuite`, WebAssembly's own tests of WASI Preview 1 (72 tests: Rust, C, AssemblyScript), runs on seOS in `cargo xtask test` and `cargo xtask wasi-test`: 65 pass. The 7 others need links, which seOS does not have (ADR-37):
-
-| Test | Why it fails |
-|---|---|
-| `rust/nofollow_errors`, `rust/path_exists`, `rust/path_symlink_trailing_slashes`, `rust/readlink`, `rust/symlink_create`, `rust/symlink_filestat` | They make a symbolic link: `path_symlink` answers `ENOTSUP` |
-| `rust/path_link` | It makes a hard link: `path_link` answers `ENOTSUP` |
+`wasi-testsuite`, WebAssembly's own tests of WASI Preview 1 (72 tests: Rust, C, AssemblyScript), runs on seOS in `cargo xtask test` and `cargo xtask wasi-test`: all 72 pass, with no exception (since ADR-41; the 7 link tests failed). The 9 tests of links run a second time in a directory of `/tmp`, whose RAM file system keeps links of its own.
 
 ### Software that runs unchanged
 

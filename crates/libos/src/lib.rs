@@ -56,6 +56,8 @@ pub enum Error {
     Refused,
     /// Not a program (no ELF image, or a `#!` stub pointing at another stub).
     NotExecutable,
+    /// A symbolic link on the way, or opened: `fs` follows none (ADR-41).
+    Loop,
 }
 
 impl From<ipc::Status> for Error {
@@ -76,6 +78,7 @@ impl From<ipc::Status> for Error {
             NoSpace => Error::NoSpace,
             TimedOut => Error::TimedOut,
             Refused => Error::Refused,
+            Loop => Error::Loop,
             Ok | BadRequest => Error::BadRequest,
         }
     }

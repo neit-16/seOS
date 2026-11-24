@@ -46,6 +46,8 @@ pub trait Blocks {
 pub enum Kind {
     File,
     Dir,
+    /// A symbolic link (ADR-41): kept and read here, never followed.
+    Symlink,
     Other,
 }
 
@@ -129,10 +131,22 @@ impl Inode {
         match self.mode & 0xf000 {
             0x8000 => Kind::File,
             0x4000 => Kind::Dir,
+            0xa000 => Kind::Symlink,
             _ => Kind::Other,
         }
     }
+
+    /// A symbolic link whose target lies in `block` itself (a "fast" one, under 60 bytes):
+    /// those bytes are no block numbers.
+    fn fast_symlink(&self) -> bool {
+        self.kind() == Kind::Symlink && self.sectors == 0
+    }
 }
+
+/// The longest target of a symbolic link: one block, less its final NUL.
+pub const SYMLINK_MAX: usize = BLOCK - 1;
+/// The most links ext2 gives an inode (`EXT2_LINK_MAX`).
+const LINK_MAX: u16 = 65_000;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -148,6 +162,16 @@ fn put16(b: &mut [u8], at: usize, v: u16) {
 
 fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Data is read and written in regular files only: a directory is `IsDir`; a symbolic link's
+/// `block` may hold its target, not block numbers (ADR-41).
+fn file_only(inode: &Inode) -> Result<(), Error> {
+    match inode.kind() {
+        Kind::File => Ok(()),
+        Kind::Dir => Err(Error::IsDir),
+        _ => Err(Error::Invalid),
+    }
 }
 
 pub struct Ext2<B: Blocks> {
@@ -537,9 +561,7 @@ impl<B: Blocks> Ext2<B> {
     /// Reads from byte `pos` of the file into `buf`; returns the bytes read (0 at the end).
     pub fn read(&mut self, ino: u32, pos: u64, buf: &mut [u8]) -> Result<usize, Error> {
         let mut inode = self.read_inode(ino)?;
-        if inode.kind() == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        file_only(&inode)?;
         let mut done = 0;
         while done < buf.len() && pos + (done as u64) < inode.size {
             let at = pos + done as u64;
@@ -562,9 +584,7 @@ impl<B: Blocks> Ext2<B> {
     /// Writes `data` at byte `pos`, growing the file; `now` becomes its modification time.
     pub fn write(&mut self, ino: u32, pos: u64, data: &[u8], now: u32) -> Result<usize, Error> {
         let mut inode = self.read_inode(ino)?;
-        if inode.kind() == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        file_only(&inode)?;
         let mut done = 0;
         let result = (|| {
             while done < data.len() {
@@ -589,9 +609,7 @@ impl<B: Blocks> Ext2<B> {
     /// freed; growing leaves a hole that reads as zeros.
     pub fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
         let mut inode = self.read_inode(ino)?;
-        if inode.kind() == Kind::Dir {
-            return Err(Error::IsDir);
-        }
+        file_only(&inode)?;
         let max =
             (DIRECT as u64 + PER_BLOCK + PER_BLOCK * PER_BLOCK + PER_BLOCK.pow(3)) * BLOCK as u64;
         if size > max {
@@ -690,6 +708,9 @@ impl<B: Blocks> Ext2<B> {
 
     /// Frees all data and indirect blocks of an inode.
     fn free_tree(&mut self, inode: &Inode) -> Result<(), Error> {
+        if inode.fast_symlink() {
+            return Ok(());
+        }
         for (slot, &block) in inode.block.iter().enumerate() {
             if block != 0 {
                 self.free_level(block, slot.saturating_sub(DIRECT - 1))?;
@@ -737,6 +758,7 @@ impl<B: Blocks> Ext2<B> {
             let kind = match b[at + 7] {
                 1 => Kind::File,
                 2 => Kind::Dir,
+                7 => Kind::Symlink,
                 _ => Kind::Other,
             };
             let name = String::from_utf8_lossy(&b[at + 8..at + 8 + name_len]).into_owned();
@@ -811,6 +833,7 @@ impl<B: Blocks> Ext2<B> {
         let ftype = match kind {
             Kind::File => 1,
             Kind::Dir => 2,
+            Kind::Symlink => 7,
             Kind::Other => 0,
         };
         let mut inode = self.read_inode(dir)?;
@@ -951,6 +974,111 @@ impl<B: Blocks> Ext2<B> {
         parent.links += 1;
         self.write_inode(dir, &parent)?;
         Ok(ino)
+    }
+
+    /// Creates symbolic link `name` in `dir` holding `target` (ADR-41: nothing here follows
+    /// one). Under 60 bytes the target lies in the inode itself, as Linux keeps it.
+    pub fn symlink(
+        &mut self,
+        dir: u32,
+        name: &str,
+        target: &str,
+        owner: Owner,
+        now: u32,
+    ) -> Result<u32, Error> {
+        self.check_dir(dir)?;
+        if target.is_empty() || target.len() > SYMLINK_MAX {
+            return Err(Error::NameTooLong);
+        }
+        if self.lookup(dir, name).is_ok() {
+            return Err(Error::Exists);
+        }
+        let ino = self.alloc_inode(dir, false)?;
+        self.new_inode(ino, 0xa000, owner, now)?;
+        let mut inode = self.read_inode(ino)?;
+        inode.links = 1;
+        inode.size = target.len() as u64;
+        let bytes = target.as_bytes();
+        if bytes.len() < 60 {
+            let mut raw = [0u8; 60];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            for (p, w) in inode.block.iter_mut().zip(raw.chunks(4)) {
+                *p = u32_at(w, 0);
+            }
+        } else {
+            let group = ((ino - 1) / self.inodes_per_group) as usize;
+            let block = match self.alloc_block(group) {
+                Ok(b) => b,
+                Err(e) => {
+                    inode.links = 0;
+                    self.write_inode(ino, &inode)?;
+                    self.release(ino, now)?;
+                    return Err(e);
+                }
+            };
+            self.blocks.get(block as u64)?[..bytes.len()].copy_from_slice(bytes);
+            self.blocks.dirty(block as u64);
+            inode.block[0] = block;
+            inode.sectors = (BLOCK / 512) as u32;
+        }
+        self.write_inode(ino, &inode)?;
+        if let Err(e) = self.add_entry(dir, name, ino, Kind::Symlink, now) {
+            // Nothing points at it: give its inode (and block) back.
+            inode.links = 0;
+            self.write_inode(ino, &inode)?;
+            self.release(ino, now)?;
+            return Err(e);
+        }
+        Ok(ino)
+    }
+
+    /// The target of symbolic link `ino` (`Invalid` if it is not one).
+    pub fn readlink(&mut self, ino: u32) -> Result<String, Error> {
+        let inode = self.read_inode(ino)?;
+        if inode.kind() != Kind::Symlink {
+            return Err(Error::Invalid);
+        }
+        let len = inode.size as usize;
+        if len > SYMLINK_MAX || (inode.fast_symlink() && len >= 60) {
+            return Err(Error::Corrupt);
+        }
+        let bytes = if inode.fast_symlink() {
+            let mut raw = [0u8; 60];
+            for (w, p) in raw.chunks_mut(4).zip(inode.block) {
+                w.copy_from_slice(&p.to_le_bytes());
+            }
+            raw[..len].to_vec()
+        } else {
+            if inode.block[0] == 0 {
+                return Err(Error::Corrupt);
+            }
+            self.blocks.get(inode.block[0] as u64)?[..len].to_vec()
+        };
+        String::from_utf8(bytes).map_err(|_| Error::Corrupt)
+    }
+
+    /// Adds `name` in `dir` for inode `ino` (a hard link). Directories have one name only
+    /// (`IsDir`); a symbolic link is linked itself, never what it names.
+    pub fn link(&mut self, dir: u32, name: &str, ino: u32, now: u32) -> Result<(), Error> {
+        self.check_dir(dir)?;
+        let mut inode = self.read_inode(ino)?;
+        if inode.kind() == Kind::Dir {
+            return Err(Error::IsDir);
+        }
+        if inode.links == 0 {
+            return Err(Error::NotFound); // removed, held open only
+        }
+        if self.lookup(dir, name).is_ok() {
+            return Err(Error::Exists);
+        }
+        // shortcut: EMLINK reported as NoSpace (no Status for it); 65,000 names is far off.
+        if inode.links >= LINK_MAX {
+            return Err(Error::NoSpace);
+        }
+        // The entry first: if the directory cannot grow, the count stays right.
+        self.add_entry(dir, name, ino, inode.kind(), now)?;
+        inode.links += 1;
+        self.write_inode(ino, &inode)
     }
 
     /// Removes file `name` from `dir`; its blocks are freed when no link is left.

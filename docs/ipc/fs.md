@@ -14,7 +14,7 @@ Request words: label (operation), word 1, `offset`, `len`. Paths are UTF-8 bytes
 
 | Operation | Word 1 | `offset`, `len` | Reply value |
 |---|---|---|---|
-| `open` | flags: `WRITE` 1, `CREATE` 2, `TRUNCATE` 4, `APPEND` 8, `EXCLUSIVE` 16 | path | the handle |
+| `open` | flags: `WRITE` 1, `CREATE` 2, `TRUNCATE` 4, `APPEND` 8, `EXCLUSIVE` 16, `LINK` 32 (a symbolic link itself may open, for its metadata and times; not with `WRITE`) | path | the handle |
 | `read` | handle | where in the region, how much | bytes read (0 at the end) |
 | `write` | handle | where in the region, how much | bytes written |
 | `stat` | handle | where to put a `FileStat` | 0 |
@@ -33,12 +33,19 @@ Request words: label (operation), word 1, `offset`, `len`. Paths are UTF-8 bytes
 | `control` `CHMOD` 14 | | path; `offset` = permission bits | 0; owner or root |
 | `control` `poll::ARM` 32 | | `offset` = events, `len` = handle | what is ready now: files always `READ` \| `WRITE`; a pipe's read end when data waits (`HUP` too once no writer is left), its write end when there is room (`HUP` once no reader is left). If nothing, `fs` signals the caller's `CAP_READY` once when something is (ADR-30) |
 | `control` `CHOWN` 15 | | path; `offset` = uid \| gid << 32 (`u32::MAX`: unchanged) | 0; root only |
+| `control` `SYMLINK` 18 | | `"target\0path"` | 0; a symbolic link at `path` holding `target` (1 to 4,095 bytes), as creating a file there (ADR-41) |
+| `control` `LINK` 19 | | `"old\0new"` | 0; a hard link `new` to the file or symbolic link `old`, on the same file system; not a directory; only the file's owner or root, or a user who may read and write a plain file (`NotPermitted`) |
+| `control` `READLINK` 20 | | path | the target's length; the target at region offset 0. `BadRequest` if the path is no symbolic link |
 
-`FileStat`: `size: u64`, `mtime: u64` (seconds since the Unix epoch), `kind: u8` (1 file, 2 directory), `perm: u16` (mode bits, `0o7777`), `uid: u32`, `gid: u32`.
+`FileStat`: `size: u64`, `mtime: u64` (seconds since the Unix epoch), `kind: u8` (1 file, 2 directory, 3 symbolic link), `perm: u16` (mode bits, `0o7777`), `uid: u32`, `gid: u32`, then nanoseconds and access time, inode number and file system, and (ADR-41) `links: u32`, the file's names.
 
 Directory records (`read` on a directory, `DIRENT_HEADER` = 24 bytes): `size: u64`, `mtime: u32`, `kind: u8`, name length `u8`, `perm: u16`, `uid: u16`, `gid: u16`, 4 bytes of padding, the name; each record padded to 8 bytes. As many whole records as fit; `.` and `..` included. `ls -l` of 1,000 files is one or two requests.
 
-Errors: `NotFound`, `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `NoSpace`, `TooLarge` (name over 255 bytes, region overrun), `BadHandle`, `NotPermitted` (write on a read-only handle, permission denied), `BadRequest` (bad UTF-8, disk error, moving a directory into itself).
+Errors: `NotFound`, `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `NoSpace`, `TooLarge` (name over 255 bytes, region overrun), `BadHandle`, `NotPermitted` (write on a read-only handle, permission denied), `BadRequest` (bad UTF-8, disk error, moving a directory into itself, reading data from a symbolic link), `Loop` (a symbolic link on the path, or opened without `LINK`).
+
+## Symbolic links (ADR-41)
+
+`fs` keeps symbolic links and follows none, for any program: a path that goes through one is `Loop`, and `STAT_PATH`, `UNLINK`, `RENAME` and `LINK` act on the link itself. So no program, a root daemon included, can be led somewhere else by a link someone made. `/bin/wasm` follows links for WebAssembly modules, inside the directory a module holds (`sandbox::follow`).
 
 ## Permissions
 

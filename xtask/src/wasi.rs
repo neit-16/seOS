@@ -27,26 +27,21 @@ const SUITES: &[&str] = &["rust", "c", "assemblyscript"];
 pub const UPSTREAM: &str = "de056c60895ff589996da758c91200cda41feebe";
 
 /// Tests that fail by design, with the reason (the maintainer approves this list:).
-pub const EXCEPTIONS: &[(&str, &str)] = &[
-    (
-        "rust/nofollow_errors",
-        "seOS has no symbolic links (ADR-37)",
-    ),
-    (
-        "rust/path_symlink_trailing_slashes",
-        "seOS has no symbolic links (ADR-37)",
-    ),
-    ("rust/readlink", "seOS has no symbolic links (ADR-37)"),
-    ("rust/symlink_create", "seOS has no symbolic links (ADR-37)"),
-    (
-        "rust/symlink_filestat",
-        "seOS has no symbolic links (ADR-37)",
-    ),
-    ("rust/path_exists", "seOS has no symbolic links (ADR-37)"),
-    (
-        "rust/path_link",
-        "seOS has no hard links either (ADR-37): path_link is ENOTSUP",
-    ),
+/// Empty since ADR-41: the 7 link tests pass, links followed inside what a
+/// module is given only.
+pub const EXCEPTIONS: &[(&str, &str)] = &[];
+
+/// ADR-41: the tests of links, run once more in `/tmp` (the RAM file system keeps its own).
+const LINK_TESTS: &[&str] = &[
+    "rust/dangling_symlink",
+    "rust/nofollow_errors",
+    "rust/path_exists",
+    "rust/path_link",
+    "rust/path_symlink_trailing_slashes",
+    "rust/readlink",
+    "rust/symlink_create",
+    "rust/symlink_filestat",
+    "rust/symlink_loop",
 ];
 
 /// A WebAssembly module without its custom sections (id 0): names and debug information.
@@ -600,10 +595,39 @@ pub fn suite() -> Result {
             }
         }
     }
+    // ADR-41: the link tests again, in a directory of `/tmp`.
+    let in_tmp: Vec<&Case> = cases
+        .iter()
+        .filter(|c| LINK_TESTS.contains(&c.id.as_str()))
+        .collect();
+    if !in_tmp.is_empty() {
+        ssh_run(&["root@127.0.0.1", "mkdir /tmp/wts-links"], &[], None)?;
+    }
+    for c in &in_tmp {
+        let name = c.id.split_once('/').unwrap().1;
+        let cmd = format!(
+            "run --memory 16 --dir /tmp/wts-links:/ {GUEST_DIR}/wasi-testsuite/rust/{name}.wasm \
+             2>/tmp/wts.err; echo @@exit=$?"
+        );
+        let (_, out) = ssh_run(&["root@127.0.0.1", &cmd], &[], None)?;
+        match judge(c, &out) {
+            Ok(()) => passed += 1,
+            Err(why) => {
+                let (_, err) = ssh_run(&["root@127.0.0.1", "cat /tmp/wts.err"], &[], None)?;
+                let err: String = err.lines().take(6).collect::<Vec<_>>().join(" | ");
+                println!(
+                    "wasi-testsuite: FAIL {} in /tmp: {why}; stderr: {err}",
+                    c.id
+                );
+                failed.push(format!("{} (in /tmp)", c.id));
+            }
+        }
+    }
     println!(
-        "wasi-testsuite: {passed} passed, {} failed, {expected} expected failures (EXCEPTIONS), {} tests in {:.0} s",
+        "wasi-testsuite: {passed} passed, {} failed, {expected} expected failures (EXCEPTIONS), {} tests ({} in /tmp) in {:.0} s",
         failed.len(),
-        cases.len(),
+        cases.len() + in_tmp.len(),
+        in_tmp.len(),
         start.elapsed().as_secs_f64()
     );
     if !surprises.is_empty() {
@@ -1053,11 +1077,12 @@ mod tests {
     fn vendored_suite_reads() {
         let cases = cases().unwrap();
         assert!(cases.len() >= 70, "{}", cases.len());
-        for (id, _) in EXCEPTIONS {
-            assert!(
-                cases.iter().any(|c| &c.id == id),
-                "exception {id} is not a test"
-            );
+        for id in EXCEPTIONS
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(LINK_TESTS.iter().copied())
+        {
+            assert!(cases.iter().any(|c| c.id == id), "{id} is not a test");
         }
     }
 }

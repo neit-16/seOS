@@ -88,6 +88,7 @@ fn message(e: Error) -> &'static str {
         Error::TimedOut => "timed out",
         Error::Refused => "connection refused",
         Error::Closed => "connection closed",
+        Error::Loop => "a symbolic link (not followed)",
         _ => "failed",
     }
 }

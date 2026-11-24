@@ -208,11 +208,14 @@ struct Fs {
     selftest: bool,
 }
 
-/// A file system error, or the caller lacks permission.
+/// A file system error, or the caller lacks permission, or a symbolic link stands where a
+/// directory or file was wanted (ADR-41: `fs` follows none; `/bin/wasm` follows them inside
+/// what a module is given).
 #[derive(Debug)]
 enum Perm {
     Fs(Error),
     Denied,
+    Link,
 }
 
 impl From<Error> for Perm {
@@ -225,6 +228,7 @@ fn perm_status(e: Perm) -> Status {
     match e {
         Perm::Fs(e) => to_status(e),
         Perm::Denied => Status::NotPermitted,
+        Perm::Link => Status::Loop,
     }
 }
 
@@ -245,6 +249,7 @@ fn kind_code(k: Kind) -> u8 {
     match k {
         Kind::File => api::KIND_FILE,
         Kind::Dir => api::KIND_DIR,
+        Kind::Symlink => api::KIND_SYMLINK,
         Kind::Other => 0,
     }
 }
@@ -305,7 +310,8 @@ impl Fs {
     }
 
     /// Follows `parts` from the mount's root; `c` must be allowed to search every directory
-    /// on the way (`/tmp` itself is a directory of `/` for that purpose).
+    /// on the way (`/tmp` itself is a directory of `/` for that purpose). A symbolic link on
+    /// the way is `Perm::Link`: none is followed (ADR-41). The last part may be one.
     fn walk(&mut self, c: &Cred, m: Mount, parts: &[String]) -> Result<u32, Perm> {
         if m == Mount::Tmp {
             self.check(c, Mount::Disk, 2, SEARCH)?;
@@ -313,7 +319,11 @@ impl Fs {
         let fs = self.vfs(m)?;
         let mut ino = fs.root();
         for p in parts {
-            if !allowed(c, &fs.stat(ino)?, SEARCH) {
+            let st = fs.stat(ino)?;
+            if st.kind == Kind::Symlink {
+                return Err(Perm::Link);
+            }
+            if !allowed(c, &st, SEARCH) {
                 return Err(Perm::Denied);
             }
             ino = fs.lookup(ino, p)?;
@@ -431,6 +441,11 @@ impl Fs {
         let dir = st.kind == Kind::Dir;
         if dir && write {
             return Err(Error::IsDir.into());
+        }
+        // A symbolic link is opened itself, for its metadata and times, only when asked
+        // (`open::LINK`); its target is never what opens (ADR-41).
+        if st.kind == Kind::Symlink && (flags & api::open::LINK == 0 || write) {
+            return Err(Perm::Link);
         }
         if !allowed(c, &st, if write { WRITE } else { READ }) {
             return Err(Perm::Denied);
@@ -1031,14 +1046,15 @@ impl Fs {
                 if m1 != m2 {
                     return Err(Status::NotPermitted); // no moves between file systems
                 }
-                // A file replaced while open is kept for its handles, as `rm` keeps it.
+                // A file (or symbolic link, ADR-41) replaced while open is kept for its
+                // handles, as `rm` keeps it.
                 let replaced = self.vfs(m1).and_then(|fs| fs.lookup(d2, &n2));
                 if let Ok(old) = replaced
                     && self.is_open(m1, old)
                     && self
                         .vfs(m1)
                         .and_then(|fs| fs.stat(old))
-                        .is_ok_and(|s| s.kind == Kind::File)
+                        .is_ok_and(|s| s.kind != Kind::Dir)
                 {
                     self.remove_file(m1, d2, &n2, now).map_err(to_status)?;
                 }
@@ -1046,6 +1062,62 @@ impl Fs {
                 fs.rename(d1, &n1, d2, &n2, now)
                     .map(|()| 0)
                     .map_err(to_status)
+            }
+            api::SYMLINK => {
+                let both = path_at(shm, off, len)?;
+                let (target, path) = both.split_once('\0').ok_or(Status::BadRequest)?;
+                if target.is_empty() || target.len() > ext2::SYMLINK_MAX || target.contains('\0') {
+                    return Err(Status::BadRequest);
+                }
+                let (m, dir, name) = self
+                    .parent_for_change(c, path, false)
+                    .map_err(perm_status)?;
+                let owner = Owner {
+                    uid: c.uid,
+                    gid: c.gid,
+                    perm: 0o777,
+                };
+                self.vfs(m)
+                    .and_then(|fs| fs.symlink(dir, &name, target, owner, now))
+                    .map(|_| 0)
+                    .map_err(to_status)
+            }
+            api::LINK => {
+                let both = path_at(shm, off, len)?;
+                let (from, to) = both.split_once('\0').ok_or(Status::BadRequest)?;
+                let (m1, ino) = self.resolve(c, from).map_err(perm_status)?;
+                let st = self
+                    .vfs(m1)
+                    .and_then(|fs| fs.stat(ino))
+                    .map_err(to_status)?;
+                // As Linux (EPERM): a directory has one name; and only its owner, or a user who
+                // may read and write a plain file, names a file again (`protected_hardlinks`:
+                // a second name must not keep someone else's file past its removal).
+                let plain = st.kind == Kind::File && st.perm & 0o6000 == 0;
+                if st.kind == Kind::Dir
+                    || !(c.uid == 0 || c.uid == st.uid || plain && allowed(c, &st, READ | WRITE))
+                {
+                    return Err(Status::NotPermitted);
+                }
+                let (m2, dir, name) = self.parent_for_change(c, to, false).map_err(perm_status)?;
+                if m1 != m2 {
+                    return Err(Status::NotPermitted); // no links between file systems
+                }
+                self.vfs(m1)
+                    .and_then(|fs| fs.link(dir, &name, ino, now))
+                    .map(|()| 0)
+                    .map_err(to_status)
+            }
+            api::READLINK => {
+                let p = path_at(shm, off, len)?;
+                let (m, ino) = self.resolve(c, &p).map_err(perm_status)?;
+                let target = self
+                    .vfs(m)
+                    .and_then(|fs| fs.readlink(ino))
+                    .map_err(to_status)?;
+                let r = region(0, target.len())?;
+                shm[r].copy_from_slice(target.as_bytes());
+                Ok(target.len() as u64)
             }
             api::STATFS => {
                 let (total, free) = self.disk.as_ref().map_or((0, 0), Vfs::statfs);
@@ -1235,6 +1307,7 @@ fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat, m: Mount) {
                 Mount::Disk => 1,
                 Mount::Tmp => 2,
             },
+            links: st.links as u32,
         },
     );
 }

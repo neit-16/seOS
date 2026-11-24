@@ -205,7 +205,11 @@ fn ls(path: &str, long: bool) -> i64 {
         let slash = if e.kind == Kind::Dir { "/" } else { "" };
         let line = if let Some(users) = &users {
             let (y, mo, d, h, mi, _) = crate::civil(e.mtime);
-            let kind = if e.kind == Kind::Dir { 'd' } else { '-' };
+            let kind = match e.kind {
+                Kind::Dir => 'd',
+                Kind::Symlink => 'l',
+                _ => '-',
+            };
             alloc::format!(
                 "{kind}{} {:<8} {:<8} {:>9}  {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}  {}{slash}",
                 crate::users::perm_string(e.perm),

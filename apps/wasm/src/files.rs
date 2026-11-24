@@ -1,8 +1,8 @@
 //! WASI files (ADR-37): the directories a module was given (preopened at fds 3...)
-//! and what it opens below them. Every path goes through `sandbox::join`, so none leads above
-//! the directory descriptor it starts from; the module's descriptors are this table's only, so
-//! a made-up one names nothing. `fs` checks the user's permissions on top, and has no symbolic
-//! links to follow (`ext2::Kind::Other`).
+//! and what it opens below them. Every path goes through `sandbox::join`, or `sandbox::follow`
+//! where it holds `..` or symbolic links, so none leads above the directory descriptor it
+//! starts from; the module's descriptors are this table's only, so a made-up one names
+//! nothing. `fs` checks the user's permissions on top, and follows no symbolic link (ADR-41).
 //!
 //! ADR-38: sockets. WASI Preview 1 has no call that opens one, so the import
 //! module `seos` adds `listen` and `connect`, allowed by the module's `net` rules only; the
@@ -12,8 +12,12 @@
 //! ADR-40: all of WASI Preview 1, checked by the official `wasi-testsuite`.
 //! stdin, stdout and stderr are descriptors like the others (closed, renumbered); each
 //! descriptor keeps its flags (`APPEND`, `NONBLOCK`, `SYNC`) and what it was opened for
-//! (reading, writing), from which its rights are reported. Links: seOS has none (ADR-37), so
-//! `path_link` and `path_symlink` answer `ENOTSUP` and `path_readlink` says no file is one.
+//! (reading, writing), from which its rights are reported.
+//!
+//! ADR-41: symbolic and hard links. `fs` keeps them and follows none; links are followed here,
+//! one name at a time, inside the directory descriptor a path starts from (`sandbox::follow`):
+//! a target is taken from its link's directory, may not lead above that descriptor, and may not
+//! be absolute (`ENOTCAPABLE`); more than 40 on one path is `ELOOP`.
 
 use alloc::format;
 use alloc::string::String;
@@ -49,6 +53,7 @@ const ENOTSUP: i32 = 58;
 const ESPIPE: i32 = 70;
 const ETIMEDOUT: i32 = 73;
 const ENOTCAPABLE: i32 = 76;
+const ELOOP: i32 = 32;
 
 /// `filetype` values.
 const UNKNOWN: u8 = 0;
@@ -56,6 +61,9 @@ const CHARACTER_DEVICE: u8 = 2;
 const DIRECTORY: u8 = 3;
 const REGULAR_FILE: u8 = 4;
 const SOCKET_STREAM: u8 = 6;
+const SYMBOLIC_LINK: u8 = 7;
+/// `lookupflags`: follow a symbolic link that is the path's last name.
+const LOOKUP_FOLLOW: u32 = 1;
 /// `oflags`.
 const O_CREAT: u32 = 1;
 const O_DIRECTORY: u32 = 2;
@@ -278,9 +286,10 @@ impl Files {
     }
 
     /// `path` below directory `dirfd`. `..` may not lead above `dirfd` itself (as cap-std):
-    /// a directory descriptor is a capability for what is below it only.
-    fn resolve(&mut self, dirfd: u32, path: &str) -> Result<Resolved, i32> {
-        let (root, mut rel) = match self.get(dirfd) {
+    /// a directory descriptor is a capability for what is below it only. Symbolic links on the
+    /// way are followed inside it (ADR-41), the last name only with `follow`.
+    fn resolve(&mut self, dirfd: u32, path: &str, follow: bool) -> Result<Resolved, i32> {
+        let (root, base) = match self.get(dirfd) {
             Some(Entry::Dir { root, rel, .. }) => (*root, rel.clone()),
             Some(_) => return Err(ENOTDIR),
             None => return Err(EBADF),
@@ -291,7 +300,33 @@ impl Files {
         if path.is_empty() {
             return Err(ENOENT);
         }
+        // Most paths hold no link and no `..`: one look at the last name tells (`fs` answers
+        // `Loop` for a link on the way). Otherwise, one name at a time.
+        let mut rel = base.clone();
         rel.extend(sandbox::join(&[], path).map_err(|_| ENOTCAPABLE)?);
+        let plain = !path.split('/').any(|p| p == "..")
+            && match libos::fs::metadata(&self.host(root, &rel)) {
+                Err(libos::Error::Loop) => false,
+                Ok(m) => !(follow && m.kind == Kind::Symlink),
+                Err(_) => true,
+            };
+        if !plain {
+            let this = &*self;
+            rel = sandbox::follow(&base, path, follow, |parts| {
+                let host = this.host(root, parts);
+                match libos::fs::metadata(&host) {
+                    Ok(m) if m.kind == Kind::Symlink => libos::fs::read_link(&host).map(Some),
+                    // Not there, or not a directory: the call itself says so.
+                    Ok(_) | Err(libos::Error::NotFound | libos::Error::NotDir) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })
+            .map_err(|e| match e {
+                sandbox::Follow::Denied => ENOTCAPABLE,
+                sandbox::Follow::Loop => ELOOP,
+                sandbox::Follow::Io(e) => errno(e),
+            })?;
+        }
         let host = self.host(root, &rel);
         let slash = path.ends_with('/');
         Ok(Resolved {
@@ -321,6 +356,7 @@ fn errno(e: libos::Error) -> i32 {
         WouldBlock => EAGAIN,
         TooLarge => ENAMETOOLONG,
         BadRequest => EINVAL,
+        Loop => ELOOP,
         _ => EIO,
     }
 }
@@ -356,17 +392,25 @@ fn iovecs(c: &Caller<'_, Wasi>, at: u32, n: u32) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
-/// `path` below `fd`, read from the module's memory.
-fn path_at(c: &mut Caller<'_, Wasi>, fd: u32, at: u32, len: u32) -> Result<Resolved, i32> {
+/// `path` below `fd`, read from the module's memory; a symbolic link as its last name is
+/// followed with `follow`.
+fn path_at(
+    c: &mut Caller<'_, Wasi>,
+    fd: u32,
+    at: u32,
+    len: u32,
+    follow: bool,
+) -> Result<Resolved, i32> {
     let path = get_str(c, at, len)?;
-    c.data_mut().files.resolve(fd, &path)
+    c.data_mut().files.resolve(fd, &path, follow)
 }
 
 /// A `filestat` (64 bytes): device, inode, type, links, size, times (ns).
 fn filestat(filetype: u8, meta: Option<&libos::fs::Metadata>) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[16] = filetype;
-    b[24..32].copy_from_slice(&1u64.to_le_bytes());
+    let links = meta.map_or(1, |m| m.links.max(1) as u64);
+    b[24..32].copy_from_slice(&links.to_le_bytes());
     if let Some(m) = meta {
         let ns = |s: u64, n: u32| s.saturating_mul(1_000_000_000).saturating_add(n as u64);
         b[0..8].copy_from_slice(&(m.dev as u64).to_le_bytes());
@@ -384,6 +428,7 @@ fn file_type(kind: Kind) -> u8 {
     match kind {
         Kind::Dir => DIRECTORY,
         Kind::File => REGULAR_FILE,
+        Kind::Symlink => SYMBOLIC_LINK,
         Kind::Other => UNKNOWN,
     }
 }
@@ -431,11 +476,13 @@ fn times(c: &mut Caller<'_, Wasi>, atim: u64, mtim: u64, flags: u32) -> Result<T
     Ok((pick(ATIM, ATIM_NOW, atim), pick(MTIM, MTIM_NOW, mtim)))
 }
 
+/// The times of what is at `host`: a symbolic link itself when it is one (ADR-41; the caller
+/// followed it already if asked to).
 fn set_times_path(host: &str, (atime, mtime): Times) -> i32 {
     if atime.is_none() && mtime.is_none() {
         return libos::fs::metadata(host).map_or_else(errno, |_| SUCCESS);
     }
-    match File::open(host) {
+    match File::open_flags(host, abi::fs::open::LINK) {
         Ok(mut f) => f.set_times(atime, mtime).map_or_else(errno, |()| SUCCESS),
         Err(e) => errno(e),
     }
@@ -795,8 +842,8 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(
         WASI,
         "path_filestat_get",
-        |mut c: Caller<'_, Wasi>, fd: u32, _flags: u32, at: u32, len: u32, out: u32| {
-            let r = match path_at(&mut c, fd, at, len) {
+        |mut c: Caller<'_, Wasi>, fd: u32, flags: u32, at: u32, len: u32, out: u32| {
+            let r = match path_at(&mut c, fd, at, len, flags & LOOKUP_FOLLOW != 0) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -811,13 +858,13 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         "path_filestat_set_times",
         |mut c: Caller<'_, Wasi>,
          fd: u32,
-         _flags: u32,
+         flags: u32,
          at: u32,
          len: u32,
          atim: u64,
          mtim: u64,
          fst: u32| {
-            let r = match path_at(&mut c, fd, at, len) {
+            let r = match path_at(&mut c, fd, at, len, flags & LOOKUP_FOLLOW != 0) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -832,7 +879,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         "path_open",
         |mut c: Caller<'_, Wasi>,
          dirfd: u32,
-         _dirflags: u32,
+         dirflags: u32,
          at: u32,
          len: u32,
          oflags: u32,
@@ -840,7 +887,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
          _inheriting: u64,
          fdflags: u32,
          out: u32| {
-            let r = match path_at(&mut c, dirfd, at, len) {
+            // Without `LOOKUP_FOLLOW`, a symbolic link last is not opened: `fs` answers `Loop`
+            // (ELOOP), or the checks below `ENOTDIR` for a directory wanted.
+            let r = match path_at(&mut c, dirfd, at, len, dirflags & LOOKUP_FOLLOW != 0) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -1125,7 +1174,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(
         WASI,
         "path_create_directory",
-        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
+            &mut c, fd, at, len, false,
+        ) {
             Ok(r) if r.rel.is_empty() => EEXIST,
             Ok(r) => libos::fs::create_dir(&r.host).map_or_else(errno, |()| SUCCESS),
             Err(e) => e,
@@ -1134,7 +1185,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(
         WASI,
         "path_remove_directory",
-        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
+            &mut c, fd, at, len, false,
+        ) {
             // The given directory itself is not the module's to remove.
             Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
             Ok(r) => libos::fs::remove_dir(&r.host).map_or_else(errno, |()| SUCCESS),
@@ -1144,7 +1197,9 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
     l.func_wrap(
         WASI,
         "path_unlink_file",
-        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
+            &mut c, fd, at, len, false,
+        ) {
             Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
             Ok(r) => match libos::fs::metadata(&r.host) {
                 Ok(m) if m.is_dir() => EISDIR,
@@ -1165,9 +1220,10 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
          to_fd: u32,
          to_at: u32,
          to_len: u32| {
+            // A symbolic link is renamed itself, never what it names.
             let (from, to) = match (
-                path_at(&mut c, fd, at, len),
-                path_at(&mut c, to_fd, to_at, to_len),
+                path_at(&mut c, fd, at, len, false),
+                path_at(&mut c, to_fd, to_at, to_len, false),
             ) {
                 (Ok(f), Ok(t)) => (f, t),
                 (Err(e), _) | (_, Err(e)) => return e,
@@ -1183,30 +1239,87 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
             libos::fs::rename(&from.host, &to.host).map_or_else(errno, |()| SUCCESS)
         },
     )?;
-    // seOS has no links (ADR-37): none can be made, and no file is one.
+    // ADR-41: links. A hard link names the file (or symbolic link) itself: following one
+    // first is refused, as wasmtime refuses it.
     l.func_wrap(
         WASI,
         "path_link",
-        |_: Caller<'_, Wasi>, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32| ENOTSUP,
+        |mut c: Caller<'_, Wasi>,
+         fd: u32,
+         flags: u32,
+         at: u32,
+         len: u32,
+         to_fd: u32,
+         to_at: u32,
+         to_len: u32| {
+            if flags & LOOKUP_FOLLOW != 0 {
+                return EINVAL;
+            }
+            let (from, to) = match (
+                path_at(&mut c, fd, at, len, false),
+                path_at(&mut c, to_fd, to_at, to_len, false),
+            ) {
+                (Ok(f), Ok(t)) => (f, t),
+                (Err(e), _) | (_, Err(e)) => return e,
+            };
+            if let Err(e) = new_name(&to) {
+                return e;
+            }
+            match libos::fs::metadata(&from.host) {
+                Ok(m) if from.slash && !m.is_dir() => return ENOTDIR,
+                Ok(_) => {}
+                Err(e) => return errno(e),
+            }
+            libos::fs::hard_link(&from.host, &to.host).map_or_else(errno, |()| SUCCESS)
+        },
     )?;
     l.func_wrap(
         WASI,
         "path_symlink",
-        |_: Caller<'_, Wasi>, _: u32, _: u32, _: u32, _: u32, _: u32| ENOTSUP,
+        |mut c: Caller<'_, Wasi>, target_at: u32, target_len: u32, fd: u32, at: u32, len: u32| {
+            let target = match get_str(&c, target_at, target_len) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            // Never followed out of a directory given (`sandbox::follow`), and refused now if
+            // absolute, as wasmtime refuses it: it would name nothing a module holds.
+            if target.contains('\0') {
+                return EINVAL;
+            }
+            if target.is_empty() {
+                return ENOENT;
+            }
+            if target.starts_with('/') {
+                return ENOTCAPABLE;
+            }
+            let r = match path_at(&mut c, fd, at, len, false) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            if let Err(e) = new_name(&r) {
+                return e;
+            }
+            libos::fs::symlink(&target, &r.host).map_or_else(errno, |()| SUCCESS)
+        },
     )?;
     l.func_wrap(
         WASI,
         "path_readlink",
-        |mut c: Caller<'_, Wasi>,
-         fd: u32,
-         at: u32,
-         len: u32,
-         _buf: u32,
-         _buf_len: u32,
-         _out: u32| {
-            match path_at(&mut c, fd, at, len) {
-                Ok(r) => libos::fs::metadata(&r.host).map_or_else(errno, |_| EINVAL),
-                Err(e) => e,
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32, buf: u32, buf_len: u32, out: u32| {
+            let r = match path_at(&mut c, fd, at, len, false) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            // Not a link: `EINVAL`. A buffer too small takes what fits, as POSIX says.
+            match libos::fs::read_link(&r.host) {
+                Ok(target) => {
+                    let n = target.len().min(buf_len as usize);
+                    if !put(&mut c, buf, &target.as_bytes()[..n]) {
+                        return EFAULT;
+                    }
+                    reply(&mut c, out, &(n as u32).to_le_bytes())
+                }
+                Err(e) => errno(e),
             }
         },
     )?;
@@ -1219,6 +1332,22 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         },
     )?;
     define_sockets(l)
+}
+
+/// Whether a link (symbolic or hard) may be made at `r`: not the directory given itself, and a
+/// name ending in `/` names a directory, which a link cannot be (as Linux answers).
+fn new_name(r: &Resolved) -> Result<(), i32> {
+    if r.rel.is_empty() {
+        return Err(EEXIST);
+    }
+    if r.slash {
+        return Err(match libos::fs::metadata(&r.host) {
+            Ok(m) if m.is_dir() => EEXIST,
+            Ok(_) => ENOTDIR,
+            Err(_) => ENOENT,
+        });
+    }
+    Ok(())
 }
 
 /// One subscription of `poll_oneoff`.

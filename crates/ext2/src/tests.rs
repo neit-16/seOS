@@ -207,6 +207,10 @@ fn reads_what_mke2fs_populated() {
     std::fs::create_dir_all(tree.join("bin")).unwrap();
     std::fs::write(tree.join("bin/prog"), pattern(70_000, 9)).unwrap();
     std::fs::write(tree.join("readme"), b"hi").unwrap();
+    // ADR-41: links as Linux makes them, a fast one (in the inode) and one in a block.
+    let long = "x/".repeat(40) + "end";
+    std::os::unix::fs::symlink("/etc", tree.join("out")).unwrap();
+    std::os::unix::fs::symlink(&long, tree.join("long")).unwrap();
     let img = tmp.join("pop.img");
     let out = tool("mke2fs")
         .args([
@@ -238,6 +242,96 @@ fn reads_what_mke2fs_populated() {
     let readme = fs.resolve("/readme").unwrap();
     assert_eq!(fs.stat(readme).unwrap().kind, Kind::File);
     assert_eq!(fs.resolve("/bin/missing"), Err(Error::NotFound));
+    let out = fs.resolve("/out").unwrap();
+    assert_eq!(fs.stat(out).unwrap().kind, Kind::Symlink);
+    assert_eq!(fs.readlink(out).unwrap(), "/etc");
+    let l = fs.resolve("/long").unwrap();
+    assert_eq!(fs.readlink(l).unwrap(), long);
+    // Never read as data: the inode's target bytes are no block numbers.
+    assert_eq!(fs.read(out, 0, &mut buf), Err(Error::Invalid));
+    assert_eq!(fs.readlink(readme), Err(Error::Invalid));
+}
+
+/// ADR-41: symbolic links (fast and in a block) and hard links, made, read, removed; the
+/// image stays clean for e2fsck and every block and inode comes back.
+#[test]
+fn symlinks_and_hard_links() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let mut fs = Ext2::mount(Image(fresh_image(&tmp, 8))).unwrap();
+    let now = 1_700_000_000;
+    let free = fs.statfs().1;
+    let link = Owner { perm: 0o777, ..ME };
+    let short = fs.symlink(ROOT, "short", "target", link, now).unwrap();
+    let long = "d/".repeat(100);
+    let slow = fs.symlink(ROOT, "slow", &long, link, now).unwrap();
+    assert_eq!(fs.readlink(short).unwrap(), "target");
+    assert_eq!(fs.readlink(slow).unwrap(), long);
+    assert_eq!(fs.stat(short).unwrap().kind, Kind::Symlink);
+    assert_eq!(fs.stat(short).unwrap().size, 6);
+    assert_eq!(
+        fs.symlink(ROOT, "short", "x", link, now),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        fs.symlink(ROOT, "e", "", link, now),
+        Err(Error::NameTooLong)
+    );
+    let huge = "a".repeat(SYMLINK_MAX + 1);
+    assert_eq!(
+        fs.symlink(ROOT, "h", &huge, link, now),
+        Err(Error::NameTooLong)
+    );
+    let kinds: Vec<_> = {
+        let mut v = Vec::new();
+        let mut pos = 0;
+        while let Some((e, next)) = fs.readdir(ROOT, pos).unwrap() {
+            v.push((e.name, e.kind));
+            pos = next;
+        }
+        v
+    };
+    assert!(kinds.contains(&("short".into(), Kind::Symlink)));
+    let mut buf = [0u8; 8];
+    assert_eq!(fs.read(short, 0, &mut buf), Err(Error::Invalid));
+    assert_eq!(fs.write(slow, 0, b"x", now), Err(Error::Invalid));
+    assert_eq!(fs.truncate(short, 0, now), Err(Error::Invalid));
+    // Times change on the link itself.
+    fs.set_times(short, None, Some((now - 200, 5))).unwrap();
+    assert_eq!(fs.stat(short).unwrap().mtime, now - 200);
+    assert_eq!(fs.readlink(short).unwrap(), "target");
+    // Hard links: one inode, two names, two links; freed with its last name.
+    let sub = fs.mkdir(ROOT, "sub", DIR, now).unwrap();
+    let file = fs.create(ROOT, "file", ME, now).unwrap();
+    fs.write(file, 0, &pattern(10_000, 1), now).unwrap();
+    fs.link(sub, "again", file, now).unwrap();
+    assert_eq!(fs.resolve("/sub/again").unwrap(), file);
+    assert_eq!(fs.stat(file).unwrap().links, 2);
+    assert_eq!(fs.link(sub, "again", file, now), Err(Error::Exists));
+    assert_eq!(fs.link(ROOT, "file", file, now), Err(Error::Exists));
+    assert_eq!(fs.link(ROOT, "d", sub, now), Err(Error::IsDir));
+    fs.link(ROOT, "short2", short, now).unwrap();
+    let short2 = fs.resolve("/short2").unwrap();
+    assert_eq!(short2, short);
+    assert_eq!(fs.readlink(short2).unwrap(), "target");
+    fs.sync().unwrap();
+    fsck(&tmp, &fs.blocks_mut().0.clone());
+    fs.unlink(ROOT, "file", now).unwrap();
+    let mut back = vec![0u8; 10_000];
+    assert_eq!(fs.read(file, 0, &mut back).unwrap(), 10_000);
+    assert!(back == pattern(10_000, 1));
+    assert_eq!(fs.stat(file).unwrap().links, 1);
+    fs.unlink(sub, "again", now).unwrap();
+    fs.rmdir(ROOT, "sub", now).unwrap();
+    for name in ["short", "short2", "slow"] {
+        fs.unlink(ROOT, name, now).unwrap();
+    }
+    fs.sync().unwrap();
+    assert_eq!(fs.statfs().1, free, "every block given back");
+    fsck(&tmp, &fs.blocks_mut().0.clone());
 }
 
 /// Removed on drop: each run used to leave ~35 MiB of images in the temp dir.
