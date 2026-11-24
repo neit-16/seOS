@@ -186,6 +186,7 @@ fn ls(path: &str, long: bool) -> i64 {
                 perm: m.perm,
                 uid: m.uid,
                 gid: m.gid,
+                ino: m.ino,
             }]
         }
         Ok(_) => match fs::read_dir(path) {

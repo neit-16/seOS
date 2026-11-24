@@ -1,13 +1,19 @@
 //! WASI files (ADR-37): the directories a module was given (preopened at fds 3...)
 //! and what it opens below them. Every path goes through `sandbox::join`, so none leads above
-//! the directory it starts from; the module's descriptors are this table's only, so a made-up
-//! one names nothing. `fs` checks the user's permissions on top, and has no symbolic links to
-//! follow (`ext2::Kind::Other`).
+//! the directory descriptor it starts from; the module's descriptors are this table's only, so
+//! a made-up one names nothing. `fs` checks the user's permissions on top, and has no symbolic
+//! links to follow (`ext2::Kind::Other`).
 //!
 //! ADR-38: sockets. WASI Preview 1 has no call that opens one, so the import
 //! module `seos` adds `listen` and `connect`, allowed by the module's `net` rules only; the
 //! descriptor they give works with `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown`,
 //! `fd_read`, `fd_write` and `fd_close`. `net`'s firewall applies as to any program.
+//!
+//! ADR-40: all of WASI Preview 1, checked by the official `wasi-testsuite`.
+//! stdin, stdout and stderr are descriptors like the others (closed, renumbered); each
+//! descriptor keeps its flags (`APPEND`, `NONBLOCK`, `SYNC`) and what it was opened for
+//! (reading, writing), from which its rights are reported. Links: seOS has none (ADR-37), so
+//! `path_link` and `path_symlink` answer `ENOTSUP` and `path_readlink` says no file is one.
 
 use alloc::format;
 use alloc::string::String;
@@ -16,59 +22,162 @@ use alloc::vec::Vec;
 
 use libos::fs::{File, Kind};
 use libos::net::{Shutdown, TcpListener, TcpStream};
+use libos::{PollFd, Source};
 use wasmi::{Caller, Linker};
 
 use crate::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory, refuel};
 
 const EACCES: i32 = 2;
 const EADDRINUSE: i32 = 3;
+const EAGAIN: i32 = 6;
 const ECONNREFUSED: i32 = 14;
 const ECONNRESET: i32 = 15;
-const ENOTCONN: i32 = 53;
-const ENOTSOCK: i32 = 57;
-const ETIMEDOUT: i32 = 73;
 const EEXIST: i32 = 20;
+const EFBIG: i32 = 22;
 const EIO: i32 = 29;
 const EISDIR: i32 = 31;
 const EMFILE: i32 = 33;
+const ENAMETOOLONG: i32 = 37;
 const ENOENT: i32 = 44;
 const ENOMEM: i32 = 48;
 const ENOSPC: i32 = 51;
-const ENOSYS: i32 = 52;
+const ENOTCONN: i32 = 53;
 const ENOTDIR: i32 = 54;
 const ENOTEMPTY: i32 = 55;
+const ENOTSOCK: i32 = 57;
+const ENOTSUP: i32 = 58;
+const ESPIPE: i32 = 70;
+const ETIMEDOUT: i32 = 73;
 const ENOTCAPABLE: i32 = 76;
 
 /// `filetype` values.
+const UNKNOWN: u8 = 0;
 const CHARACTER_DEVICE: u8 = 2;
 const DIRECTORY: u8 = 3;
 const REGULAR_FILE: u8 = 4;
 const SOCKET_STREAM: u8 = 6;
-/// `oflags`, `fdflags` and the rights bit for writing.
+/// `oflags`.
 const O_CREAT: u32 = 1;
 const O_DIRECTORY: u32 = 2;
 const O_EXCL: u32 = 4;
 const O_TRUNC: u32 = 8;
-const FD_APPEND: u32 = 1;
-const RIGHT_FD_WRITE: u64 = 1 << 6;
+/// `fdflags`.
+const FD_APPEND: u16 = 1;
+const FD_DSYNC: u16 = 2;
+const FD_NONBLOCK: u16 = 4;
+const FD_RSYNC: u16 = 8;
+const FD_SYNC: u16 = 16;
+const FD_ALL: u16 = 31;
+/// `fstflags`.
+const ATIM: u32 = 1;
+const ATIM_NOW: u32 = 2;
+const MTIM: u32 = 4;
+const MTIM_NOW: u32 = 8;
+/// `riflags`, `roflags`.
+const RECV_PEEK: u32 = 1;
+const RECV_WAITALL: u32 = 2;
+/// Event types of `poll_oneoff`.
+const EVENT_CLOCK: u8 = 0;
+const EVENT_FD_READ: u8 = 1;
+const EVENT_FD_WRITE: u8 = 2;
+const EVENT_HANGUP: u16 = 1;
+
+/// Rights, by bit.
+mod right {
+    pub const FD_DATASYNC: u64 = 1 << 0;
+    pub const FD_READ: u64 = 1 << 1;
+    pub const FD_SEEK: u64 = 1 << 2;
+    pub const FD_FDSTAT_SET_FLAGS: u64 = 1 << 3;
+    pub const FD_SYNC: u64 = 1 << 4;
+    pub const FD_TELL: u64 = 1 << 5;
+    pub const FD_WRITE: u64 = 1 << 6;
+    pub const FD_ADVISE: u64 = 1 << 7;
+    pub const FD_ALLOCATE: u64 = 1 << 8;
+    /// `path_create_directory` (9) to `path_filestat_get` (18), `fd_readdir` (14) among them.
+    pub const PATH_9_TO_18: u64 = 0x7fe00;
+    pub const PATH_FILESTAT_SET_TIMES: u64 = 1 << 20;
+    pub const FD_FILESTAT_GET: u64 = 1 << 21;
+    pub const FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
+    pub const FD_FILESTAT_SET_TIMES: u64 = 1 << 23;
+    pub const PATH_SYMLINK: u64 = 1 << 24;
+    pub const PATH_REMOVE_DIRECTORY: u64 = 1 << 25;
+    pub const PATH_UNLINK_FILE: u64 = 1 << 26;
+    pub const POLL_FD_READWRITE: u64 = 1 << 27;
+    pub const SOCK_SHUTDOWN: u64 = 1 << 28;
+    pub const SOCK_ACCEPT: u64 = 1 << 29;
+
+    pub const FILE: u64 = FD_DATASYNC
+        | FD_READ
+        | FD_SEEK
+        | FD_FDSTAT_SET_FLAGS
+        | FD_SYNC
+        | FD_TELL
+        | FD_WRITE
+        | FD_ADVISE
+        | FD_ALLOCATE
+        | FD_FILESTAT_GET
+        | FD_FILESTAT_SET_SIZE
+        | FD_FILESTAT_SET_TIMES
+        | POLL_FD_READWRITE;
+    /// Not `path_filestat_set_size` (no call uses it in Preview 1) nor seeking.
+    pub const DIR: u64 = FD_DATASYNC
+        | FD_FDSTAT_SET_FLAGS
+        | FD_SYNC
+        | PATH_9_TO_18
+        | PATH_FILESTAT_SET_TIMES
+        | FD_FILESTAT_GET
+        | FD_FILESTAT_SET_TIMES
+        | PATH_SYMLINK
+        | PATH_REMOVE_DIRECTORY
+        | PATH_UNLINK_FILE
+        | POLL_FD_READWRITE;
+    /// No seek or tell: what wasi-libc's `isatty` looks for.
+    pub const STDIO: u64 =
+        FD_READ | FD_WRITE | FD_FDSTAT_SET_FLAGS | FD_FILESTAT_GET | POLL_FD_READWRITE;
+    pub const SOCKET: u64 = FD_READ
+        | FD_WRITE
+        | FD_FDSTAT_SET_FLAGS
+        | FD_FILESTAT_GET
+        | POLL_FD_READWRITE
+        | SOCK_SHUTDOWN
+        | SOCK_ACCEPT;
+}
+
 /// Open descriptors a module may hold.
 const MAX_FDS: usize = 64;
 
 /// The WASI calls this file defines.
 pub const NAMES: &[&str] = &[
-    "fd_write",
-    "fd_read",
-    "fd_seek",
+    "fd_advise",
+    "fd_allocate",
     "fd_close",
+    "fd_datasync",
+    "fd_fdstat_get",
+    "fd_fdstat_set_flags",
+    "fd_fdstat_set_rights",
+    "fd_filestat_get",
+    "fd_filestat_set_size",
+    "fd_filestat_set_times",
+    "fd_pread",
     "fd_prestat_get",
     "fd_prestat_dir_name",
-    "fd_fdstat_get",
-    "fd_filestat_get",
+    "fd_pwrite",
+    "fd_read",
     "fd_readdir",
-    "path_open",
-    "path_filestat_get",
+    "fd_renumber",
+    "fd_seek",
+    "fd_sync",
+    "fd_tell",
+    "fd_write",
     "path_create_directory",
+    "path_filestat_get",
+    "path_filestat_set_times",
+    "path_link",
+    "path_open",
+    "path_readlink",
     "path_remove_directory",
+    "path_rename",
+    "path_symlink",
     "path_unlink_file",
     "poll_oneoff",
     "sock_accept",
@@ -80,36 +189,59 @@ pub const NAMES: &[&str] = &[
 pub const SEOS: &str = "seos";
 
 enum Entry {
-    /// A directory: the given one it lies in (index in `roots`) and its components below it.
+    /// stdin (0), stdout (1) or stderr (2), wherever the descriptor now is.
+    Stdio(usize),
+    /// A directory: the given one it lies in (index in `roots`) and its components below it;
+    /// `preopen` while it is a given directory's own descriptor (`fd_prestat_get`).
     Dir {
         root: usize,
         rel: Vec<String>,
+        preopen: bool,
     },
     File {
         file: File,
         pos: u64,
+        read: bool,
+        write: bool,
     },
     Listener(TcpListener),
     Stream(TcpStream),
 }
 
+struct Desc {
+    entry: Entry,
+    /// WASI `fdflags`.
+    flags: u16,
+}
+
 pub struct Files {
     /// Each given directory: its path in the system, and the path the module sees.
     roots: Vec<(String, String)>,
-    /// Indexed by descriptor; 0-2 are stdin, stdout and stderr (not here).
-    fds: Vec<Option<Entry>>,
+    /// Indexed by descriptor.
+    fds: Vec<Option<Desc>>,
     /// What the module was given; its `net` rules decide `listen` and `connect`.
     grants: sandbox::Grants,
+}
+
+/// A path below a directory descriptor: the given directory it is in, its components, its
+/// path in the system, and whether it ended with `/` (then it must be a directory).
+struct Resolved {
+    root: usize,
+    rel: Vec<String>,
+    host: String,
+    slash: bool,
 }
 
 impl Files {
     pub fn new(mut grants: sandbox::Grants) -> Files {
         let roots = core::mem::take(&mut grants.dirs);
-        let mut fds: Vec<Option<Entry>> = vec![None, None, None];
+        let desc = |entry| Some(Desc { entry, flags: 0 });
+        let mut fds: Vec<Option<Desc>> = (0..3).map(|n| desc(Entry::Stdio(n))).collect();
         for root in 0..roots.len() {
-            fds.push(Some(Entry::Dir {
+            fds.push(desc(Entry::Dir {
                 root,
                 rel: Vec::new(),
+                preopen: true,
             }));
         }
         Files { roots, fds, grants }
@@ -124,33 +256,50 @@ impl Files {
         }
     }
 
-    fn get(&mut self, fd: u32) -> Option<&mut Entry> {
+    fn desc(&mut self, fd: u32) -> Option<&mut Desc> {
         self.fds.get_mut(fd as usize)?.as_mut()
     }
 
-    fn add(&mut self, e: Entry) -> Result<u32, i32> {
-        if let Some(i) = self.fds.iter().skip(3).position(Option::is_none) {
-            self.fds[i + 3] = Some(e);
-            return Ok(i as u32 + 3);
+    fn get(&mut self, fd: u32) -> Option<&mut Entry> {
+        self.desc(fd).map(|d| &mut d.entry)
+    }
+
+    fn add(&mut self, entry: Entry, flags: u16) -> Result<u32, i32> {
+        let desc = Some(Desc { entry, flags });
+        if let Some(i) = self.fds.iter().position(Option::is_none) {
+            self.fds[i] = desc;
+            return Ok(i as u32);
         }
         if self.fds.len() >= MAX_FDS {
             return Err(EMFILE);
         }
-        self.fds.push(Some(e));
+        self.fds.push(desc);
         Ok(self.fds.len() as u32 - 1)
     }
 
-    /// `path` below directory `dirfd`: the given directory it is in, its components, and its
-    /// path in the system.
-    fn resolve(&mut self, dirfd: u32, path: &str) -> Result<(usize, Vec<String>, String), i32> {
-        let (root, rel) = match self.get(dirfd) {
-            Some(Entry::Dir { root, rel }) => (*root, rel.clone()),
+    /// `path` below directory `dirfd`. `..` may not lead above `dirfd` itself (as cap-std):
+    /// a directory descriptor is a capability for what is below it only.
+    fn resolve(&mut self, dirfd: u32, path: &str) -> Result<Resolved, i32> {
+        let (root, mut rel) = match self.get(dirfd) {
+            Some(Entry::Dir { root, rel, .. }) => (*root, rel.clone()),
             Some(_) => return Err(ENOTDIR),
             None => return Err(EBADF),
         };
-        let rel = sandbox::join(&rel, path).map_err(|_| ENOTCAPABLE)?;
+        if path.contains('\0') {
+            return Err(EINVAL);
+        }
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        rel.extend(sandbox::join(&[], path).map_err(|_| ENOTCAPABLE)?);
         let host = self.host(root, &rel);
-        Ok((root, rel, host))
+        let slash = path.ends_with('/');
+        Ok(Resolved {
+            root,
+            rel,
+            host,
+            slash,
+        })
     }
 }
 
@@ -169,12 +318,20 @@ fn errno(e: libos::Error) -> i32 {
         Refused => ECONNREFUSED,
         TimedOut => ETIMEDOUT,
         Closed => ECONNRESET,
+        WouldBlock => EAGAIN,
+        TooLarge => ENAMETOOLONG,
+        BadRequest => EINVAL,
         _ => EIO,
     }
 }
 
 fn put(c: &mut Caller<'_, Wasi>, at: u32, data: &[u8]) -> bool {
     memory(c).is_some_and(|m| m.write(c, at as usize, data).is_ok())
+}
+
+/// `SUCCESS` once `data` is at `at`.
+fn reply(c: &mut Caller<'_, Wasi>, at: u32, data: &[u8]) -> i32 {
+    if put(c, at, data) { SUCCESS } else { EFAULT }
 }
 
 fn get_bytes(c: &Caller<'_, Wasi>, at: u32, len: u32) -> Option<Vec<u8>> {
@@ -199,15 +356,26 @@ fn iovecs(c: &Caller<'_, Wasi>, at: u32, n: u32) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
-/// A `filestat` (64 bytes): type, size, times (ns); no device or inode numbers.
-fn filestat(filetype: u8, size: u64, mtime_s: u64) -> [u8; 64] {
+/// `path` below `fd`, read from the module's memory.
+fn path_at(c: &mut Caller<'_, Wasi>, fd: u32, at: u32, len: u32) -> Result<Resolved, i32> {
+    let path = get_str(c, at, len)?;
+    c.data_mut().files.resolve(fd, &path)
+}
+
+/// A `filestat` (64 bytes): device, inode, type, links, size, times (ns).
+fn filestat(filetype: u8, meta: Option<&libos::fs::Metadata>) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[16] = filetype;
     b[24..32].copy_from_slice(&1u64.to_le_bytes());
-    b[32..40].copy_from_slice(&size.to_le_bytes());
-    let ns = (mtime_s * 1_000_000_000).to_le_bytes();
-    for at in [40, 48, 56] {
-        b[at..at + 8].copy_from_slice(&ns);
+    if let Some(m) = meta {
+        let ns = |s: u64, n: u32| s.saturating_mul(1_000_000_000).saturating_add(n as u64);
+        b[0..8].copy_from_slice(&(m.dev as u64).to_le_bytes());
+        b[8..16].copy_from_slice(&m.ino.to_le_bytes());
+        b[32..40].copy_from_slice(&m.size.to_le_bytes());
+        b[40..48].copy_from_slice(&ns(m.atime, m.atime_ns).to_le_bytes());
+        let mtime = ns(m.mtime, m.mtime_ns).to_le_bytes();
+        b[48..56].copy_from_slice(&mtime);
+        b[56..64].copy_from_slice(&mtime);
     }
     b
 }
@@ -216,12 +384,186 @@ fn file_type(kind: Kind) -> u8 {
     match kind {
         Kind::Dir => DIRECTORY,
         Kind::File => REGULAR_FILE,
-        Kind::Other => 0,
+        Kind::Other => UNKNOWN,
     }
 }
 
 fn stat_of(meta: &libos::fs::Metadata) -> [u8; 64] {
-    filestat(file_type(meta.kind), meta.size, meta.mtime)
+    filestat(file_type(meta.kind), Some(meta))
+}
+
+/// What `fd_filestat_get` and `path_filestat_get` say of a path.
+fn stat_path(host: &str, slash: bool) -> Result<[u8; 64], i32> {
+    let m = libos::fs::metadata(host).map_err(errno)?;
+    if slash && !m.is_dir() {
+        return Err(ENOTDIR);
+    }
+    Ok(stat_of(&m))
+}
+
+/// Seconds and nanoseconds since the Unix epoch, now (`fstflags` `*_NOW`).
+fn now_wall(c: &mut Caller<'_, Wasi>) -> (u64, u32) {
+    let ns = crate::realtime_ns(c.data_mut());
+    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+}
+
+/// The times `fstflags` asks for: `ATIM` and `ATIM_NOW` together are wrong, as are unknown
+/// bits.
+type Times = (Option<(u64, u32)>, Option<(u64, u32)>);
+fn times(c: &mut Caller<'_, Wasi>, atim: u64, mtim: u64, flags: u32) -> Result<Times, i32> {
+    if flags & !(ATIM | ATIM_NOW | MTIM | MTIM_NOW) != 0
+        || flags & (ATIM | ATIM_NOW) == ATIM | ATIM_NOW
+        || flags & (MTIM | MTIM_NOW) == MTIM | MTIM_NOW
+    {
+        return Err(EINVAL);
+    }
+    let now = now_wall(c);
+    let split = |ns: u64| (ns / 1_000_000_000, (ns % 1_000_000_000) as u32);
+    let pick = |set: u32, set_now: u32, value: u64| {
+        if flags & set != 0 {
+            Some(split(value))
+        } else if flags & set_now != 0 {
+            Some(now)
+        } else {
+            None
+        }
+    };
+    Ok((pick(ATIM, ATIM_NOW, atim), pick(MTIM, MTIM_NOW, mtim)))
+}
+
+fn set_times_path(host: &str, (atime, mtime): Times) -> i32 {
+    if atime.is_none() && mtime.is_none() {
+        return libos::fs::metadata(host).map_or_else(errno, |_| SUCCESS);
+    }
+    match File::open(host) {
+        Ok(mut f) => f.set_times(atime, mtime).map_or_else(errno, |()| SUCCESS),
+        Err(e) => errno(e),
+    }
+}
+
+/// Reads into the module's iovecs from `read` (which returns what it read, 0 at the end);
+/// stops at a short read. The total.
+fn read_into(
+    c: &mut Caller<'_, Wasi>,
+    list: Vec<(u32, u32)>,
+    mut read: impl FnMut(&mut Caller<'_, Wasi>, &mut [u8]) -> Result<usize, i32>,
+) -> Result<u32, i32> {
+    let mut total = 0u32;
+    for (at, len) in list {
+        let mut buf = vec![0u8; len as usize];
+        let got = read(c, &mut buf)?;
+        if !put(c, at, &buf[..got]) {
+            return Err(EFAULT);
+        }
+        total += got as u32;
+        if got < len as usize {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// The module's iovecs, gathered.
+fn gather(c: &Caller<'_, Wasi>, iovs: u32, n: u32) -> Result<Vec<u8>, i32> {
+    let list = iovecs(c, iovs, n).ok_or(EFAULT)?;
+    let mut data = Vec::new();
+    for (at, len) in list {
+        data.extend(get_bytes(c, at, len).ok_or(EFAULT)?);
+    }
+    Ok(data)
+}
+
+/// Reads from a descriptor at its position (stdin, a file, a socket).
+fn read_fd(c: &mut Caller<'_, Wasi>, fd: u32, buf: &mut [u8]) -> Result<usize, i32> {
+    let desc = c.data_mut().files.desc(fd).ok_or(EBADF)?;
+    let nonblock = desc.flags & FD_NONBLOCK != 0;
+    match &mut desc.entry {
+        Entry::Stdio(0) => {
+            if nonblock {
+                let mut p = [PollFd::new(Source::Stdin, libos::poll::READ)];
+                if libos::poll(&mut p, Some(core::time::Duration::ZERO)).map_err(errno)? == 0 {
+                    return Err(EAGAIN);
+                }
+            }
+            libos::read_stdin(buf).map_err(errno)
+        }
+        Entry::Stdio(_) => Err(EBADF),
+        Entry::File {
+            file, pos, read, ..
+        } => {
+            if !*read {
+                return Err(EBADF);
+            }
+            let k = file.read(buf).map_err(errno)?;
+            *pos += k as u64;
+            Ok(k)
+        }
+        Entry::Stream(s) => s.read(buf).map_err(errno),
+        Entry::Dir { .. } => Err(EISDIR),
+        Entry::Listener(_) => Err(ENOTCONN),
+    }
+}
+
+/// Writes all of `data` to a descriptor (stdout, stderr, a file, a socket); a socket that does
+/// not block takes what it can. How much was written.
+fn write_fd(c: &mut Caller<'_, Wasi>, fd: u32, data: &[u8]) -> Result<usize, i32> {
+    let desc = c.data_mut().files.desc(fd).ok_or(EBADF)?;
+    let flags = desc.flags;
+    match &mut desc.entry {
+        Entry::Stdio(n @ (1 | 2)) => libos::stdio::write_fd(*n, data).map(|()| data.len()),
+        Entry::Stdio(_) => return Err(EBADF),
+        Entry::File {
+            file, pos, write, ..
+        } => {
+            if !*write {
+                return Err(EBADF);
+            }
+            file.write_all(data).map_err(errno)?;
+            // With APPEND, `fs` wrote at the end: the position is there now.
+            *pos = if flags & FD_APPEND != 0 {
+                file.metadata().map_err(errno)?.size
+            } else {
+                *pos + data.len() as u64
+            };
+            if flags & (FD_SYNC | FD_DSYNC | FD_RSYNC) != 0 {
+                libos::fs::sync().map_err(errno)?;
+            }
+            Ok(data.len())
+        }
+        Entry::Stream(s) if flags & FD_NONBLOCK != 0 && !data.is_empty() => s.write(data),
+        Entry::Stream(s) => s.write_all(data).map(|()| data.len()),
+        Entry::Dir { .. } => return Err(EISDIR),
+        Entry::Listener(_) => return Err(ENOTCONN),
+    }
+    .map_err(errno)
+}
+
+/// The type of stdin, stdout or stderr: a terminal (the console or SSH's pty), or a file or
+/// pipe (not a terminal: `isatty` says no, and programs print for a program to read).
+fn stdio_type(n: usize) -> u8 {
+    match libos::stdio::fd(n) {
+        libos::stdio::Fd::Console => CHARACTER_DEVICE,
+        libos::stdio::Fd::Fs(_) => UNKNOWN,
+    }
+}
+
+/// What `fd_fdstat_get` says: type, flags, rights base and inheriting.
+fn fdstat(d: &Desc) -> (u8, u64, u64) {
+    match &d.entry {
+        Entry::Stdio(n) => (stdio_type(*n), right::STDIO, 0),
+        Entry::Dir { .. } => (DIRECTORY, right::DIR, right::DIR | right::FILE),
+        Entry::File { read, write, .. } => {
+            let mut r = right::FILE;
+            if !read {
+                r &= !right::FD_READ;
+            }
+            if !write {
+                r &= !(right::FD_WRITE | right::FD_ALLOCATE | right::FD_FILESTAT_SET_SIZE);
+            }
+            (REGULAR_FILE, r, 0)
+        }
+        Entry::Listener(_) | Entry::Stream(_) => (SOCKET_STREAM, right::SOCKET, 0),
+    }
 }
 
 pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
@@ -229,57 +571,100 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_prestat_get",
         |mut c: Caller<'_, Wasi>, fd: u32, out: u32| {
-            let i = fd.wrapping_sub(3) as usize;
-            let Some((_, name)) = c.data().files.roots.get(i) else {
-                return EBADF;
+            let files = &mut c.data_mut().files;
+            let root = match files.get(fd) {
+                Some(Entry::Dir {
+                    root,
+                    preopen: true,
+                    ..
+                }) => *root,
+                // Not a preopen: EBADF, which ends wasi-libc's scan of the preopens (any other
+                // errno makes it exit with code 71: a listener at fd 4 ended web.wasm so).
+                _ => return EBADF,
             };
+            let len = files.roots[root].1.len() as u32;
             let mut b = [0u8; 8];
-            b[4..].copy_from_slice(&(name.len() as u32).to_le_bytes());
-            if put(&mut c, out, &b) {
-                SUCCESS
-            } else {
-                EFAULT
-            }
+            b[4..].copy_from_slice(&len.to_le_bytes());
+            reply(&mut c, out, &b)
         },
     )?;
     l.func_wrap(
         WASI,
         "fd_prestat_dir_name",
         |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| {
-            let i = fd.wrapping_sub(3) as usize;
-            let Some((_, name)) = c.data().files.roots.get(i).cloned() else {
-                return EBADF;
+            let files = &mut c.data_mut().files;
+            let root = match files.get(fd) {
+                Some(Entry::Dir {
+                    root,
+                    preopen: true,
+                    ..
+                }) => *root,
+                // Not a preopen: EBADF, which ends wasi-libc's scan of the preopens (any other
+                // errno makes it exit with code 71: a listener at fd 4 ended web.wasm so).
+                _ => return EBADF,
             };
-            let n = name.len().min(len as usize);
-            if put(&mut c, at, &name.as_bytes()[..n]) {
-                SUCCESS
-            } else {
-                EFAULT
+            let name = files.roots[root].1.clone();
+            if (len as usize) < name.len() {
+                return ENAMETOOLONG;
             }
+            reply(&mut c, at, name.as_bytes())
         },
     )?;
     l.func_wrap(
         WASI,
         "fd_fdstat_get",
         |mut c: Caller<'_, Wasi>, fd: u32, out: u32| {
-            let filetype = match fd {
-                0..=2 => CHARACTER_DEVICE,
-                _ => match c.data_mut().files.get(fd) {
-                    Some(Entry::Dir { .. }) => DIRECTORY,
-                    Some(Entry::File { .. }) => REGULAR_FILE,
-                    Some(_) => SOCKET_STREAM,
-                    None => return EBADF,
-                },
+            let Some(d) = c.data_mut().files.desc(fd) else {
+                return EBADF;
             };
-            // Every right: what a descriptor may do is decided here and by `fs`, not by rights.
+            let (filetype, base, inheriting) = fdstat(d);
             let mut b = [0u8; 24];
             b[0] = filetype;
-            b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-            b[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-            if put(&mut c, out, &b) {
-                SUCCESS
+            b[2..4].copy_from_slice(&d.flags.to_le_bytes());
+            b[8..16].copy_from_slice(&base.to_le_bytes());
+            b[16..24].copy_from_slice(&inheriting.to_le_bytes());
+            reply(&mut c, out, &b)
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_fdstat_set_flags",
+        |mut c: Caller<'_, Wasi>, fd: u32, flags: u32| {
+            let Ok(flags) = u16::try_from(flags).map_err(drop).and_then(|f| match f {
+                f if f & !FD_ALL != 0 => Err(()),
+                f => Ok(f),
+            }) else {
+                return EINVAL;
+            };
+            let Some(d) = c.data_mut().files.desc(fd) else {
+                return EBADF;
+            };
+            let nonblock = flags & FD_NONBLOCK != 0;
+            let done = match &mut d.entry {
+                Entry::File { file, .. } => file.set_append(flags & FD_APPEND != 0),
+                Entry::Stream(s) => s.set_nonblocking(nonblock),
+                Entry::Listener(s) => s.set_nonblocking(nonblock),
+                Entry::Stdio(_) | Entry::Dir { .. } => Ok(()),
+            };
+            match done {
+                Ok(()) => {
+                    d.flags = flags;
+                    SUCCESS
+                }
+                Err(e) => errno(e),
+            }
+        },
+    )?;
+    // Rights are not narrowed here: what a descriptor may do is decided by what it was opened
+    // for and by `fs` (as wasmtime, which answers the same).
+    l.func_wrap(
+        WASI,
+        "fd_fdstat_set_rights",
+        |mut c: Caller<'_, Wasi>, fd: u32, _base: u64, _inheriting: u64| {
+            if c.data_mut().files.desc(fd).is_some() {
+                ENOTSUP
             } else {
-                EFAULT
+                EBADF
             }
         },
     )?;
@@ -287,35 +672,123 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "fd_filestat_get",
         |mut c: Caller<'_, Wasi>, fd: u32, out: u32| {
-            let stat = match fd {
-                0..=2 => filestat(CHARACTER_DEVICE, 0, 0),
-                _ => {
-                    let files = &mut c.data_mut().files;
-                    let host = match files.get(fd) {
-                        Some(Entry::File { file, .. }) => match file.metadata() {
-                            Ok(m) => Ok(stat_of(&m)),
-                            Err(e) => Err(errno(e)),
+            let files = &mut c.data_mut().files;
+            let stat = match files.get(fd) {
+                Some(Entry::Stdio(n)) => Ok(filestat(stdio_type(*n), None)),
+                Some(Entry::File { file, .. }) => {
+                    file.metadata().map(|m| stat_of(&m)).map_err(errno)
+                }
+                Some(Entry::Dir { root, rel, .. }) => {
+                    let (root, rel) = (*root, rel.clone());
+                    stat_path(&files.host(root, &rel), false)
+                }
+                Some(_) => Ok(filestat(SOCKET_STREAM, None)),
+                None => Err(EBADF),
+            };
+            match stat {
+                Ok(s) => reply(&mut c, out, &s),
+                Err(e) => e,
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_filestat_set_size",
+        |mut c: Caller<'_, Wasi>, fd: u32, size: u64| match c.data_mut().files.get(fd) {
+            Some(Entry::File { file, write, .. }) => {
+                if !*write {
+                    return EBADF;
+                }
+                match file.set_len(size) {
+                    Ok(()) => SUCCESS,
+                    Err(libos::Error::TooLarge) => EFBIG,
+                    Err(e) => errno(e),
+                }
+            }
+            Some(Entry::Dir { .. }) => EISDIR,
+            Some(_) => EINVAL,
+            None => EBADF,
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_allocate",
+        |mut c: Caller<'_, Wasi>, fd: u32, offset: u64, len: u64| {
+            let Some(end) = offset.checked_add(len) else {
+                return EFBIG;
+            };
+            match c.data_mut().files.get(fd) {
+                Some(Entry::File { file, write, .. }) => {
+                    if !*write {
+                        return EBADF;
+                    }
+                    // seOS gives a file its blocks as it is written: room is only the size.
+                    match file.metadata() {
+                        Ok(m) if m.size >= end => SUCCESS,
+                        Ok(_) => match file.set_len(end) {
+                            Ok(()) => SUCCESS,
+                            Err(libos::Error::TooLarge) => EFBIG,
+                            Err(e) => errno(e),
                         },
-                        Some(Entry::Dir { root, rel }) => {
-                            let (root, rel) = (*root, rel.clone());
-                            let host = files.host(root, &rel);
-                            libos::fs::metadata(&host)
-                                .map(|m| stat_of(&m))
-                                .map_err(errno)
-                        }
-                        Some(_) => Ok(filestat(SOCKET_STREAM, 0, 0)),
-                        None => Err(EBADF),
-                    };
-                    match host {
-                        Ok(s) => s,
-                        Err(e) => return e,
+                        Err(e) => errno(e),
                     }
                 }
+                Some(Entry::Dir { .. }) => EISDIR,
+                Some(_) => ESPIPE,
+                None => EBADF,
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_advise",
+        |mut c: Caller<'_, Wasi>, fd: u32, _offset: u64, _len: u64, advice: u32| {
+            // A hint only (normal, sequential, random, will need, won't need, no reuse).
+            if advice > 5 {
+                return EINVAL;
+            }
+            match c.data_mut().files.get(fd) {
+                Some(Entry::File { .. }) => SUCCESS,
+                Some(Entry::Dir { .. }) => EISDIR,
+                Some(_) => ESPIPE,
+                None => EBADF,
+            }
+        },
+    )?;
+    for name in ["fd_sync", "fd_datasync"] {
+        l.func_wrap(WASI, name, |mut c: Caller<'_, Wasi>, fd: u32| {
+            refuel(&mut c);
+            match c.data_mut().files.get(fd) {
+                Some(Entry::File { .. } | Entry::Dir { .. }) => {
+                    libos::fs::sync().map_or_else(errno, |()| SUCCESS)
+                }
+                Some(_) => EINVAL,
+                None => EBADF,
+            }
+        })?;
+    }
+    l.func_wrap(
+        WASI,
+        "fd_filestat_set_times",
+        |mut c: Caller<'_, Wasi>, fd: u32, atim: u64, mtim: u64, flags: u32| {
+            let t = match times(&mut c, atim, mtim, flags) {
+                Ok(t) => t,
+                Err(e) => return e,
             };
-            if put(&mut c, out, &stat) {
-                SUCCESS
-            } else {
-                EFAULT
+            let files = &mut c.data_mut().files;
+            match files.get(fd) {
+                Some(Entry::File { file, .. }) => {
+                    if t.0.is_none() && t.1.is_none() {
+                        return SUCCESS;
+                    }
+                    file.set_times(t.0, t.1).map_or_else(errno, |()| SUCCESS)
+                }
+                Some(Entry::Dir { root, rel, .. }) => {
+                    let (root, rel) = (*root, rel.clone());
+                    set_times_path(&files.host(root, &rel), t)
+                }
+                Some(_) => EBADF,
+                None => EBADF,
             }
         },
     )?;
@@ -323,23 +796,34 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         WASI,
         "path_filestat_get",
         |mut c: Caller<'_, Wasi>, fd: u32, _flags: u32, at: u32, len: u32, out: u32| {
-            let path = match get_str(&c, at, len) {
-                Ok(p) => p,
+            let r = match path_at(&mut c, fd, at, len) {
+                Ok(r) => r,
                 Err(e) => return e,
             };
-            let host = match c.data_mut().files.resolve(fd, &path) {
-                Ok((_, _, h)) => h,
+            match stat_path(&r.host, r.slash) {
+                Ok(s) => reply(&mut c, out, &s),
+                Err(e) => e,
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_filestat_set_times",
+        |mut c: Caller<'_, Wasi>,
+         fd: u32,
+         _flags: u32,
+         at: u32,
+         len: u32,
+         atim: u64,
+         mtim: u64,
+         fst: u32| {
+            let r = match path_at(&mut c, fd, at, len) {
+                Ok(r) => r,
                 Err(e) => return e,
             };
-            match libos::fs::metadata(&host) {
-                Ok(m) => {
-                    if put(&mut c, out, &stat_of(&m)) {
-                        SUCCESS
-                    } else {
-                        EFAULT
-                    }
-                }
-                Err(e) => errno(e),
+            match times(&mut c, atim, mtim, fst) {
+                Ok(t) => set_times_path(&r.host, t),
+                Err(e) => e,
             }
         },
     )?;
@@ -356,32 +840,44 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
          _inheriting: u64,
          fdflags: u32,
          out: u32| {
-            let path = match get_str(&c, at, len) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let files = &mut c.data_mut().files;
-            let (root, rel, host) = match files.resolve(dirfd, &path) {
+            let r = match path_at(&mut c, dirfd, at, len) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let is_dir = libos::fs::metadata(&host).is_ok_and(|m| m.is_dir());
-            let entry = if oflags & O_DIRECTORY != 0 || (is_dir && oflags & O_CREAT == 0) {
-                if !is_dir {
-                    return if libos::fs::metadata(&host).is_ok() {
-                        ENOTDIR
-                    } else {
-                        ENOENT
-                    };
+            let Ok(fdflags) = u16::try_from(fdflags).map_err(drop).and_then(|f| match f {
+                f if f & !FD_ALL != 0 => Err(()),
+                f => Ok(f),
+            }) else {
+                return EINVAL;
+            };
+            let meta = libos::fs::metadata(&r.host);
+            let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
+            let exists = meta.is_ok();
+            let entry = if is_dir {
+                if oflags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+                    return EEXIST;
                 }
-                Entry::Dir { root, rel }
+                if oflags & O_TRUNC != 0 || rights & right::FD_WRITE != 0 {
+                    return EISDIR;
+                }
+                Entry::Dir {
+                    root: r.root,
+                    rel: r.rel,
+                    preopen: false,
+                }
+            } else if oflags & O_DIRECTORY != 0 || r.slash {
+                return if exists { ENOTDIR } else { ENOENT };
             } else {
                 use abi::fs::open;
+                let read = rights & right::FD_READ != 0;
+                let write = rights & right::FD_WRITE != 0;
+                let creating = oflags & O_CREAT != 0 && (!exists || oflags & O_EXCL != 0);
                 let mut flags = 0;
-                if rights & RIGHT_FD_WRITE != 0 || oflags & (O_CREAT | O_TRUNC) != 0 {
+                // `fs` creates and empties through a handle open for writing only.
+                if write || creating || oflags & O_TRUNC != 0 {
                     flags |= open::WRITE;
                 }
-                if oflags & O_CREAT != 0 {
+                if oflags & O_CREAT != 0 && flags & open::WRITE != 0 {
                     flags |= open::CREATE;
                 }
                 if oflags & O_TRUNC != 0 {
@@ -391,23 +887,19 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                     flags |= open::EXCLUSIVE;
                 }
                 if fdflags & FD_APPEND != 0 {
-                    flags |= open::WRITE | open::APPEND;
+                    flags |= open::APPEND;
                 }
-                match File::open_flags(&host, flags) {
-                    Ok(file) => Entry::File { file, pos: 0 },
+                match File::open_flags(&r.host, flags) {
+                    Ok(file) => Entry::File {
+                        file,
+                        pos: 0,
+                        read,
+                        write,
+                    },
                     Err(e) => return errno(e),
                 }
             };
-            match files.add(entry) {
-                Ok(fd) => {
-                    if put(&mut c, out, &fd.to_le_bytes()) {
-                        SUCCESS
-                    } else {
-                        EFAULT
-                    }
-                }
-                Err(e) => e,
-            }
+            give(&mut c, entry, fdflags, out)
         },
     )?;
     l.func_wrap(
@@ -418,40 +910,19 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
             let Some(list) = iovecs(&c, iovs, n) else {
                 return EFAULT;
             };
-            let mut total = 0u32;
-            for (at, len) in list {
-                let mut buf = vec![0u8; len as usize];
-                let got = if fd == 0 {
-                    libos::read_stdin(&mut buf)
-                } else {
-                    match c.data_mut().files.get(fd) {
-                        Some(Entry::File { file, pos }) => file.read(&mut buf).inspect(|&k| {
-                            *pos += k as u64;
-                        }),
-                        Some(Entry::Stream(s)) => s.read(&mut buf),
-                        Some(Entry::Dir { .. }) => return EISDIR,
-                        Some(Entry::Listener(_)) => return ENOTCONN,
-                        None => return EBADF,
-                    }
-                };
-                let got = match got {
-                    Ok(k) => k,
-                    Err(e) => return errno(e),
-                };
-                if !put(&mut c, at, &buf[..got]) {
-                    return EFAULT;
+            // stdin and sockets read once: waiting for more could wait for ever.
+            let once = !matches!(c.data_mut().files.get(fd), Some(Entry::File { .. }));
+            let mut first = true;
+            let total = read_into(&mut c, list, |c, buf| {
+                if once && !first {
+                    return Ok(0);
                 }
-                total += got as u32;
-                // A short read: what is there for now (stdin and sockets read once, as
-                // waiting for more could wait for ever).
-                if got < len as usize || fd == 0 || got == 0 {
-                    break;
-                }
-            }
-            if put(&mut c, out, &total.to_le_bytes()) {
-                SUCCESS
-            } else {
-                EFAULT
+                first = false;
+                read_fd(c, fd, buf)
+            });
+            match total {
+                Ok(t) => reply(&mut c, out, &t.to_le_bytes()),
+                Err(e) => e,
             }
         },
     )?;
@@ -460,35 +931,83 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         "fd_write",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, out: u32| {
             refuel(&mut c);
+            let data = match gather(&c, iovs, n) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            match write_fd(&mut c, fd, &data) {
+                Ok(k) => reply(&mut c, out, &(k as u32).to_le_bytes()),
+                Err(e) => e,
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_pread",
+        |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, offset: u64, out: u32| {
+            refuel(&mut c);
             let Some(list) = iovecs(&c, iovs, n) else {
                 return EFAULT;
             };
-            let mut total = 0u32;
-            for (at, len) in list {
-                let Some(data) = get_bytes(&c, at, len) else {
-                    return EFAULT;
-                };
-                let done = match fd {
-                    1 | 2 => libos::stdio::write_fd(fd as usize, &data),
-                    _ => match c.data_mut().files.get(fd) {
-                        Some(Entry::File { file, pos }) => file.write_all(&data).inspect(|()| {
-                            *pos += data.len() as u64;
-                        }),
-                        Some(Entry::Stream(s)) => s.write_all(&data),
-                        Some(Entry::Dir { .. }) => return EISDIR,
-                        Some(Entry::Listener(_)) => return ENOTCONN,
-                        None => return EBADF,
-                    },
-                };
-                if let Err(e) = done {
-                    return errno(e);
+            let pos = match c.data_mut().files.get(fd) {
+                Some(Entry::File {
+                    file, pos, read, ..
+                }) => {
+                    if !*read {
+                        return EBADF;
+                    }
+                    if let Err(e) = file.seek(offset) {
+                        return errno(e);
+                    }
+                    *pos
                 }
-                total += len;
+                Some(Entry::Dir { .. }) => return EISDIR,
+                Some(_) => return ESPIPE,
+                None => return EBADF,
+            };
+            let total = read_into(&mut c, list, |c, buf| match c.data_mut().files.get(fd) {
+                Some(Entry::File { file, .. }) => file.read(buf).map_err(errno),
+                _ => Err(EBADF),
+            });
+            // The position is the descriptor's, not this call's.
+            if let Some(Entry::File { file, .. }) = c.data_mut().files.get(fd) {
+                let _ = file.seek(pos);
             }
-            if put(&mut c, out, &total.to_le_bytes()) {
-                SUCCESS
-            } else {
-                EFAULT
+            match total {
+                Ok(t) => reply(&mut c, out, &t.to_le_bytes()),
+                Err(e) => e,
+            }
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "fd_pwrite",
+        |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, offset: u64, out: u32| {
+            refuel(&mut c);
+            let data = match gather(&c, iovs, n) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            let done = match c.data_mut().files.get(fd) {
+                // With APPEND, `fs` writes at the end, as Linux does.
+                Some(Entry::File {
+                    file, pos, write, ..
+                }) => {
+                    if !*write {
+                        return EBADF;
+                    }
+                    let pos = *pos;
+                    let r = file.seek(offset).and_then(|()| file.write_all(&data));
+                    let _ = file.seek(pos);
+                    r.map_err(errno)
+                }
+                Some(Entry::Dir { .. }) => Err(EISDIR),
+                Some(_) => Err(ESPIPE),
+                None => Err(EBADF),
+            };
+            match done {
+                Ok(()) => reply(&mut c, out, &(data.len() as u32).to_le_bytes()),
+                Err(e) => e,
             }
         },
     )?;
@@ -497,9 +1016,10 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
         "fd_seek",
         |mut c: Caller<'_, Wasi>, fd: u32, offset: i64, whence: u32, out: u32| {
             let (file, pos) = match c.data_mut().files.get(fd) {
-                Some(Entry::File { file, pos }) => (file, pos),
-                None if fd > 2 => return EBADF,
-                _ => return ESPIPE,
+                Some(Entry::File { file, pos, .. }) => (file, pos),
+                Some(Entry::Dir { .. }) => return EISDIR,
+                Some(_) => return ESPIPE,
+                None => return EBADF,
             };
             let base = match whence {
                 0 => 0,
@@ -517,25 +1037,50 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                 return errno(e);
             }
             *pos = new as u64;
-            if put(&mut c, out, &(new as u64).to_le_bytes()) {
-                SUCCESS
-            } else {
-                EFAULT
-            }
+            reply(&mut c, out, &(new as u64).to_le_bytes())
         },
     )?;
-    l.func_wrap(WASI, "fd_close", |mut c: Caller<'_, Wasi>, fd: u32| {
-        if fd <= 2 {
-            return SUCCESS;
+    l.func_wrap(
+        WASI,
+        "fd_tell",
+        |mut c: Caller<'_, Wasi>, fd: u32, out: u32| {
+            let pos = match c.data_mut().files.get(fd) {
+                Some(Entry::File { pos, .. }) => *pos,
+                Some(Entry::Dir { .. }) => return EISDIR,
+                Some(_) => return ESPIPE,
+                None => return EBADF,
+            };
+            reply(&mut c, out, &pos.to_le_bytes())
+        },
+    )?;
+    l.func_wrap(WASI, "fd_close", |mut c: Caller<'_, Wasi>, fd: u32| match c
+        .data_mut()
+        .files
+        .fds
+        .get_mut(fd as usize)
+    {
+        Some(slot @ Some(_)) => {
+            *slot = None;
+            SUCCESS
         }
-        match c.data_mut().files.fds.get_mut(fd as usize) {
-            Some(slot @ Some(_)) => {
-                *slot = None;
-                SUCCESS
-            }
-            _ => EBADF,
-        }
+        _ => EBADF,
     })?;
+    l.func_wrap(
+        WASI,
+        "fd_renumber",
+        |mut c: Caller<'_, Wasi>, from: u32, to: u32| {
+            let fds = &mut c.data_mut().files.fds;
+            let open = |fd: u32| fds.get(fd as usize).is_some_and(Option::is_some);
+            if !open(from) || !open(to) {
+                return EBADF;
+            }
+            if from != to {
+                // What was at `to` closes, as `dup2` does.
+                fds[to as usize] = fds[from as usize].take();
+            }
+            SUCCESS
+        },
+    )?;
     l.func_wrap(
         WASI,
         "fd_readdir",
@@ -543,7 +1088,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
             refuel(&mut c);
             let files = &mut c.data_mut().files;
             let host = match files.get(fd) {
-                Some(Entry::Dir { root, rel }) => {
+                Some(Entry::Dir { root, rel, .. }) => {
                     let (root, rel) = (*root, rel.clone());
                     files.host(root, &rel)
                 }
@@ -563,99 +1108,257 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
                 }
                 let mut d = [0u8; 24];
                 d[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-                d[8..16].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                d[8..16].copy_from_slice(&e.ino.to_le_bytes());
                 d[16..20].copy_from_slice(&(e.name.len() as u32).to_le_bytes());
                 d[20] = file_type(e.kind);
                 bytes.extend_from_slice(&d);
                 bytes.extend_from_slice(e.name.as_bytes());
             }
             bytes.truncate(len as usize);
-            if put(&mut c, buf, &bytes) && put(&mut c, out, &(bytes.len() as u32).to_le_bytes()) {
-                SUCCESS
+            if put(&mut c, buf, &bytes) {
+                reply(&mut c, out, &(bytes.len() as u32).to_le_bytes())
             } else {
                 EFAULT
             }
         },
     )?;
-    for (name, op) in [
-        ("path_create_directory", 0u8),
-        ("path_remove_directory", 1),
-        ("path_unlink_file", 2),
-    ] {
-        l.func_wrap(
-            WASI,
-            name,
-            move |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| {
-                let path = match get_str(&c, at, len) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                };
-                let host = match c.data_mut().files.resolve(fd, &path) {
-                    Ok((_, rel, h)) if !rel.is_empty() => h,
-                    // The given directory itself is not the module's to remove.
-                    Ok(_) => return ENOTCAPABLE,
-                    Err(e) => return e,
-                };
-                let done = match op {
-                    0 => libos::fs::create_dir(&host),
-                    1 => libos::fs::remove_dir(&host),
-                    _ => libos::fs::remove_file(&host),
-                };
-                done.map_or_else(errno, |()| SUCCESS)
+    l.func_wrap(
+        WASI,
+        "path_create_directory",
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+            Ok(r) if r.rel.is_empty() => EEXIST,
+            Ok(r) => libos::fs::create_dir(&r.host).map_or_else(errno, |()| SUCCESS),
+            Err(e) => e,
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_remove_directory",
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+            // The given directory itself is not the module's to remove.
+            Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
+            Ok(r) => libos::fs::remove_dir(&r.host).map_or_else(errno, |()| SUCCESS),
+            Err(e) => e,
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_unlink_file",
+        |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(&mut c, fd, at, len) {
+            Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
+            Ok(r) => match libos::fs::metadata(&r.host) {
+                Ok(m) if m.is_dir() => EISDIR,
+                Ok(_) if r.slash => ENOTDIR,
+                Ok(_) => libos::fs::remove_file(&r.host).map_or_else(errno, |()| SUCCESS),
+                Err(e) => errno(e),
             },
-        )?;
-    }
-    // Sleeping: clock subscriptions only (`std::thread::sleep`); waiting on descriptors is
-    // not offered yet (sockets).
+            Err(e) => e,
+        },
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_rename",
+        |mut c: Caller<'_, Wasi>,
+         fd: u32,
+         at: u32,
+         len: u32,
+         to_fd: u32,
+         to_at: u32,
+         to_len: u32| {
+            let (from, to) = match (
+                path_at(&mut c, fd, at, len),
+                path_at(&mut c, to_fd, to_at, to_len),
+            ) {
+                (Ok(f), Ok(t)) => (f, t),
+                (Err(e), _) | (_, Err(e)) => return e,
+            };
+            if from.rel.is_empty() || to.rel.is_empty() {
+                return ENOTCAPABLE;
+            }
+            match libos::fs::metadata(&from.host) {
+                Ok(m) if !m.is_dir() && (from.slash || to.slash) => return ENOTDIR,
+                Ok(_) => {}
+                Err(e) => return errno(e),
+            }
+            libos::fs::rename(&from.host, &to.host).map_or_else(errno, |()| SUCCESS)
+        },
+    )?;
+    // seOS has no links (ADR-37): none can be made, and no file is one.
+    l.func_wrap(
+        WASI,
+        "path_link",
+        |_: Caller<'_, Wasi>, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32| ENOTSUP,
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_symlink",
+        |_: Caller<'_, Wasi>, _: u32, _: u32, _: u32, _: u32, _: u32| ENOTSUP,
+    )?;
+    l.func_wrap(
+        WASI,
+        "path_readlink",
+        |mut c: Caller<'_, Wasi>,
+         fd: u32,
+         at: u32,
+         len: u32,
+         _buf: u32,
+         _buf_len: u32,
+         _out: u32| {
+            match path_at(&mut c, fd, at, len) {
+                Ok(r) => libos::fs::metadata(&r.host).map_or_else(errno, |_| EINVAL),
+                Err(e) => e,
+            }
+        },
+    )?;
     l.func_wrap(
         WASI,
         "poll_oneoff",
         |mut c: Caller<'_, Wasi>, subs: u32, events: u32, n: u32, out: u32| {
             refuel(&mut c);
-            if n == 0 {
-                return EINVAL;
-            }
-            let mut first: Option<(u64, u64)> = None; // (userdata, ns to wait)
-            for i in 0..n {
-                let Some(s) = get_bytes(&c, subs + i * 48, 48) else {
-                    return EFAULT;
-                };
-                if s[8] != 0 {
-                    return ENOSYS;
-                }
-                let word = |at: usize| u64::from_le_bytes(s[at..at + 8].try_into().unwrap());
-                let (userdata, timeout, abstime) = (word(0), word(24), s[40] & 1 != 0);
-                let now = libos::now().as_nanos() as u64;
-                let wait = if abstime {
-                    timeout.saturating_sub(now)
-                } else {
-                    timeout
-                };
-                if first.is_none_or(|(_, w)| wait < w) {
-                    first = Some((userdata, wait));
-                }
-            }
-            let (userdata, wait) = first.unwrap_or((0, 0));
-            let _ = libos::sleep(core::time::Duration::from_nanos(wait));
-            let mut e = [0u8; 32];
-            e[0..8].copy_from_slice(&userdata.to_le_bytes());
-            if put(&mut c, events, &e) && put(&mut c, out, &1u32.to_le_bytes()) {
-                SUCCESS
-            } else {
-                EFAULT
-            }
+            poll_oneoff(&mut c, subs, events, n, out)
         },
     )?;
     define_sockets(l)
 }
 
-const ESPIPE: i32 = 70;
+/// One subscription of `poll_oneoff`.
+enum Sub {
+    /// Userdata and the time to wait (ns).
+    Clock(u64, u64),
+    /// Userdata, event type, and what to wait on (`None`: an event already, with its errno
+    /// and byte count).
+    Fd(u64, u8, Result<Source, (i32, u64)>),
+}
+
+/// `poll_oneoff`: clocks, and reading or writing on descriptors. Files and stdout are always
+/// ready; stdin and sockets are waited on with `libos::poll`, until the first clock.
+fn poll_oneoff(c: &mut Caller<'_, Wasi>, subs: u32, events: u32, n: u32, out: u32) -> i32 {
+    if n == 0 {
+        return EINVAL;
+    }
+    let mut list = Vec::new();
+    for i in 0..n {
+        let Some(s) = get_bytes(c, subs + i * 48, 48) else {
+            return EFAULT;
+        };
+        let word = |at: usize| u64::from_le_bytes(s[at..at + 8].try_into().unwrap());
+        let userdata = word(0);
+        match s[8] {
+            0 => {
+                let (timeout, abstime) = (word(24), u16::from_le_bytes([s[40], s[41]]) & 1 != 0);
+                let wait = if abstime {
+                    timeout.saturating_sub(crate::clock_ns(c.data_mut(), word(16) as u32))
+                } else {
+                    timeout
+                };
+                list.push(Sub::Clock(userdata, wait));
+            }
+            kind @ (EVENT_FD_READ | EVENT_FD_WRITE) => {
+                let fd = u32::from_le_bytes(s[16..20].try_into().unwrap());
+                let read = kind == EVENT_FD_READ;
+                let source = match c.data_mut().files.get(fd) {
+                    None => Err((EBADF, 0)),
+                    Some(Entry::Stdio(0)) if read => Ok(Source::Stdin),
+                    Some(Entry::Stdio(1 | 2)) if !read => Err((SUCCESS, 0)),
+                    Some(Entry::Stdio(_)) => Err((EBADF, 0)),
+                    Some(Entry::File { file, pos, .. }) => {
+                        let left = if read {
+                            file.metadata().map_or(0, |m| m.size.saturating_sub(*pos))
+                        } else {
+                            0
+                        };
+                        Err((SUCCESS, left))
+                    }
+                    Some(Entry::Dir { .. }) => Err((EISDIR, 0)),
+                    Some(Entry::Stream(s)) => Ok(s.source()),
+                    Some(Entry::Listener(l)) if read => Ok(l.source()),
+                    Some(Entry::Listener(_)) => Err((ENOTCONN, 0)),
+                };
+                list.push(Sub::Fd(userdata, kind, source));
+            }
+            _ => return EINVAL,
+        }
+    }
+    let event = |userdata: u64, kind: u8, err: i32, nbytes: u64, flags: u16| {
+        let mut e = [0u8; 32];
+        e[0..8].copy_from_slice(&userdata.to_le_bytes());
+        e[8..10].copy_from_slice(&(err as u16).to_le_bytes());
+        e[10] = kind;
+        e[16..24].copy_from_slice(&nbytes.to_le_bytes());
+        e[24..26].copy_from_slice(&flags.to_le_bytes());
+        e
+    };
+    let mut ready: Vec<[u8; 32]> = list
+        .iter()
+        .filter_map(|s| match s {
+            Sub::Fd(u, k, Err((err, nbytes))) => Some(event(*u, *k, *err, *nbytes, 0)),
+            _ => None,
+        })
+        .collect();
+    let first_clock = list
+        .iter()
+        .filter_map(|s| match s {
+            Sub::Clock(u, w) => Some((*u, *w)),
+            _ => None,
+        })
+        .min_by_key(|&(_, w)| w);
+    let mut waits: Vec<(u64, u8, PollFd)> = list
+        .iter()
+        .filter_map(|s| match s {
+            Sub::Fd(u, k, Ok(src)) => {
+                let ev = if *k == EVENT_FD_READ {
+                    libos::poll::READ
+                } else {
+                    libos::poll::WRITE
+                };
+                Some((*u, *k, PollFd::new(*src, ev)))
+            }
+            _ => None,
+        })
+        .collect();
+    if !waits.is_empty() {
+        // Something is ready already: only look. Else wait until the first clock.
+        let timeout = if !ready.is_empty() {
+            Some(core::time::Duration::ZERO)
+        } else {
+            first_clock.map(|(_, w)| core::time::Duration::from_nanos(w))
+        };
+        let mut fds: Vec<PollFd> = waits.iter().map(|w| w.2).collect();
+        if let Err(e) = libos::poll(&mut fds, timeout) {
+            return errno(e);
+        }
+        for (w, fd) in waits.iter_mut().zip(fds) {
+            if fd.ready != 0 {
+                let hup = if fd.ready & libos::poll::HUP != 0 {
+                    EVENT_HANGUP
+                } else {
+                    0
+                };
+                ready.push(event(w.0, w.1, SUCCESS, 1, hup));
+            }
+        }
+    }
+    if ready.is_empty() {
+        let Some((userdata, wait)) = first_clock else {
+            return EINVAL;
+        };
+        if waits.is_empty() {
+            let _ = libos::sleep(core::time::Duration::from_nanos(wait));
+        }
+        ready.push(event(userdata, EVENT_CLOCK, SUCCESS, 0, 0));
+    }
+    for (i, e) in ready.iter().enumerate() {
+        if !put(c, events + i as u32 * 32, e) {
+            return EFAULT;
+        }
+    }
+    reply(c, out, &(ready.len() as u32).to_le_bytes())
+}
 
 /// Gives `entry` a descriptor and writes it at `out`.
-fn give(c: &mut Caller<'_, Wasi>, entry: Entry, out: u32) -> i32 {
-    match c.data_mut().files.add(entry) {
-        Ok(fd) if put(c, out, &fd.to_le_bytes()) => SUCCESS,
-        Ok(_) => EFAULT,
+fn give(c: &mut Caller<'_, Wasi>, entry: Entry, flags: u16, out: u32) -> i32 {
+    match c.data_mut().files.add(entry, flags) {
+        Ok(fd) => reply(c, out, &fd.to_le_bytes()),
         Err(e) => e,
     }
 }
@@ -676,7 +1379,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
                 return EACCES;
             }
             match TcpListener::bind(port) {
-                Ok(l) => give(&mut c, Entry::Listener(l), out),
+                Ok(l) => give(&mut c, Entry::Listener(l), 0, out),
                 Err(libos::Error::Exists) => EADDRINUSE,
                 Err(e) => errno(e),
             }
@@ -701,7 +1404,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
                 return EACCES;
             }
             match TcpStream::connect_host(&host, port, None) {
-                Ok(s) => give(&mut c, Entry::Stream(s), out),
+                Ok(s) => give(&mut c, Entry::Stream(s), 0, out),
                 Err(e) => errno(e),
             }
         },
@@ -709,15 +1412,26 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
     l.func_wrap(
         WASI,
         "sock_accept",
-        |mut c: Caller<'_, Wasi>, fd: u32, _flags: u32, out: u32| {
+        |mut c: Caller<'_, Wasi>, fd: u32, flags: u32, out: u32| {
             refuel(&mut c);
+            let flags = flags as u16;
+            if flags & !FD_NONBLOCK != 0 {
+                return EINVAL;
+            }
             let got = match c.data_mut().files.get(fd) {
                 Some(Entry::Listener(l)) => l.accept(),
                 Some(_) => return ENOTSOCK,
                 None => return EBADF,
             };
             match got {
-                Ok((s, _)) => give(&mut c, Entry::Stream(s), out),
+                Ok((s, _)) => {
+                    if flags & FD_NONBLOCK != 0
+                        && let Err(e) = s.set_nonblocking(true)
+                    {
+                        return errno(e);
+                    }
+                    give(&mut c, Entry::Stream(s), flags, out)
+                }
                 Err(e) => errno(e),
             }
         },
@@ -727,30 +1441,47 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         "sock_recv",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, flags: u32, out: u32, oflags: u32| {
             refuel(&mut c);
-            // RECV_PEEK and RECV_WAITALL are not offered.
-            if flags != 0 {
-                return ENOSYS;
+            // Peeking is not offered; WAITALL reads until the iovecs are full or the peer ends.
+            if flags & !(RECV_PEEK | RECV_WAITALL) != 0 {
+                return EINVAL;
             }
-            let Some(&(at, len)) = iovecs(&c, iovs, n).as_deref().and_then(|l| l.first()) else {
-                return if n == 0 { EINVAL } else { EFAULT };
-            };
-            let mut buf = vec![0u8; len as usize];
-            let got = match c.data_mut().files.get(fd) {
-                Some(Entry::Stream(s)) => s.read(&mut buf),
+            if flags & RECV_PEEK != 0 {
+                return ENOTSUP;
+            }
+            match c.data_mut().files.get(fd) {
+                Some(Entry::Stream(_)) => {}
                 Some(Entry::Listener(_)) => return ENOTCONN,
                 Some(_) => return ENOTSOCK,
                 None => return EBADF,
+            }
+            let Some(list) = iovecs(&c, iovs, n) else {
+                return EFAULT;
             };
-            match got {
-                Ok(k)
-                    if put(&mut c, at, &buf[..k])
-                        && put(&mut c, out, &(k as u32).to_le_bytes())
-                        && put(&mut c, oflags, &0u16.to_le_bytes()) =>
-                {
-                    SUCCESS
+            let all = flags & RECV_WAITALL != 0;
+            let mut first = true;
+            let total = read_into(&mut c, list, |c, buf| {
+                if !all && !first {
+                    return Ok(0);
+                }
+                first = false;
+                if !all {
+                    return read_fd(c, fd, buf);
+                }
+                let mut got = 0;
+                while got < buf.len() {
+                    match read_fd(c, fd, &mut buf[got..])? {
+                        0 => break,
+                        k => got += k,
+                    }
+                }
+                Ok(got)
+            });
+            match total {
+                Ok(t) if put(&mut c, out, &t.to_le_bytes()) => {
+                    reply(&mut c, oflags, &0u16.to_le_bytes())
                 }
                 Ok(_) => EFAULT,
-                Err(e) => errno(e),
+                Err(e) => e,
             }
         },
     )?;
@@ -759,29 +1490,19 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError
         "sock_send",
         |mut c: Caller<'_, Wasi>, fd: u32, iovs: u32, n: u32, _flags: u32, out: u32| {
             refuel(&mut c);
-            let Some(list) = iovecs(&c, iovs, n) else {
-                return EFAULT;
-            };
-            let mut total = 0u32;
-            for (at, len) in list {
-                let Some(data) = get_bytes(&c, at, len) else {
-                    return EFAULT;
-                };
-                let sent = match c.data_mut().files.get(fd) {
-                    Some(Entry::Stream(s)) => s.write_all(&data),
-                    Some(Entry::Listener(_)) => return ENOTCONN,
-                    Some(_) => return ENOTSOCK,
-                    None => return EBADF,
-                };
-                if let Err(e) = sent {
-                    return errno(e);
-                }
-                total += len;
+            match c.data_mut().files.get(fd) {
+                Some(Entry::Stream(_)) => {}
+                Some(Entry::Listener(_)) => return ENOTCONN,
+                Some(_) => return ENOTSOCK,
+                None => return EBADF,
             }
-            if put(&mut c, out, &total.to_le_bytes()) {
-                SUCCESS
-            } else {
-                EFAULT
+            let data = match gather(&c, iovs, n) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            match write_fd(&mut c, fd, &data) {
+                Ok(k) => reply(&mut c, out, &(k as u32).to_le_bytes()),
+                Err(e) => e,
             }
         },
     )?;

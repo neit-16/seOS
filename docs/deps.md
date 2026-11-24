@@ -22,7 +22,7 @@ Every third-party dependency is declared **once** in `[workspace.dependencies]` 
 | `ed25519-dalek` | The SSH host key kept as its 32-byte seed in `/etc/ssh/ssh_host_ed25519_key` (sunset's key type) | in `/bin/sshd` only | BSD-3-Clause |
 | `getrandom04` | getrandom 0.4, which sunset's RustCrypto uses: its `custom` backend (`--cfg getrandom_backend="custom"`), pointed at `devices` by `sshd` | very small | MIT/Apache-2.0 |
 | `webpki-roots` | Mozilla's list of trusted CAs (CCADB), compiled into programs that use TLS | about 70 KB of `/bin/fetch` | CDLA-Permissive-2.0 |
-| `wasmi` | The WebAssembly interpreter of `/bin/wasm` (ADR-36; the plan names it): `no_std` with `alloc`, no default features. Pulls in `wasmparser`, `wasmi_core`, `wasmi_ir`, `wasmi_collections`, `spin`, `libm`, `bitflags` (all MIT or Apache-2.0) | in `/bin/wasm` only | MIT/Apache-2.0 |
+| `wasmi` | The WebAssembly interpreter of `/bin/wasm` (ADR-36; the plan names it): `no_std` with `alloc`, no default features; `validate`, `libm`, and `simd` and `unstable` (guaranteed tail calls on the nightly toolchain, ADR-40). Pulls in `wasmparser`, `wasmi_core`, `wasmi_ir`, `wasmi_collections`, `spin`, `libm`, `bitflags` (all MIT or Apache-2.0) | in `/bin/wasm` only | MIT/Apache-2.0 |
 | `rand_chacha` | ChaCha20 generator behind `devices::RANDOM`, keyed from the entropy pool and re-keyed after every request. No default features | small, `devices` only | MIT/Apache-2.0 |
 
 Both rust-sel4 crates come from `github.com/seL4/rust-sel4`, tag `v6.0.0`, which targets seL4 17.0.0.

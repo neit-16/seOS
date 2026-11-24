@@ -1,6 +1,7 @@
 //! The block cache: fixed-size, in the DMA region, so the disk reads straight into it.
-//! Least recently used blocks are replaced. Sequential misses read ahead up to 128 KiB in one
-//! go; modified blocks stay in the cache until `flush` (on `sync`, when a dirty block must be
+//! Least recently used blocks are replaced. Sequential misses read ahead 128 KiB, doubled on
+//! each next one up to 512 KiB (a quarter of the cache at most), in commands the disk runs
+//! together; modified blocks stay in the cache until `flush` (on `sync`, when a dirty block must be
 //! replaced, or a second after the first write through `devices::ALARM`).
 
 use alloc::collections::BTreeMap;
@@ -9,8 +10,10 @@ use alloc::vec::Vec;
 use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 
 pub const BLOCK: usize = ext2::BLOCK;
-/// Most blocks read ahead: 128 KiB.
+/// Blocks read ahead on a sequential miss: 128 KiB, then doubled up to 512 KiB. a
+/// cold read of `/bin/wasm` (1.3 MB) waited for the disk 11 times at 128 KiB.
 const READ_AHEAD: u64 = 32;
+const READ_AHEAD_MAX: u64 = 128;
 /// Pages per disk command.
 const PER_IO: usize = nvme::MAX_IO / nvme::PAGE;
 
@@ -27,6 +30,8 @@ pub struct Cache {
     map: BTreeMap<u64, usize>,
     clock: u64,
     last_miss: u64,
+    /// Blocks the last sequential miss read ahead (0 after a random one).
+    ahead: u64,
     pub dirty_count: usize,
     /// A `NOTIFY_TIMER` signal arrived while waiting for the disk.
     pub timer_pending: bool,
@@ -102,6 +107,7 @@ impl Cache {
             map: BTreeMap::new(),
             clock: 0,
             last_miss: u64::MAX - 1,
+            ahead: 0,
             dirty_count: 0,
             timer_pending: false,
             other_signals: 0,
@@ -145,12 +151,16 @@ impl Cache {
             .map(drop)
     }
 
-    /// The least recently used slot that is not in `busy`.
-    fn victim(&self, busy: &[usize]) -> usize {
-        (0..self.slots())
-            .filter(|i| !busy.contains(i))
-            .min_by_key(|&i| (self.tag[i] != u64::MAX, self.stamp[i]))
-            .unwrap()
+    /// The `count` least recently used slots, empty ones first. in one pass; a pass
+    /// for each block read ahead was most of a cold read of `/bin/wasm` (1.3 MB, 500 slots).
+    fn victims(&self, count: usize) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..self.slots()).collect();
+        let key = |i: &usize| (self.tag[*i] != u64::MAX, self.stamp[*i]);
+        if count < all.len() {
+            all.select_nth_unstable_by_key(count, key);
+        }
+        all.truncate(count);
+        all
     }
 
     /// Writes back every dirty block, adjacent blocks in one command.
@@ -192,20 +202,18 @@ impl Cache {
         // Read ahead when the previous miss was the block before; stop at a cached block.
         let mut count = 1;
         if n == self.last_miss.wrapping_add(1) {
-            while count < READ_AHEAD && n + count < self.len && !self.map.contains_key(&(n + count))
+            let most = READ_AHEAD_MAX.min(self.slots() as u64 / 4).max(READ_AHEAD);
+            self.ahead = (self.ahead * 2).clamp(READ_AHEAD, most);
+            while count < self.ahead && n + count < self.len && !self.map.contains_key(&(n + count))
             {
                 count += 1;
             }
+        } else {
+            self.ahead = 0;
         }
         self.last_miss = n + count - 1;
-        let mut slots: Vec<usize> = Vec::new();
-        let mut evict_dirty = false;
-        for _ in 0..count {
-            let s = self.victim(&slots);
-            evict_dirty |= self.dirty[s];
-            slots.push(s);
-        }
-        if evict_dirty {
+        let slots = self.victims(count as usize);
+        if slots.iter().any(|&s| self.dirty[s]) {
             // Replacing a modified block: write everything back first (it batches well).
             self.flush()?;
         }

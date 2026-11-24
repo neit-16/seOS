@@ -1,4 +1,5 @@
-//! The WASI calls `run` offers, and one it does not (opening a file: ENOSYS).
+//! The WASI calls `run` offers, and one it does not (every call of Preview 1 is
+//! offered; `fd_dup`, of an older draft, is not: ENOSYS).
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
@@ -20,9 +21,10 @@ fn main() {
         Err(e) => println!("open: error {}", e.raw_os_error().map_or(-1, |c| c)),
     }
     println!("sched_yield: {}", sched_yield());
+    println!("fd_dup: {}", fd_dup());
 }
 
-/// A WASI call `run` does not offer: it must answer ENOSYS (52), not end the module.
+/// Offered since 0.
 fn sched_yield() -> i32 {
     #[link(wasm_import_module = "wasi_snapshot_preview1")]
     unsafe extern "C" {
@@ -31,6 +33,19 @@ fn sched_yield() -> i32 {
     }
     // SAFETY: takes no arguments; returns an errno.
     unsafe { wasi_sched_yield() }
+}
+
+/// A call `run` does not offer (not in Preview 1): it must answer ENOSYS (52), not end the
+/// module.
+fn fd_dup() -> i32 {
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    unsafe extern "C" {
+        #[link_name = "fd_dup"]
+        fn wasi_fd_dup(fd: u32, out: *mut u32) -> i32;
+    }
+    let mut out = 0u32;
+    // SAFETY: `out` is valid for one u32.
+    unsafe { wasi_fd_dup(1, &mut out) }
 }
 
 /// random_get through std's HashMap seed would hide it: call it directly.

@@ -15,7 +15,15 @@ pub trait Vfs {
     fn stat(&mut self, ino: u32) -> Result<Stat, Error>;
     fn read(&mut self, ino: u32, pos: u64, buf: &mut [u8]) -> Result<usize, Error>;
     fn write(&mut self, ino: u32, pos: u64, data: &[u8], now: u32) -> Result<usize, Error>;
-    fn truncate(&mut self, ino: u32, now: u32) -> Result<(), Error>;
+    /// Sets the file's size (any size; growing reads as zeros).
+    fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error>;
+    /// Sets the access and/or modification time: (seconds, nanoseconds).
+    fn set_times(
+        &mut self,
+        ino: u32,
+        atime: Option<(u32, u32)>,
+        mtime: Option<(u32, u32)>,
+    ) -> Result<(), Error>;
     /// The entry at `pos` and the position of the next, `None` at the end.
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error>;
     fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error>;
@@ -64,8 +72,16 @@ impl Vfs for ext2::Ext2<Cache> {
     fn write(&mut self, ino: u32, pos: u64, data: &[u8], now: u32) -> Result<usize, Error> {
         ext2::Ext2::write(self, ino, pos, data, now)
     }
-    fn truncate(&mut self, ino: u32, now: u32) -> Result<(), Error> {
-        ext2::Ext2::truncate(self, ino, now)
+    fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
+        ext2::Ext2::truncate(self, ino, size, now)
+    }
+    fn set_times(
+        &mut self,
+        ino: u32,
+        atime: Option<(u32, u32)>,
+        mtime: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        ext2::Ext2::set_times(self, ino, atime, mtime)
     }
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error> {
         ext2::Ext2::readdir(self, ino, pos)
@@ -130,6 +146,9 @@ struct Node {
     name: String,
     data: Vec<u8>,
     mtime: u32,
+    /// nanoseconds of `mtime`, and the access time.
+    mtime_ns: u32,
+    atime: (u32, u32),
     children: Vec<u32>,
 }
 
@@ -156,6 +175,8 @@ impl RamFs {
             name: String::new(),
             data: Vec::new(),
             mtime: 0,
+            mtime_ns: 0,
+            atime: (0, 0),
             children: Vec::new(),
         };
         // Index 0 is unused so that 0 is never a valid inode.
@@ -210,11 +231,13 @@ impl RamFs {
             name: name.into(),
             data: Vec::new(),
             mtime: now,
+            mtime_ns: 0,
+            atime: (now, 0),
             children: Vec::new(),
         });
         let d = self.dir(dir)?;
         d.children.push(ino);
-        d.mtime = now;
+        (d.mtime, d.mtime_ns) = (now, 0);
         Ok(ino)
     }
 
@@ -231,7 +254,7 @@ impl RamFs {
         self.nodes[ino as usize] = None;
         let d = self.dir(dir)?;
         d.children.retain(|&c| c != ino);
-        d.mtime = now;
+        (d.mtime, d.mtime_ns) = (now, 0);
         Ok(())
     }
 }
@@ -264,6 +287,9 @@ impl Vfs for RamFs {
             size: n.data.len() as u64,
             kind: n.kind,
             mtime: n.mtime,
+            mtime_ns: n.mtime_ns,
+            atime: n.atime.0,
+            atime_ns: n.atime.1,
             links: 1,
             uid: n.owner.uid,
             gid: n.owner.gid,
@@ -297,23 +323,55 @@ impl Vfs for RamFs {
             n.data.resize(end, 0);
             let grown = n.data.capacity() - before;
             n.data[pos as usize..end].copy_from_slice(data);
-            n.mtime = now;
+            (n.mtime, n.mtime_ns) = (now, 0);
             self.used += grown;
         } else {
             n.data[pos as usize..end].copy_from_slice(data);
-            n.mtime = now;
+            (n.mtime, n.mtime_ns) = (now, 0);
         }
         Ok(data.len())
     }
-    fn truncate(&mut self, ino: u32, now: u32) -> Result<(), Error> {
+    fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
+        let (used, limit) = (self.used, self.limit);
         let n = self.node(ino)?;
         if n.kind == Kind::Dir {
             return Err(Error::IsDir);
         }
-        let freed = n.data.capacity();
-        n.data = Vec::new();
-        n.mtime = now;
-        self.used -= freed;
+        let size = usize::try_from(size).map_err(|_| Error::NoSpace)?;
+        let before = n.data.capacity();
+        if size == 0 {
+            n.data = Vec::new();
+        } else if size <= n.data.len() {
+            n.data.truncate(size);
+            n.data.shrink_to_fit();
+        } else {
+            let more = size - n.data.len();
+            // Checked: a size near u64::MAX must not wrap past the limit.
+            if used.checked_add(more).is_none_or(|t| t > limit)
+                || n.data.try_reserve_exact(more).is_err()
+            {
+                return Err(Error::NoSpace);
+            }
+            n.data.resize(size, 0);
+        }
+        (n.mtime, n.mtime_ns) = (now, 0);
+        let after = n.data.capacity();
+        self.used = self.used + after - before;
+        Ok(())
+    }
+    fn set_times(
+        &mut self,
+        ino: u32,
+        atime: Option<(u32, u32)>,
+        mtime: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        let n = self.node(ino)?;
+        if let Some(t) = atime {
+            n.atime = t;
+        }
+        if let Some((s, ns)) = mtime {
+            (n.mtime, n.mtime_ns) = (s, ns);
+        }
         Ok(())
     }
     fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error> {
@@ -375,7 +433,7 @@ impl Vfs for RamFs {
         }
         let d = self.dir(dir)?;
         d.children.retain(|&c| c != ino);
-        d.mtime = now;
+        (d.mtime, d.mtime_ns) = (now, 0);
         // Parent 0: in no directory, its number still taken until released.
         if let Some(Some(n)) = self.nodes.get_mut(ino as usize) {
             n.parent = 0;
@@ -407,12 +465,6 @@ impl Vfs for RamFs {
             return Ok(());
         }
         self.dir(to)?;
-        if let Ok(old) = self.lookup(to, to_name) {
-            if self.node(old)?.kind == Kind::Dir || self.node(ino)?.kind == Kind::Dir {
-                return Err(Error::Exists);
-            }
-            self.unlink(to, to_name, now)?;
-        }
         // A directory must not move into itself or below it.
         let mut up = to;
         while up != 1 {
@@ -420,6 +472,18 @@ impl Vfs for RamFs {
                 return Err(Error::Invalid);
             }
             up = self.node(up)?.parent;
+        }
+        // As POSIX's rename: a file replaces a file, a directory an empty one.
+        if let Ok(old) = self.lookup(to, to_name) {
+            if old == ino {
+                return Ok(());
+            }
+            match (self.node(ino)?.kind, self.node(old)?.kind) {
+                (Kind::Dir, Kind::Dir) => self.rmdir(to, to_name, now)?,
+                (Kind::Dir, _) => return Err(Error::NotDir),
+                (_, Kind::Dir) => return Err(Error::IsDir),
+                _ => self.unlink(to, to_name, now)?,
+            }
         }
         self.dir(dir)?.children.retain(|&c| c != ino);
         self.dir(to)?.children.push(ino);

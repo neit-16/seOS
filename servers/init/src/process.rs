@@ -77,6 +77,8 @@ const INIT_UI_PAGE: usize = 0x62_0000_0000;
 const INIT_FS_PAGE: usize = 0x62_0000_1000;
 /// `init`'s view of a caller's `EXEC` buffer while it builds a process from it.
 const INIT_EXEC: usize = 0x64_0000_0000;
+/// The same for a buffer in large pages (`abi::EXEC_LARGE`).
+const INIT_EXEC_LARGE: usize = INIT_EXEC + abi::EXEC_MAX;
 /// `init`'s mapping of the page it shares with `devices` (its timer, `devices`' waiters).
 const INIT_DEV_PAGE: usize = 0x62_0000_2000;
 /// `init`'s mapping of the page it shares with `net`.
@@ -184,6 +186,8 @@ struct Process {
     exec_frames: Vec<Slot>,
     /// The untyped piece a large `EXEC` buffer's frames were cut from.
     exec_piece: Option<Slot>,
+    /// its `EXEC` buffer is in large pages, at `abi::EXEC_LARGE`.
+    exec_large: bool,
     /// The frames of its scratch memory (`SCRATCH`), freed when it asks for none.
     scratch_frames: Vec<Slot>,
     /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
@@ -2006,6 +2010,7 @@ impl Processes {
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
             exec_piece: None,
+            exec_large: false,
             scratch_frames: Vec::new(),
             display: Vec::new(),
             uid: ids.0,
@@ -2359,9 +2364,9 @@ impl Processes {
             }
             abi::init::NET_IMAGE if Some(index) == self.fs => {
                 let len = req.offset as usize;
-                let result = self.map_exec(index, len).and_then(|copies| {
+                let result = self.map_exec(index, len).and_then(|(copies, at)| {
                     // SAFETY: map_exec mapped `len` bytes of fs's buffer there until unmap_exec.
-                    let image = unsafe { core::slice::from_raw_parts(INIT_EXEC as *const u8, len) };
+                    let image = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
                     let r = if !is_net(image) {
                         log::error!("/sbin/net is not the net built with this system");
                         Err(SpawnError::NoSuchProgram)
@@ -2628,11 +2633,11 @@ impl Processes {
                 }
                 let result = self
                     .map_exec(index, req.offset as usize)
-                    .and_then(|copies| {
+                    .and_then(|(copies, at)| {
                         // SAFETY: map_exec mapped `req.offset` bytes of the caller's buffer there,
                         // read-only, until unmap_exec below.
                         let image = unsafe {
-                            core::slice::from_raw_parts(INIT_EXEC as *const u8, req.offset as usize)
+                            core::slice::from_raw_parts(at as *const u8, req.offset as usize)
                         };
                         // The system's /bin/login (also sudo, passwd, ...) runs as root and
                         // remembers who started it (ADR-23).
@@ -3119,8 +3124,9 @@ impl Processes {
         .map_err(kernel)
     }
 
-    /// `EXEC_BUFFER`: `len` bytes of fresh memory at `EXEC` in the caller, replacing a previous
-    /// buffer. The caller reads a program's image into it, then calls `SPAWN`.
+    /// `EXEC_BUFFER`: `len` bytes of fresh memory at `abi::exec_at(len)` in the caller,
+    /// replacing a previous buffer. The caller reads a program's image into it, then calls
+    /// `SPAWN`.
     fn exec_buffer(&mut self, index: usize, len: usize) -> Result<(), SpawnError> {
         if len == 0 || len > abi::EXEC_MAX {
             return Err(SpawnError::TooManyArgs);
@@ -3129,7 +3135,23 @@ impl Processes {
         let p = self.procs[index].as_ref().unwrap();
         let (owner, vspace) = (owner_of(index), p.vspace);
         let (mut frames, mut piece) = (Vec::new(), None);
+        let large = abi::exec_at(len) == abi::EXEC_LARGE;
         let mapped = res::with(|r| -> Result<(), SpawnError> {
+            // `/bin/wasm` with SIMD (1.3 MB) took 323 frames, each mapped here and in
+            // init: 2 ms of its start. The same memory as the one piece below.
+            if large {
+                for off in (0..len).step_by(LARGE) {
+                    frames.push(map_new(
+                        r,
+                        owner,
+                        cap(vspace),
+                        abi::EXEC_LARGE + off,
+                        Rights::RW,
+                        true,
+                    )?);
+                }
+                return Ok(());
+            }
             let pages = len.div_ceil(PAGE);
             if pages >= ONE_PIECE_PAGES {
                 frames = frames_in_one_piece(r, owner, pages)?;
@@ -3160,6 +3182,7 @@ impl Processes {
         });
         self.procs[index].as_mut().unwrap().exec_frames = frames;
         self.procs[index].as_mut().unwrap().exec_piece = piece;
+        self.procs[index].as_mut().unwrap().exec_large = large;
         if mapped.is_err() {
             self.free_exec(index);
         }
@@ -3211,25 +3234,31 @@ impl Processes {
         }
     }
 
-    /// Maps the first `len` bytes of process `index`'s `EXEC` buffer at `INIT_EXEC`, read-only.
-    /// Returns the cap copies to give to `unmap_exec`.
-    fn map_exec(&self, index: usize, len: usize) -> Result<Vec<Slot>, SpawnError> {
-        let frames = &self.procs[index].as_ref().unwrap().exec_frames;
-        if len == 0 || len > frames.len() * PAGE {
+    /// Maps the first `len` bytes of process `index`'s `EXEC` buffer in `init`, read-only.
+    /// Returns the cap copies to give to `unmap_exec`, and where the bytes are.
+    fn map_exec(&self, index: usize, len: usize) -> Result<(Vec<Slot>, usize), SpawnError> {
+        let p = self.procs[index].as_ref().unwrap();
+        let (step, at) = if p.exec_large {
+            (LARGE, INIT_EXEC_LARGE)
+        } else {
+            (PAGE, INIT_EXEC)
+        };
+        let frames = &p.exec_frames;
+        if len == 0 || len > frames.len() * step {
             return Err(SpawnError::TooManyArgs);
         }
         let mut copies = Vec::new();
         let mapped = res::with(|r| -> Result<(), SpawnError> {
-            for (i, &f) in frames.iter().take(len.div_ceil(PAGE)).enumerate() {
+            for (i, &f) in frames.iter().take(len.div_ceil(step)).enumerate() {
                 let copy = r.alloc_copy(ROOT)?;
                 copies.push(copy);
                 abs(copy).copy(&abs(f), CapRights::all()).map_err(kernel)?;
-                vspace::map(r, ROOT, VSPACE.cap(), copy, INIT_EXEC + i * PAGE, Rights::R)?;
+                vspace::map(r, ROOT, VSPACE.cap(), copy, at + i * step, Rights::R)?;
             }
             Ok(())
         });
         match mapped {
-            Ok(()) => Ok(copies),
+            Ok(()) => Ok((copies, at)),
             Err(e) => {
                 unmap_exec(copies);
                 Err(e)
@@ -3244,9 +3273,9 @@ impl Processes {
         len: usize,
         f: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, SpawnError> {
-        let result = self.map_exec(index, len).map(|copies| {
+        let result = self.map_exec(index, len).map(|(copies, at)| {
             // SAFETY: mapped by map_exec until unmap_exec.
-            let out = f(unsafe { core::slice::from_raw_parts(INIT_EXEC as *const u8, len) });
+            let out = f(unsafe { core::slice::from_raw_parts(at as *const u8, len) });
             unmap_exec(copies);
             out
         });
@@ -3677,6 +3706,8 @@ fn map_new(
 /// between data and instructions (Apple cores happen to keep them so; other cores do not).
 /// Images and buffers at least this many pages come in one untyped piece (`frames_in_one_piece`).
 const ONE_PIECE_PAGES: usize = 128;
+/// The most objects one `untyped_retype` makes (`CONFIG_RETYPE_FAN_OUT_LIMIT`).
+const RETYPE_FAN_OUT: usize = 256;
 
 /// `pages` small frames of `owner` cut from one untyped piece (the next power of
 /// two), each frame in a copy slot: one of init's CSlots a page instead of two or three (each
@@ -3692,19 +3723,32 @@ fn frames_in_one_piece(
     let ut = r.alloc(owner, ObjectBlueprint::Untyped { size_bits: bits })?;
     let mut slots = Vec::with_capacity(pages + 1);
     slots.push(ut);
+    let cnode = sel4::init_thread::slot::CNODE
+        .cap()
+        .absolute_cptr_for_self();
+    let retype = |first: usize, n: usize| {
+        cap::<sel4::cap_type::Untyped>(ut)
+            .untyped_retype(&FrameObjectType::GRANULE.blueprint(), &cnode, first, n)
+            .map_err(|e| ResError::Kernel(e as u32))
+    };
+    // in a row, the kernel makes up to 256 frames a call (its fan-out limit).
+    if let Some(first) = r.alloc_copies(owner, pages) {
+        slots.extend((0..pages).map(|k| first + k as Slot));
+        let made = (0..pages)
+            .step_by(RETYPE_FAN_OUT)
+            .try_for_each(|k| retype(first as usize + k, RETYPE_FAN_OUT.min(pages - k)));
+        if let Err(e) = made {
+            for &s in slots.iter().rev() {
+                let _ = r.free(s);
+            }
+            return Err(e);
+        }
+        return Ok(slots);
+    }
     for _ in 0..pages {
         let made = r.alloc_copy(owner).and_then(|frame| {
             slots.push(frame);
-            cap::<sel4::cap_type::Untyped>(ut)
-                .untyped_retype(
-                    &FrameObjectType::GRANULE.blueprint(),
-                    &sel4::init_thread::slot::CNODE
-                        .cap()
-                        .absolute_cptr_for_self(),
-                    frame as usize,
-                    1,
-                )
-                .map_err(|e| ResError::Kernel(e as u32))
+            retype(frame as usize, 1)
         });
         if let Err(e) = made {
             for &s in slots.iter().rev() {

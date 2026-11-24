@@ -11,7 +11,7 @@ The edge direction runs applications as WebAssembly modules: portable, sandboxed
 ## Decision
 
 ### `/bin/wasm`, one process per module
-- `apps/wasm`: the `wasmi` interpreter (2.0, `no_std`, features `validate` and `libm`) in one program. `run` is a `#!/bin/wasm` stub, so `run app.wasm [args]` and `wasm app.wasm [args]` are the same.
+- `apps/wasm`: the `wasmi` interpreter (2.0, `no_std`, features `validate` and `libm`; earlier adds `simd` and `unstable`, ADR-40) in one program. `run` is a `#!/bin/wasm` stub, so `run app.wasm [args]` and `wasm app.wasm [args]` are the same.
 - Every `run` is a process of its own: seL4 isolates it, and its memory goes back when it ends.
 - The module is read whole into memory (from the disk or `/tmp`), then validated, compiled and started (`_start`).
 - Exit codes:
@@ -27,7 +27,7 @@ The edge direction runs applications as WebAssembly modules: portable, sandboxed
 - Every other WASI function a module imports is defined as answering `ENOSYS`, so the module still links and runs. If its type returns no errno, calling it traps instead.
 
 ### Untrusted modules
-- wasmi's `EnforcedLimits::strict()`: at most 10,000 functions, 1,000 globals, 100 tables, 1 memory, 1,000 element and data segments; a floor on average function size against compile-time floods.
+- wasmi's `EnforcedLimits::strict()`: at most 10,000 functions, 1,000 globals, 100 tables, 1 memory, 1,000 element and data segments; a floor on average function size against compile-time floods. *ADR-40: the same limits, checked by `sandbox::module`, but the functions follow the module's memory (up to 100,000).*
 - **Counts checked before wasmi** (`check_counts`): a list section whose entry count is more than its bytes is refused.
   - wasmparser reserves room for the count it reads before reading the entries.
   - Found by `cargo xtask fuzz wasm`: an 86-byte import section that claimed 638,280 imports asked for 44 MB, and the allocation failure ended the process.

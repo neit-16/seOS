@@ -61,6 +61,13 @@ pub struct Metadata {
     pub perm: u16,
     pub uid: u32,
     pub gid: u32,
+    /// nanoseconds of `mtime`; the access time (seconds, nanoseconds).
+    pub mtime_ns: u32,
+    pub atime: u64,
+    pub atime_ns: u32,
+    /// The file's number, and its file system (1 the disk, 2 `/tmp`).
+    pub ino: u64,
+    pub dev: u32,
 }
 
 impl Metadata {
@@ -79,6 +86,11 @@ fn read_stat() -> Metadata {
         perm: st.perm,
         uid: st.uid,
         gid: st.gid,
+        mtime_ns: st.mtime_ns,
+        atime: st.atime,
+        atime_ns: st.atime_ns,
+        ino: st.ino,
+        dev: st.dev,
     }
 }
 
@@ -164,6 +176,47 @@ impl File {
     pub fn metadata(&self) -> Result<Metadata> {
         server().call(ipc::Op::Stat, self.handle, 0, 0)?;
         Ok(read_stat())
+    }
+
+    /// Sets the file's size (open for writing): cut, or grown with zeros. The position stays.
+    pub fn set_len(&mut self, size: u64) -> Result<()> {
+        server()
+            .call(ipc::Op::Control, api::TRUNCATE, size, self.handle)
+            .map(drop)
+    }
+
+    /// Sets the access and/or modification time, as (seconds, nanoseconds) since the Unix
+    /// epoch: through a handle open for writing, or as the file's owner or root.
+    pub fn set_times(
+        &mut self,
+        atime: Option<(u64, u32)>,
+        mtime: Option<(u64, u32)>,
+    ) -> Result<()> {
+        let mut which = 0;
+        let mut words = [0u64; 4];
+        if let Some((s, ns)) = atime {
+            which |= api::TIMES_ACCESS;
+            (words[0], words[1]) = (s, ns as u64);
+        }
+        if let Some((s, ns)) = mtime {
+            which |= api::TIMES_MODIFY;
+            (words[2], words[3]) = (s, ns as u64);
+        }
+        let shm = shm();
+        for (i, w) in words.iter().enumerate() {
+            shm[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        server()
+            .call(ipc::Op::Control, api::SET_TIMES, which, self.handle)
+            .map(drop)
+    }
+
+    /// Whether every write goes to the end of the file (as opened with `APPEND`).
+    pub fn set_append(&mut self, append: bool) -> Result<()> {
+        let flag = if append { api::open::APPEND } else { 0 };
+        server()
+            .call(ipc::Op::Control, api::SET_APPEND, flag, self.handle)
+            .map(drop)
     }
 }
 
@@ -259,6 +312,8 @@ pub struct DirEntry {
     pub perm: u16,
     pub uid: u32,
     pub gid: u32,
+    /// its number in its file system.
+    pub ino: u64,
 }
 
 /// The entries of a directory, `.` and `..` included, in on-disk order.
@@ -288,6 +343,7 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
                 perm: u16_at(14),
                 uid: u16_at(16) as u32,
                 gid: u16_at(18) as u32,
+                ino: u32::from_le_bytes(r[20..24].try_into().unwrap()) as u64,
                 name,
             });
             at += (api::DIRENT_HEADER + name_len + 7) & !7;

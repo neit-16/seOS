@@ -1,5 +1,7 @@
 //! Every way out of the directory it was given must fail (the earlier criterion): `..` past the
 //! root, a symbolic link to /etc, a made-up descriptor, a file used as a directory.
+//! the same through the calls added (rename both ways, times, stat, create and
+//! remove, links, renumber), and `..` past a directory descriptor below the given one.
 use std::fs;
 
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
@@ -9,7 +11,21 @@ unsafe extern "C" {
         dirfd: u32, dirflags: u32, path: *const u8, len: u32, oflags: u32,
         base: u64, inheriting: u64, fdflags: u32, fd: *mut u32,
     ) -> u16;
+    fn path_rename(fd: u32, old: *const u8, old_len: u32, new_fd: u32, new: *const u8, new_len: u32) -> u16;
+    fn path_filestat_set_times(fd: u32, flags: u32, path: *const u8, len: u32, atim: u64, mtim: u64, fst: u32) -> u16;
+    fn path_filestat_get(fd: u32, flags: u32, path: *const u8, len: u32, out: *mut u8) -> u16;
+    fn path_create_directory(fd: u32, path: *const u8, len: u32) -> u16;
+    fn path_remove_directory(fd: u32, path: *const u8, len: u32) -> u16;
+    fn path_unlink_file(fd: u32, path: *const u8, len: u32) -> u16;
+    fn path_symlink(old: *const u8, old_len: u32, fd: u32, new: *const u8, new_len: u32) -> u16;
+    fn path_link(fd: u32, flags: u32, old: *const u8, old_len: u32, new_fd: u32, new: *const u8, new_len: u32) -> u16;
+    fn fd_renumber(from: u32, to: u32) -> u16;
 }
+
+/// What a path leaving its directory descriptor must get.
+const ENOTCAPABLE: u16 = 76;
+const ENOTSUP: u16 = 58;
+const EBADF: u16 = 8;
 
 fn open_at(dirfd: u32, path: &str) -> u16 {
     let mut fd = 0;
@@ -56,6 +72,39 @@ fn main() {
         escaped += 1;
     } else {
         println!("file as dir: blocked ({as_dir})");
+    }
+    // each must give exactly its errno (`..` refused before anything is looked at).
+    let p = |s: &'static str| (s.as_ptr(), s.len() as u32);
+    let mut stat = [0u8; 64];
+    // A descriptor for the given directory itself, opened below it: `..` may not leave it.
+    let mut sub = 0u32;
+    // SAFETY: as in open_at (O_DIRECTORY).
+    unsafe { path_open(3, 0, b".".as_ptr(), 1, 2, 0, 0, 0, &mut sub) };
+    // SAFETY (all): pointers and lengths of static strings and local buffers.
+    let checks: [(&str, u16, u16); 13] = unsafe {
+        [
+            ("rename out", { let (a, al) = p("inside.txt"); let (b, bl) = p("../stolen.txt"); path_rename(3, a, al, 3, b, bl) }, ENOTCAPABLE),
+            ("rename in", { let (a, al) = p("../etc/users"); let (b, bl) = p("users"); path_rename(3, a, al, 3, b, bl) }, ENOTCAPABLE),
+            ("set times out", { let (a, al) = p("../etc/users"); path_filestat_set_times(3, 0, a, al, 0, 0, 2 | 8) }, ENOTCAPABLE),
+            ("stat out", { let (a, al) = p("../etc"); path_filestat_get(3, 0, a, al, stat.as_mut_ptr()) }, ENOTCAPABLE),
+            ("mkdir out", { let (a, al) = p("../made"); path_create_directory(3, a, al) }, ENOTCAPABLE),
+            ("rmdir out", { let (a, al) = p("../etc"); path_remove_directory(3, a, al) }, ENOTCAPABLE),
+            ("unlink out", { let (a, al) = p("../etc/users"); path_unlink_file(3, a, al) }, ENOTCAPABLE),
+            ("dotdot past a dirfd", if sub == 0 { 0 } else { open_at(sub, "../inside.txt") }, ENOTCAPABLE),
+            ("symlink to /etc", { let (a, al) = p("/etc"); let (b, bl) = p("link"); path_symlink(a, al, 3, b, bl) }, ENOTSUP),
+            ("hard link in", { let (a, al) = p("inside.txt"); let (b, bl) = p("hard"); path_link(3, 0, a, al, 3, b, bl) }, ENOTSUP),
+            ("renumber made-up", fd_renumber(99, 3), EBADF),
+            ("renumber onto made-up", fd_renumber(3, 99), EBADF),
+            ("absolute rename", { let (a, al) = p("inside.txt"); let (b, bl) = p("/tmp/x"); path_rename(3, a, al, 3, b, bl) }, ENOTCAPABLE),
+        ]
+    };
+    for (what, errno, want) in checks {
+        if errno == want {
+            println!("{what}: blocked ({errno})");
+        } else {
+            println!("{what}: ESCAPED or wrong ({errno}, wanted {want})");
+            escaped += 1;
+        }
     }
     println!("escape: {}", if escaped == 0 && inside { "all blocked" } else { "FAILED" });
 }

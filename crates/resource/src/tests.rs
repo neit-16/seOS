@@ -227,6 +227,21 @@ fn freeing_wrong_slots_is_an_error() {
 }
 
 #[test]
+fn copy_slots_in_a_row() {
+    let mut a = setup(64, &[(0x10_0000, 16, false)]);
+    let free = a.slots_free();
+    let first = a.alloc_copies(3, 10).unwrap();
+    assert_eq!(a.slots_free(), free - 10);
+    // Each is a copy slot of owner 3, in a row; none is handed out again.
+    let one = a.alloc_copy(3).unwrap();
+    assert!(!(first..first + 10).contains(&one));
+    assert!(a.alloc_copies(3, 1000).is_none());
+    a.free_owner(3).unwrap();
+    assert_eq!(a.slots_free(), free);
+    assert_eq!(a.alloc_copies(3, 0), None);
+}
+
+#[test]
 fn copy_slots_are_freed_with_their_owner() {
     let mut a = setup(64, &[(0x10_0000, 16, false)]);
     let slots = a.slots_free();

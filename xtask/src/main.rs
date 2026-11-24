@@ -9,7 +9,7 @@ use std::sync::{OnceLock, mpsc};
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
 /// `release`: the disk is the same on every build from the same sources.
 static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 /// Every file time in a release disk: 2026-11-17 00:00 UTC.
 const RELEASE_EPOCH: u64 = 1_794_873_600;
 
@@ -29,6 +29,8 @@ fn disk_sectors() -> u64 {
 }
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
+
+mod wasi;
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -292,6 +294,12 @@ fn main() {
         },
         Some("m1") => m1(platform),
         Some("setup") => setup(),
+        // the official WASI tests (vendored from a clone), and a run of them alone.
+        Some("wasi-vendor") => match args.get(1) {
+            Some(src) => wasi::vendor(Path::new(src)),
+            None => Err("usage: cargo xtask wasi-vendor <wasi-testsuite clone, branch prod/testsuite-base>".into()),
+        },
+        Some("wasi-test") => wasi::quick(),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
         _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--headless] [--disk-mib N]".into()),
     });
@@ -1785,7 +1793,9 @@ fn sftp_garbage() -> Result {
 /// WebAssembly modules (`run`, /bin/wasm): arguments and exit code, a trap that
 /// ends the command only, the WASI calls offered and one that is not; then over SSH.
 fn wasm_steps() -> Vec<Step<'static>> {
-    vec![
+    // SIMD, and as many functions as the memory allows.
+    let mut steps = wasi::steps();
+    steps.extend([
         Step::Send("run /usr/share/wasm/hello.wasm a b; echo code=$?\r"),
         Step::Expect("hello from wasm"),
         Step::Expect("arg 2: b"),
@@ -1800,7 +1810,8 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("monotonic: ok"),
         Step::Expect("random: ok"),
         Step::Expect("env HOME: /root"),
-        Step::Expect("sched_yield: 52"),
+        Step::Expect("sched_yield: 0"),
+        Step::Expect("fd_dup: 52"),
         Step::Expect("> "),
         Step::Send("run /bin/wasm; echo code=$?\r"),
         Step::Expect("not a WebAssembly module"),
@@ -1810,6 +1821,9 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("section 2 claims 638280 entries in 86 bytes"),
         Step::Expect("code=1"),
         Step::Expect("> "),
+        // the official WASI tests, and real applications, over SSH.
+        Step::Do(&wasi::suite),
+        Step::Do(&wasi::apps),
         // files in a directory given; every way out of one blocked; a manifest
         // decides alone.
         Step::Send("mkdir /tmp/wbox; run --dir /tmp/wbox:/ /usr/share/wasm/files.wasm\r"),
@@ -1929,7 +1943,8 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Expect("beat-set"),
         Step::Expect("> "),
         Step::Do(&wasm_over_ssh),
-    ]
+    ]);
+    steps
 }
 
 /// the host's `GET /` of the WebAssembly web server (`web.wasm` on the guest's
@@ -4429,6 +4444,9 @@ fn edge_run() -> Result {
 
 /// every dependency's license, from `cargo metadata`, must allow seOS's
 /// license (MIT): permissive licenses, or MPL-2.0 (file-level).
+/// Vendored outside Cargo: directory, its license, and words its `LICENSE` holds.
+const VENDORED: &[(&str, &str, &str)] = &[("tests/wasi-testsuite", "Apache-2.0", "Apache License")];
+
 fn licenses() -> Result {
     let out = cargo()
         .args(["metadata", "--format-version", "1"])
@@ -4459,13 +4477,24 @@ fn licenses() -> Result {
             l => bad.push(format!("{name} ({})", l.unwrap_or("no license field"))),
         }
     }
+    // what is vendored outside Cargo (test material, not in release disks).
+    for &(dir, license, text) in VENDORED {
+        let found = fs::read_to_string(root().join(dir).join("LICENSE")).unwrap_or_default();
+        if !license_allowed(license) || !found.contains(text) {
+            bad.push(format!("{dir} ({license}: no LICENSE saying so)"));
+        } else {
+            ok += 1;
+        }
+    }
     if !bad.is_empty() {
         return Err(format!(
             "licenses: not allowed with MIT: {}",
             bad.join(", ")
         ));
     }
-    println!("licenses: PASS ({ok} dependencies, all permissive or MPL-2.0)");
+    println!(
+        "licenses: PASS ({ok} dependencies and vendored test suites, all permissive or MPL-2.0)"
+    );
     Ok(())
 }
 
@@ -4663,10 +4692,18 @@ fn budget(save: bool) -> Result {
             "bin_bytes",
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
         ),
-        // M1: the system on the disk (everything in the system partition's tree).
+        // M1: the system on the disk (everything in the system partition's tree), but what
+        // only tests use (not on release disks).
         (
             "system_disk_bytes",
-            tree_size(&root().join("target/qemu/rootfs"))?,
+            tree_size(&root().join("target/qemu/rootfs"))?.saturating_sub(
+                tree_size(
+                    &root()
+                        .join("target/qemu/rootfs")
+                        .join(wasi::GUEST_DIR.trim_start_matches('/')),
+                )
+                .unwrap_or(0),
+            ),
         ),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
@@ -4901,19 +4938,27 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("web: serving on port 80"),
                 Step::Send("fetch -v -o /root/b http://localhost/bytes/8000000; kill run\r"),
                 Step::Expect("fetch: body in "),
-                Step::Expect("> "),
-                input(
+                Step::Expect("> ")],
+            ]
+            .into_iter()
+            .chain(
+                // the headless build (the merge gates' since the desktop froze) has no
+                // USB input or screen to time.
+                [
+                    vec![input(
                     r#"[{"type":"abs","data":{"axis":"x","value":9000}},{"type":"abs","data":{"axis":"y","value":9000}}]"#,
                 ),
                 Step::Expect("METRIC usb_pointer_to_screen_us="),
                 Step::Expect("\n")],
                 // Keys go to the window with the focus: a Terminal shows them.
                 open_app(Target::Qemu, 0),
-                vec![monitor("sendkey x"),
-                Step::Expect("METRIC usb_key_to_screen_us="),
-                Step::Expect("\n")],
-            ]
-            .into_iter()
+                    vec![monitor("sendkey x"),
+                    Step::Expect("METRIC usb_key_to_screen_us="),
+                    Step::Expect("\n")],
+                ]
+                .into_iter()
+                .filter(|_| !headless()),
+            )
             .flatten()
             .collect::<Vec<_>>(),
         )?;
@@ -5174,6 +5219,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         b"# Run by the shell when it starts, one command per line.\nexport EDITOR=edit\n",
     )?;
     install_programs(&tree)?;
+    // what only tests use (the WASI test suite, applications), not in release disks.
+    if !reproducible() {
+        wasi::install(&tree)?;
+    }
     install_accounts(&tree)?;
     if reproducible() {
         set_times(&tree)?;
@@ -5313,7 +5362,7 @@ fn install_programs(tree: &Path) -> Result {
     let modules = tree.join("usr/share/wasm");
     fs::create_dir_all(&modules).map_err(|e| e.to_string())?;
     for m in [
-        "hello", "trap", "probe", "files", "escape", "beat", "netprobe", "crash", "tick",
+        "hello", "trap", "probe", "files", "escape", "beat", "netprobe", "crash", "tick", "simd",
     ] {
         let built = root().join(format!("tests/wasm/target/wasm32-wasip1/release/{m}.wasm"));
         fs::copy(&built, modules.join(format!("{m}.wasm")))

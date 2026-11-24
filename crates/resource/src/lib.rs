@@ -412,6 +412,38 @@ impl<'m, K: Kernel> Allocator<'m, K> {
     }
 
     /// Allocates a kernel object from RAM, charged to `owner`.
+    /// `n` empty slots in a row for cap copies of `owner`, as `alloc_copy`'s; returns the first.
+    /// one `untyped_retype` fills a row (`/bin/wasm`'s 320 frames: two calls instead
+    /// of 320). `None` when no row is free; the caller then takes them one by one.
+    pub fn alloc_copies(&mut self, owner: Owner, n: usize) -> Option<Slot> {
+        self.reclaim_if_short();
+        if n == 0 || !self.within_reserve(owner, 0, n) {
+            return None;
+        }
+        let mut run = 0;
+        let end = (0..self.meta.len()).find(|&s| {
+            run = if self.meta[s].state() == State::FreeSlot {
+                run + 1
+            } else {
+                0
+            };
+            run == n
+        })?;
+        let first = end + 1 - n;
+        for s in first..=end {
+            self.unlink(List::Slots, s as Slot);
+            self.slots_free -= 1;
+            let mut m = Meta {
+                owner,
+                ..Meta::EMPTY
+            };
+            m.set_state(State::Copy);
+            self.meta[s] = m;
+            self.push(List::Owner(owner), s as Slot);
+        }
+        Some(first as Slot)
+    }
+
     pub fn alloc(&mut self, owner: Owner, obj: K::Object) -> Result<Slot, Error> {
         self.reclaim_if_short();
         let bits = K::size_bits(obj).max(MIN_UNTYPED_BITS);

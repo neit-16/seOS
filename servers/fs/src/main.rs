@@ -56,6 +56,8 @@ struct Open {
     ino: u32,
     pos: u64,
     write: bool,
+    /// Every write goes to the end of the file (`open::APPEND`, `SET_APPEND`).
+    append: bool,
     dir: bool,
     /// A pipe end: the pipe, and whether this is its write end (`write` says the same).
     pipe: Option<usize>,
@@ -437,13 +439,10 @@ impl Fs {
             self.users.stale = true;
         }
         if write && flags & api::open::TRUNCATE != 0 && st.size != 0 {
-            self.vfs(m)?.truncate(ino, now)?;
+            self.vfs(m)?.truncate(ino, 0, now)?;
         }
-        let pos = if flags & api::open::APPEND != 0 {
-            st.size
-        } else {
-            0
-        };
+        let append = flags & api::open::APPEND != 0;
+        let pos = if append { st.size } else { 0 };
         let slot = self
             .opens
             .iter()
@@ -456,6 +455,7 @@ impl Fs {
             ino,
             pos,
             write,
+            append,
             dir,
             pipe: None,
         });
@@ -716,7 +716,7 @@ impl Fs {
             r[14..16].copy_from_slice(&st.perm.to_le_bytes());
             r[16..18].copy_from_slice(&(st.uid as u16).to_le_bytes());
             r[18..20].copy_from_slice(&(st.gid as u16).to_le_bytes());
-            r[20..24].fill(0);
+            r[20..24].copy_from_slice(&e.ino.to_le_bytes());
             r[24..24 + name.len()].copy_from_slice(name);
             used += len;
             pos = next;
@@ -762,9 +762,17 @@ impl Fs {
                 let i = self.handle(client, req.handle)?;
                 let r = region(off, len)?;
                 let o = self.opened(i);
-                let (m, ino, pos) = (o.mount, o.ino, o.pos);
+                let (m, ino, mut pos, append) = (o.mount, o.ino, o.pos, o.append);
                 if !o.write {
                     return Err(Status::NotPermitted);
+                }
+                if append {
+                    pos = self
+                        .vfs(m)
+                        .and_then(|fs| fs.stat(ino))
+                        .map_err(to_status)?
+                        .size;
+                    self.opens[i].as_mut().unwrap().pos = pos;
                 }
                 let n = self
                     .vfs(m)
@@ -791,7 +799,7 @@ impl Fs {
                 let (m, ino) = (self.opened(i).mount, self.opened(i).ino);
                 let st = self.vfs(m).and_then(|fs| fs.stat(ino)).map_err(to_status)?;
                 let at = region(off, core::mem::size_of::<abi::FileStat>())?.start;
-                put_stat(shm, at, &st);
+                put_stat(shm, at, &st, m);
                 Ok(0)
             }
             Op::Control => self.control(ctx, &c, client, req, shm, now),
@@ -841,6 +849,7 @@ impl Fs {
                     ino: 0,
                     pos: 0,
                     write,
+                    append: false,
                     dir: false,
                     pipe: Some(p),
                 };
@@ -927,13 +936,40 @@ impl Fs {
                 let i = self.handle(client, req.len)?;
                 let o = self.opened(i);
                 let (m, ino) = (o.mount, o.ino);
-                if !o.write || o.pipe.is_some() {
+                if !o.write || o.pipe.is_some() || o.dir {
                     return Err(Status::NotPermitted);
                 }
                 self.vfs(m)
-                    .and_then(|fs| fs.truncate(ino, now))
-                    .map_err(to_status)?;
-                self.opens[i].as_mut().unwrap().pos = 0;
+                    .and_then(|fs| fs.truncate(ino, req.offset, now))
+                    .map(|()| 0)
+                    .map_err(to_status)
+            }
+            api::SET_TIMES => {
+                let i = self.handle(client, req.len)?;
+                let o = self.opened(i);
+                let (m, ino, write) = (o.mount, o.ino, o.write);
+                if o.pipe.is_some() {
+                    return Err(Status::BadRequest);
+                }
+                let st = self.vfs(m).and_then(|fs| fs.stat(ino)).map_err(to_status)?;
+                if !write && c.uid != 0 && c.uid != st.uid {
+                    return Err(Status::NotPermitted);
+                }
+                let word = |k: usize| u64::from_le_bytes(shm[k * 8..k * 8 + 8].try_into().unwrap());
+                let time = |s: u64, ns: u64| (s.min(u32::MAX as u64) as u32, ns as u32);
+                let atime = (req.offset & api::TIMES_ACCESS != 0).then(|| time(word(0), word(1)));
+                let mtime = (req.offset & api::TIMES_MODIFY != 0).then(|| time(word(2), word(3)));
+                self.vfs(m)
+                    .and_then(|fs| fs.set_times(ino, atime, mtime))
+                    .map(|()| 0)
+                    .map_err(to_status)
+            }
+            api::SET_APPEND => {
+                let i = self.handle(client, req.len)?;
+                if self.opened(i).pipe.is_some() {
+                    return Err(Status::BadRequest);
+                }
+                self.opens[i].as_mut().unwrap().append = req.offset & api::open::APPEND != 0;
                 Ok(0)
             }
             api::SYNC => self.sync().map(|()| 0).map_err(to_status),
@@ -1020,7 +1056,7 @@ impl Fs {
                 let p = path_at(shm, off, len)?;
                 let (m, ino) = self.resolve(c, &p).map_err(perm_status)?;
                 let st = self.vfs(m).and_then(|fs| fs.stat(ino)).map_err(to_status)?;
-                put_stat(shm, 0, &st);
+                put_stat(shm, 0, &st, m);
                 Ok(0)
             }
             _ => Err(Status::BadRequest),
@@ -1180,7 +1216,7 @@ fn put<T>(shm: &mut [u8], at: usize, v: &T) {
     shm[at..at + n].copy_from_slice(bytes);
 }
 
-fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat) {
+fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat, m: Mount) {
     put(
         shm,
         at,
@@ -1191,6 +1227,14 @@ fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat) {
             perm: st.perm,
             uid: st.uid,
             gid: st.gid,
+            mtime_ns: st.mtime_ns,
+            atime: st.atime as u64,
+            atime_ns: st.atime_ns,
+            ino: st.ino as u64,
+            dev: match m {
+                Mount::Disk => 1,
+                Mount::Tmp => 2,
+            },
         },
     );
 }
@@ -1304,8 +1348,8 @@ fn send_image(fs: &mut Fs, path: &str, code: u64) {
         let init = libos::Handle::from_slot(abi::CAP_INIT);
         init.control(abi::init::EXEC_BUFFER, size as u64)
             .map_err(|e| alloc::format!("EXEC buffer: {e:?}"))?;
-        // SAFETY: init mapped `size` bytes at EXEC for fs.
-        let buf = unsafe { core::slice::from_raw_parts_mut(abi::EXEC as *mut u8, size) };
+        // SAFETY: init mapped `size` bytes at `exec_at` for fs.
+        let buf = unsafe { core::slice::from_raw_parts_mut(abi::exec_at(size) as *mut u8, size) };
         let got = v.read(ino, 0, buf).map_err(|e| alloc::format!("{e:?}"))?;
         if got != size {
             return Err("short read".into());

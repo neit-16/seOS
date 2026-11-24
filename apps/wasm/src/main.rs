@@ -7,6 +7,9 @@
 //! (`app.toml` beside `app.wasm`) or, without one, from `--dir` and `--env`.
 //!
 //! ADR-38: sockets, by the manifest's `net` rules or `--net`; none without.
+//!
+//! ADR-40: all 46 calls of WASI Preview 1; SIMD; as many functions as the module's
+//! memory allows (`limits`).
 #![no_std]
 #![no_main]
 
@@ -14,13 +17,15 @@ extern crate alloc;
 
 mod files;
 
+use sandbox::module as limits;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use libos::eprintln;
 use wasmi::{
-    Caller, Config, EnforcedLimits, Engine, Extern, ExternType, Linker, Memory, Module, Store,
-    StoreLimits, StoreLimitsBuilder, Val,
+    Caller, Config, Engine, Extern, ExternType, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Val,
 };
 
 libos::entry!(main);
@@ -47,10 +52,14 @@ const OFFERED: &[&str] = &[
     "args_get",
     "environ_sizes_get",
     "environ_get",
+    "clock_res_get",
     "clock_time_get",
     "random_get",
     "proc_exit",
+    "proc_raise",
+    "sched_yield",
 ];
+const ENOTSUP: i32 = 58;
 /// A module's linear memory may grow to this much unless its manifest or `--memory` says
 /// otherwise (ADR-39).
 const MEMORY_DEFAULT_MIB: u32 = sandbox::MEMORY_DEFAULT_MIB;
@@ -63,6 +72,29 @@ struct Wasi {
     env: Vec<String>,
     limits: StoreLimits,
     files: files::Files,
+    /// The real-time clock in nanoseconds when `now` read `.1` (the RTC counts seconds; the
+    /// counter gives the rest).
+    wall_base: Option<(u64, u64)>,
+}
+
+/// The real-time clock, in nanoseconds since the Unix epoch (0 if there is no RTC).
+pub(crate) fn realtime_ns(w: &mut Wasi) -> u64 {
+    let now = libos::now().as_nanos() as u64;
+    let (wall, at) = *w.wall_base.get_or_insert_with(|| {
+        let wall = libos::wall_clock()
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000);
+        (wall, now)
+    });
+    wall.saturating_add(now - at)
+}
+
+/// Clock `id` now, in nanoseconds: 0 is real time, the others the monotonic counter.
+pub(crate) fn clock_ns(w: &mut Wasi, id: u32) -> u64 {
+    match id {
+        0 => realtime_ns(w),
+        _ => libos::now().as_nanos() as u64,
+    }
 }
 
 /// Steps below the other programs (priority 60) a module runs, so that one that loops cannot
@@ -194,8 +226,9 @@ fn main(args: libos::Args) -> i64 {
             .memory_size((mib as usize) << 20)
             .build(),
         files,
+        wall_base: None,
     };
-    match run(&bytes, state) {
+    match run(&bytes, state, limits::max_functions(mib)) {
         Ok(code) => code,
         Err(e) if e.contains("fuel") => {
             eprintln!(
@@ -225,12 +258,12 @@ fn manifest_of(path: &str) -> Result<Option<sandbox::Grants>, String> {
 
 /// Loads, links and starts the module; its exit code, or what went wrong (`trap: ...` when
 /// it trapped).
-fn run(bytes: &[u8], state: Wasi) -> Result<i64, String> {
+fn run(bytes: &[u8], state: Wasi, max_functions: u32) -> Result<i64, String> {
     let engine = engine();
     if !bytes.starts_with(b"\0asm") {
         return Err(String::from("not a WebAssembly module"));
     }
-    check_counts(bytes)?;
+    limits::check(bytes, max_functions)?;
     let module = Module::new(&engine, bytes)
         .map_err(|e| alloc::format!("bad module: {}", alloc::format!("{e}").replace('\n', " ")))?;
     let fuel = state.fuel;
@@ -318,7 +351,10 @@ fn fuzz(secs: u64, seed: u64) -> i64 {
         }
         tried += 1;
         // A new engine each time: an engine keeps every module's compiled code until it goes.
-        if check_counts(&m).is_ok() && Module::new(&engine(), &m[..]).is_ok() {
+        // The highest limit any module may have.
+        if limits::check(&m, limits::FUNCTIONS_MAX).is_ok()
+            && Module::new(&engine(), &m[..]).is_ok()
+        {
             accepted += 1;
         }
     }
@@ -328,56 +364,11 @@ fn fuzz(secs: u64, seed: u64) -> i64 {
     0
 }
 
-/// Refuses a list section whose entry count is more than its bytes (each entry takes one at
-/// least). wasmparser reserves room for the count it reads before reading the entries: an
-/// 86-byte import section that claimed 638,280 imports asked for 44 MB, and the allocation
-/// failure ended the process (found by `cargo xtask fuzz wasm`).
-fn check_counts(bytes: &[u8]) -> Result<(), String> {
-    fn leb(b: &[u8], at: &mut usize) -> Option<u64> {
-        let (mut v, mut shift) = (0u64, 0);
-        loop {
-            let byte = *b.get(*at)?;
-            *at += 1;
-            v |= u64::from(byte & 0x7f) << shift;
-            if byte < 0x80 {
-                return Some(v);
-            }
-            shift += 7;
-            if shift > 35 {
-                return None;
-            }
-        }
-    }
-    let mut at = 8;
-    while at < bytes.len() {
-        let id = bytes[at];
-        at += 1;
-        let Some(size) = leb(bytes, &mut at) else {
-            break;
-        };
-        let body = at;
-        // List sections: type, import, function, table, memory, global, export, element,
-        // code, data, tag. Others (custom, start, data count, unknown) are wasmi's to judge.
-        if matches!(id, 1..=7 | 9..=11 | 13) {
-            let mut c = body;
-            if let Some(count) = leb(bytes, &mut c)
-                && count > size
-            {
-                return Err(alloc::format!(
-                    "bad module: section {id} claims {count} entries in {size} bytes"
-                ));
-            }
-        }
-        at = body.saturating_add(size as usize);
-    }
-    Ok(())
-}
-
-/// The interpreter, with wasmi's limits for untrusted modules (functions, globals, tables,
-/// memories, segments, and a floor on function size against compile-time floods).
+/// The interpreter. The limits for untrusted modules are `limits::check`'s (wasmi's strict
+/// ones, but the number of functions follows the module's memory:). Every proposal
+/// wasmi has standardized is on, SIMD and relaxed SIMD among them (feature `simd`).
 fn engine() -> Engine {
     let mut config = Config::default();
-    config.enforced_limits(EnforcedLimits::strict());
     // the CPU limit (`refuel`).
     config.consume_fuel(true);
     Engine::new(&config)
@@ -462,25 +453,48 @@ fn define_wasi(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
             put_strings(c, list, ptrs, buf)
         },
     )?;
-    // Clock 0 is real time (the RTC's seconds), the others the monotonic counter.
+    // Clock 0 is real time (the RTC, with the counter's nanoseconds), the others (monotonic,
+    // process and thread CPU time) the monotonic counter.
     l.func_wrap(
         WASI,
         "clock_time_get",
         |mut c: Caller<'_, Wasi>, id: u32, _precision: u64, out: u32| -> i32 {
-            let ns: u64 = match id {
-                0 => match libos::wall_clock() {
-                    Ok(s) => s * 1_000_000_000,
-                    Err(_) => return EINVAL,
-                },
-                1..=3 => libos::now().as_nanos() as u64,
-                _ => return EINVAL,
-            };
+            if id > 3 {
+                return EINVAL;
+            }
+            let ns = clock_ns(c.data_mut(), id);
             let Some(m) = memory(&c) else { return EFAULT };
             match m.write(&mut c, out as usize, &ns.to_le_bytes()) {
                 Ok(()) => SUCCESS,
                 Err(_) => EFAULT,
             }
         },
+    )?;
+    l.func_wrap(
+        WASI,
+        "clock_res_get",
+        |mut c: Caller<'_, Wasi>, id: u32, out: u32| -> i32 {
+            if id > 3 {
+                return EINVAL;
+            }
+            let ns = libos::clock_resolution().as_nanos() as u64;
+            let Some(m) = memory(&c) else { return EFAULT };
+            match m.write(&mut c, out as usize, &ns.to_le_bytes()) {
+                Ok(()) => SUCCESS,
+                Err(_) => EFAULT,
+            }
+        },
+    )?;
+    l.func_wrap(WASI, "sched_yield", |mut c: Caller<'_, Wasi>| -> i32 {
+        refuel(&mut c);
+        libos::yield_now();
+        SUCCESS
+    })?;
+    // Signals are not WASI's any more (and seOS has none): raising one is refused.
+    l.func_wrap(
+        WASI,
+        "proc_raise",
+        |_: Caller<'_, Wasi>, _sig: u32| -> i32 { ENOTSUP },
     )?;
     l.func_wrap(
         WASI,

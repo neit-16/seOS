@@ -186,6 +186,21 @@ pub fn now() -> Duration {
     Duration::from_nanos((ticks as u128 * 1_000_000_000 / hz as u128) as u64)
 }
 
+/// The step of `now` (one tick of the counter), at least 1 ns (WASI
+/// `clock_res_get`).
+pub fn clock_resolution() -> Duration {
+    let hz: u64;
+    // SAFETY: as in `now`.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
+    Duration::from_nanos(1_000_000_000u64.div_ceil(hz.max(1)).max(1))
+}
+
+/// Gives the CPU to another program of the same priority, if one is ready (WASI
+/// `sched_yield`).
+pub fn yield_now() {
+    sel4_sys::seL4_Yield();
+}
+
 /// Blocks for at least `d` (one-shot timer in `devices`, no polling).
 pub fn sleep(d: Duration) -> Result<()> {
     devices()

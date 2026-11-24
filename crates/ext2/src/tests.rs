@@ -138,7 +138,7 @@ fn files_dirs_and_fsck() {
     let inner = fs.resolve("/docs/inner").unwrap();
     fs.unlink(inner, "moved.txt", now).unwrap();
     fs.rmdir(docs, "inner", now).unwrap();
-    fs.truncate(big, now).unwrap();
+    fs.truncate(big, 0, now).unwrap();
     assert_eq!(fs.stat(big).unwrap().size, 0);
     fs.write(big, 0, b"small", now).unwrap();
     let (total, free) = fs.statfs();
@@ -264,4 +264,113 @@ fn tempdir() -> TempDir {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     TempDir(dir)
+}
+
+/// a file cut to any size keeps what
+/// lies before it and gives back the blocks after it, direct, single and double indirect;
+/// grown again, the gap reads as zeros. Times keep their nanoseconds. e2fsck finds nothing.
+#[test]
+fn truncate_to_any_size_and_times() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let mut fs = Ext2::mount(Image(fresh_image(&tmp, 32))).unwrap();
+    let now = 1_700_000_000;
+    let (_, free_at_start) = fs.statfs();
+    let f = fs.create(ROOT, "cut.bin", ME, now).unwrap();
+    let data = pattern(6 << 20, 7);
+    fs.write(f, 0, &data, now).unwrap();
+    let (_, free_full) = fs.statfs();
+    // Into the double-indirect range, then single, then direct, then nothing.
+    for size in [(5 << 20) + 123u64, (2 << 20) + 5, 40_000, 4096, 0] {
+        fs.truncate(f, size, now + 1).unwrap();
+        let st = fs.stat(f).unwrap();
+        assert_eq!(st.size, size);
+        let mut back = vec![0u8; data.len()];
+        assert_eq!(fs.read(f, 0, &mut back).unwrap(), size as usize);
+        assert!(
+            back[..size as usize] == data[..size as usize],
+            "size {size}"
+        );
+        fs.sync().unwrap();
+        let image = fs.blocks_mut().0.clone();
+        fsck(&tmp, &image);
+    }
+    // Every block came back: only the inode itself is left.
+    let (_, free_empty) = fs.statfs();
+    assert!(free_full < free_empty);
+    assert_eq!(free_empty, free_at_start);
+    // Cut mid-block, then grown: the bytes after the cut are zeros, not the old data.
+    fs.write(f, 0, &data[..10_000], now).unwrap();
+    fs.truncate(f, 5000, now).unwrap();
+    fs.truncate(f, 3 << 20, now).unwrap();
+    let mut back = vec![0xffu8; 3 << 20];
+    assert_eq!(fs.read(f, 0, &mut back).unwrap(), 3 << 20);
+    assert!(back[..5000] == data[..5000]);
+    assert!(back[5000..].iter().all(|&b| b == 0));
+    // A hole costs no blocks.
+    let (_, free_hole) = fs.statfs();
+    assert_eq!(free_at_start - free_hole, 2);
+    // Times: nanoseconds kept, each set alone; a write sets whole seconds again.
+    fs.set_times(f, None, Some((now - 5, 999_999_900))).unwrap();
+    let st = fs.stat(f).unwrap();
+    assert_eq!((st.mtime, st.mtime_ns), (now - 5, 999_999_900));
+    let atime = (st.atime, st.atime_ns);
+    fs.set_times(f, Some((now - 9, 42)), None).unwrap();
+    let st = fs.stat(f).unwrap();
+    assert_eq!((st.atime, st.atime_ns), (now - 9, 42));
+    assert_ne!((st.atime, st.atime_ns), atime);
+    assert_eq!((st.mtime, st.mtime_ns), (now - 5, 999_999_900));
+    fs.write(f, 0, b"x", now + 7).unwrap();
+    let st = fs.stat(f).unwrap();
+    assert_eq!((st.mtime, st.mtime_ns), (now + 7, 0));
+    fs.sync().unwrap();
+    let image = fs.blocks_mut().0.clone();
+    fsck(&tmp, &image);
+    // What mke2fs made has its extra fields: times set on the root directory survive a
+    // fresh mount.
+    fs.set_times(ROOT, Some((now, 1)), Some((now, 2))).unwrap();
+    fs.sync().unwrap();
+    let image = fs.blocks_mut().0.clone();
+    let mut again = Ext2::mount(Image(image.clone())).unwrap();
+    let st = again.stat(ROOT).unwrap();
+    assert_eq!((st.atime_ns, st.mtime_ns), (1, 2));
+    fsck(&tmp, &image);
+}
+
+/// rename as POSIX says: a file replaces a file, a directory an empty directory;
+/// not a non-empty one, not a file over a directory or the reverse.
+#[test]
+fn rename_over_existing() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let mut fs = Ext2::mount(Image(fresh_image(&tmp, 8))).unwrap();
+    let now = 1_700_000_000;
+    let a = fs.create(ROOT, "a", ME, now).unwrap();
+    fs.write(a, 0, b"a", now).unwrap();
+    let b = fs.create(ROOT, "b", ME, now).unwrap();
+    fs.write(b, 0, b"b", now).unwrap();
+    fs.rename(ROOT, "a", ROOT, "b", now).unwrap();
+    assert_eq!(fs.lookup(ROOT, "a"), Err(Error::NotFound));
+    assert_eq!(fs.lookup(ROOT, "b").unwrap(), a);
+    let src = fs.mkdir(ROOT, "src", DIR, now).unwrap();
+    fs.mkdir(ROOT, "empty", DIR, now).unwrap();
+    fs.rename(ROOT, "src", ROOT, "empty", now).unwrap();
+    assert_eq!(fs.lookup(ROOT, "empty").unwrap(), src);
+    let full = fs.mkdir(ROOT, "full", DIR, now).unwrap();
+    fs.create(full, "x", ME, now).unwrap();
+    assert_eq!(
+        fs.rename(ROOT, "empty", ROOT, "full", now),
+        Err(Error::NotEmpty)
+    );
+    assert_eq!(fs.rename(ROOT, "empty", ROOT, "b", now), Err(Error::NotDir));
+    assert_eq!(fs.rename(ROOT, "b", ROOT, "full", now), Err(Error::IsDir));
+    fs.sync().unwrap();
+    let image = fs.blocks_mut().0.clone();
+    fsck(&tmp, &image);
 }

@@ -1,6 +1,6 @@
 # WebAssembly programs
 
-seOS runs WebAssembly modules built for WASI Preview 1. Each module runs in a process of its own, so a module that fails ends only its own command.
+seOS runs WebAssembly modules built for WASI Preview 1 (all of it, ADR-40). Each module runs in a process of its own, so a module that fails ends only its own command. Software built for `wasm32-wasip1` runs unchanged unless it needs links, signals, threads or processes; SQLite, QuickJS and ripgrep run as released (below).
 
 ## Running a module
 
@@ -20,6 +20,8 @@ arg 2: b
 | `run --dir /data:/ app.wasm` | Gives the module the directory `/data`, seen as `/` inside it (`--dir /data` alone: seen as `/data`). Repeat for more |
 | `run --env NAME --env MODE=fast app.wasm` | Gives it environment variables: copied from yours, or as written. Without `--env` (and no manifest), it gets your whole environment |
 | `run --net 'listen tcp 8080' app.wasm` | Gives it network access (see "Network" below). Repeat for more rules |
+| `run --memory 64 app.wasm` | Lets its memory grow to 64 MiB (16 by default, 1,024 at most), taken when it starts: if that much is not free, it does not start |
+| `run --fuel 500 app.wasm` | Its CPU limit: 500 million instructions without input or output, then it stops with code 152 (100,000 million by default, about 30 s; 0: no limit) |
 | `wasm <module.wasm> [args]` | The same (`run` is another name for `/bin/wasm`) |
 
 It works in the console, in a Terminal window, in pipes (`run app.wasm | grep x`) and over SSH (`ssh -p 2222 root@127.0.0.1 run /usr/share/wasm/hello.wasm`).
@@ -35,21 +37,60 @@ When something goes wrong:
 
 ## What a module can do
 
-| WASI call | In seOS |
+All 46 calls of WASI Preview 1:
+
+| WASI calls | In seOS |
 |---|---|
-| `fd_write` to stdout (1) and stderr (2) | Yes: the console, a pipe, a file or the SSH session |
-| `args_get`, `environ_get` (and their sizes) | Yes: the command's arguments and the shell's environment |
-| `clock_time_get` | Real time (to the second) and the monotonic clock (nanoseconds) |
-| `random_get` | Yes: the system's random generator |
-| `proc_exit` | Yes: the command's exit code |
-| Files and directories (open, read, write, seek, list, create, remove) | only inside the directories it is given |
-| Reading stdin | earlier |
-| Sleeping (`std::thread::sleep`) | earlier |
-| Sockets (TCP: listen, accept, connect, read, write, shut down) | only as its `net` rules allow |
+| `args_*`, `environ_*` | The command's arguments; the environment it is given |
+| `clock_time_get`, `clock_res_get` | Real time and the monotonic clock, in nanoseconds (the counter ticks every 42 ns on QEMU) |
+| `random_get` | The system's random generator |
+| `proc_exit` | The command's exit code. `proc_raise`: `ENOTSUP` (no signals) |
+| `sched_yield` | Gives the CPU to another program of the same priority |
+| `fd_read`, `fd_write`, `fd_pread`, `fd_pwrite`, `fd_seek`, `fd_tell`, `fd_close`, `fd_renumber` | Files, stdin, stdout, stderr and sockets. stdin, stdout and stderr can be closed and renumbered like any descriptor |
+| `fd_sync`, `fd_datasync` | Write everything to the disk |
+| `fd_fdstat_get`, `fd_fdstat_set_flags` | `APPEND` (every write at the end), `NONBLOCK` (a socket that would wait answers `EAGAIN`), `SYNC` (each write reaches the disk) |
+| `fd_fdstat_set_rights` | `ENOTSUP`, as wasmtime: a descriptor does what it was opened for (a write through one opened for reading fails with `EBADF`), within your permissions |
+| `fd_filestat_get`, `path_filestat_get`, `fd_filestat_set_size`, `fd_allocate`, `fd_filestat_set_times`, `path_filestat_set_times`, `fd_advise` | Sizes (cut or grown), times with nanoseconds, inode numbers |
+| `path_open`, `fd_readdir`, `path_create_directory`, `path_remove_directory`, `path_unlink_file`, `path_rename`, `fd_prestat_*` | Only inside the directories it is given. `rename` replaces a file, or an empty directory, as POSIX |
+| `path_symlink`, `path_link` | `ENOTSUP`: seOS has no links (ADR-37); `path_readlink` says no file is one |
+| `poll_oneoff` | Clocks, stdin and sockets; files and stdout are always ready |
+| `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown` | only as its `net` rules allow |
 
-Nothing leads out of a directory given: `..` past it, an absolute path, a symbolic link (seOS follows none) or a made-up descriptor all fail. A module also gets only what you may: files you cannot read, it cannot either.
+A call that is not in Preview 1 answers `ENOSYS`; the module goes on.
 
-Limits: at most 16 MiB of memory a module, 10,000 functions, one memory. There is no time limit yet (Ctrl+C ends a module that loops).
+Nothing leads out of a directory given: `..` past the directory descriptor it starts from, an absolute path, a symbolic link (seOS follows none) or a made-up descriptor all fail with `ENOTCAPABLE` or `EBADF`. A module also gets only what you may: files you cannot read, it cannot either.
+
+Limits:
+- **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`).
+- **CPU:** the fuel limit above (`--fuel`, `fuel_millions`).
+- **Size:** 4,000 functions per MiB of its memory, at least 10,000 and at most 100,000 (64,000 with the default 16 MiB); one memory; `wasmi`'s other strict limits. A larger module is refused, saying how many functions it has and that more memory allows more.
+- **SIMD** (`simd128`, relaxed SIMD) and the other standardized proposals `wasmi` has are on.
+
+### The official test suite
+
+`wasi-testsuite`, WebAssembly's own tests of WASI Preview 1 (72 tests: Rust, C, AssemblyScript), runs on seOS in `cargo xtask test` and `cargo xtask wasi-test`: 65 pass. The 7 others need links, which seOS does not have (ADR-37):
+
+| Test | Why it fails |
+|---|---|
+| `rust/nofollow_errors`, `rust/path_exists`, `rust/path_symlink_trailing_slashes`, `rust/readlink`, `rust/symlink_create`, `rust/symlink_filestat` | They make a symbolic link: `path_symlink` answers `ENOTSUP` |
+| `rust/path_link` | It makes a hard link: `path_link` answers `ENOTSUP` |
+
+### Software that runs unchanged
+
+Built from the released sources, without changing them (`cargo xtask wasi-test` builds and checks them, on test disks in `/usr/share/wasm-tests/apps`):
+
+| Application | Built with | Checked |
+|---|---|---|
+| SQLite 3.54.1 shell (`sqlite3`) | clang for `wasm32-wasip1` and wasi-libc: `-DSQLITE_NOHAVE_SYSTEM` (no `system()` in WASI), `-DSQLITE_DEFAULT_UNIX_VFS="unix-none"` (no file locks: a module owns its directory, and a module killed while writing would leave the default's lock directory behind) | 100,000 rows; a transaction killed half-way; reopened, `PRAGMA integrity_check` says `ok` and the journal rolled it back |
+| QuickJS-ng 0.18.0 (`qjs`) | clang, as its `CMakeLists.txt` builds it for WASI | A script reading, writing and appending files (`qjs --std`) |
+| ripgrep 16.0.0 (`rg`) | `cargo install ripgrep --target wasm32-wasip1` | Searches in `/etc` given as `/etc` |
+
+```
+/root> run --dir /root/db:/ /usr/share/wasm-tests/apps/sqlite3.wasm /notes.db "CREATE TABLE n(t); INSERT INTO n VALUES ('hi'); SELECT * FROM n;"
+/root> run --dir /etc:/etc /usr/share/wasm-tests/apps/rg.wasm --no-config daemon /etc
+```
+
+CPython 3.14 for WASI loads (10,654 functions) but asks for 40 MiB of memory at start: on QEMU's 256 MB test machine a program may have about 56 MiB, too little with the interpreter around it; on a 1 GB machine it fits.
 
 ## Building a module
 
@@ -64,13 +105,14 @@ Copy the `.wasm` file to seOS over SSH (`scp -P 2222 app.wasm root@127.0.0.1:/ro
 
 ## A manifest: what the module is given
 
-A file with the module's name and `.toml` beside it (`app.toml` for `app.wasm`) says what it is given, and `run` gives exactly that (`--dir` and `--env` are then refused):
+A file with the module's name and `.toml` beside it (`app.toml` for `app.wasm`) says what it is given, and `run` gives exactly that (`--dir`, `--env`, `--net`, `--memory` and `--fuel` are then refused):
 
 ```
 # app.toml
 dirs = ["/var/lib/app:/", "/tmp"]   # system path[:path the module sees]
 env = ["HOME", "MODE=fast"]          # copied from yours, or as written
-memory_mib = 4                       # at most 16
+memory_mib = 64                      # MiB its memory may grow to (16 by default, at most 1024)
+fuel_millions = 100000               # its CPU limit (0: none)
 net = ["listen tcp 8080", "connect tcp *:443"]   # earlier
 ```
 

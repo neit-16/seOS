@@ -367,8 +367,8 @@ fn load(path: &str) -> Result<usize> {
         return Err(Error::NotExecutable);
     }
     init().control(abi::init::EXEC_BUFFER, size as u64)?;
-    // SAFETY: init mapped `size` bytes (rounded up to pages) at EXEC for this program.
-    let buf = unsafe { core::slice::from_raw_parts_mut(abi::EXEC as *mut u8, size) };
+    // SAFETY: init mapped `size` bytes (rounded up to pages) at `exec_at` for this program.
+    let buf = unsafe { core::slice::from_raw_parts_mut(abi::exec_at(size) as *mut u8, size) };
     let mut at = 0;
     while at < size {
         let got = f.read(&mut buf[at..])?;

@@ -24,6 +24,14 @@ pub const ARGS_SEPARATOR: u8 = 0x1e;
 /// A program's temporary buffer for the image of a program it starts (`init::EXEC_BUFFER`).
 pub const EXEC: usize = 0x58_0000_0000;
 pub const EXEC_MAX: usize = 4 << 20;
+/// a buffer over 1 MiB (`/bin/wasm`) comes in 2 MiB pages, a few instead of
+/// hundreds; here, apart from `EXEC`, whose page table smaller buffers leave behind.
+pub const EXEC_LARGE: usize = EXEC + EXEC_MAX;
+
+/// Where `init` maps an `EXEC` buffer of `len` bytes.
+pub const fn exec_at(len: usize) -> usize {
+    if len > 1 << 20 { EXEC_LARGE } else { EXEC }
+}
 /// A program's scratch memory (`init::SCRATCH`): fresh pages it hands back whole when done, so
 /// a long-running program does not keep memory it needed only for a moment (Argon2's 8 MiB in
 /// `login` and `sshd`). 2 MiB-aligned: large pages.
@@ -373,7 +381,8 @@ pub mod fs {
     /// `control` codes (request word 1).
     /// `offset` = new position, `len` = handle.
     pub const SEEK: u64 = 1;
-    /// `len` = handle: the file becomes empty.
+    /// `offset` = size, `len` = handle (open for writing): the file's size becomes `offset`
+    /// (any size, was 0 only); the position stays.
     pub const TRUNCATE: u64 = 2;
     /// Writes everything cached back to the disk.
     pub const SYNC: u64 = 3;
@@ -406,13 +415,22 @@ pub mod fs {
     pub const KIND_FILE: u8 = 1;
     pub const KIND_DIR: u8 = 2;
     /// Directory records `read` returns: size u64, mtime u32, kind u8, name length u8,
-    /// permission bits u16, uid u16, gid u16, 4 bytes of padding, then the name; each record
-    /// padded to 8 bytes.
+    /// permission bits u16, uid u16, gid u16, inode number u32 (was padding), then
+    /// the name; each record padded to 8 bytes.
     pub const DIRENT_HEADER: usize = 24;
     /// `offset` = permission bits; path at session offset 0, `len` bytes. Owner or root only.
     pub const CHMOD: u64 = 14;
     /// `offset` = uid | gid << 32; path at session offset 0, `len` bytes. Root only.
     pub const CHOWN: u64 = 15;
+    /// `len` = handle; `offset` bit 0 sets the access time, bit 1 the modification
+    /// time, from four u64 at session offset 0 (access s, ns, modification s, ns). Through a
+    /// handle open for writing, or by the file's owner or root.
+    pub const SET_TIMES: u64 = 16;
+    pub const TIMES_ACCESS: u64 = 1;
+    pub const TIMES_MODIFY: u64 = 2;
+    /// `len` = handle; `offset` = `open::APPEND` or 0: whether every write goes to
+    /// the end of the file.
+    pub const SET_APPEND: u64 = 17;
 }
 
 /// `stat`/`STAT_PATH`'s answer.
@@ -427,6 +445,13 @@ pub struct FileStat {
     pub perm: u16,
     pub uid: u32,
     pub gid: u32,
+    /// the nanoseconds of `mtime`, and the access time.
+    pub mtime_ns: u32,
+    pub atime: u64,
+    pub atime_ns: u32,
+    /// the file's number in its file system, and which one (1 the disk, 2 `/tmp`).
+    pub ino: u64,
+    pub dev: u32,
 }
 
 /// `STATFS`'s answer, in bytes.

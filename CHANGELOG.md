@@ -1,6 +1,21 @@
 # Changelog
 
-## resource limits, the crash demo, open source
+## all of WASI Preview 1, checked by the official tests
+
+- All 46 calls of WASI Preview 1 (ADR-40): positional reads and writes, `rename`, sizes and times (with nanoseconds), `fsync`, renumbering, append and non-blocking flags, `poll_oneoff` on stdin and sockets, `sched_yield`, `clock_res_get`. Links answer `ENOTSUP` (seOS has none).
+- The official `wasi-testsuite` (72 tests in Rust, C and AssemblyScript) runs in `cargo xtask test` and the new `cargo xtask wasi-test`: 65 pass; the 7 others need links.
+- Software built for `wasm32-wasip1` runs unchanged: SQLite 3.54.1 (100,000 rows; a write killed half-way rolls back), QuickJS-ng 0.18.0, ripgrep 16.0.0. `xtask` builds them from their released sources.
+- SIMD on; a module may have 4,000 functions per MiB of its memory, up to 100,000 (it was 10,000).
+- Fixed: `wasmi`'s tail-call dispatch grew the native stack as a module ran; long runs overflowed it. Its handlers now pass control by `become` (Rust's guaranteed tail calls, on our nightly toolchain): flat stack, and computation as fast as before (the portable loop dispatch, also tried, was 3.2 times slower).
+- Programs start faster, though `/bin/wasm` grew by 380 KB with SIMD: a starting program's image buffer over 1 MiB comes in 2 MiB pages, an image's frames are made 256 at a time, and `fs` reads ahead up to 512 KiB on sequential reads (it chose the blocks to replace one pass per block). `wasm_start_us` 8.0 ms (8.7 ms), `fs_read_mbps` 2,814 (631).
+- `fs`: a file's size can be set to any value, times set with nanoseconds (kept in ext2's large inodes), append mode switched on an open file (every write at the end, as POSIX), inode numbers in `stat`; `rename` replaces a file or an empty directory, as POSIX.
+- The merge gates run on the headless build; the desktop is frozen (`CONTRIBUTING.md`).
+- Fixed: `xtask`'s version was still 0.2.0 after the 0.3.0 release (a release built from it would have been named `os-0.2.0`).
+
+## 0.3.0 — resource limits, the crash demo, open source
+
+Version 0.3.0, "edge preview": WebAssembly modules with files, network and limits, isolated twice (the sandbox and a seL4 process each), and seOS open source under MIT.
+
 
 - Programs get memory as they grow (ADR-39): no fixed 16 MiB limit any more, no overcommit, no swap, no OOM killer. They never take the reserve kept for `init` and the services, and never more than their share: a program a quarter of the programs' RAM, a user other than root half, and the last eighth stays for daemons such as `sshd`. Kani proves the rule (`cargo xtask check`). Heaps give memory back (`SHRINK`).
 - The servers' tables are shared the same way: `fs`'s open files and shared tokens (a quarter per program), `net`'s sockets and TCP buffers (half per program). A program that grabs everything it may cannot lock others out: a new SSH session still logs in and works.

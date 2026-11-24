@@ -55,6 +55,11 @@ pub struct Stat {
     pub size: u64,
     pub kind: Kind,
     pub mtime: u32,
+    /// the nanoseconds of `mtime`, and the access time (WASI's timestamps are in
+    /// nanoseconds; kept in the large inode's extra fields).
+    pub mtime_ns: u32,
+    pub atime: u32,
+    pub atime_ns: u32,
     pub links: u16,
     pub uid: u32,
     pub gid: u32,
@@ -96,13 +101,30 @@ struct Inode {
     gid: u16,
     size: u64,
     mtime: u32,
+    atime: u32,
+    /// Nanoseconds of the times, in a large inode's extra fields (`i_mtime_extra`,
+    /// `i_atime_extra`); `extra` is its `i_extra_isize`, 0 when the inode has none.
+    mtime_ns: u32,
+    atime_ns: u32,
+    extra: u16,
     links: u16,
     /// 512-byte sectors in use (what `i_blocks` counts).
     sectors: u32,
     block: [u32; 15],
 }
 
+/// `i_extra_isize` that holds `i_atime_extra` (fields up to byte 144 of the inode).
+const EXTRA_TIMES: u16 = 16;
+/// What mke2fs gives large inodes (`Desired extra isize`).
+const EXTRA_DEFAULT: u16 = 32;
+
 impl Inode {
+    /// Changed now: the modification time in whole seconds.
+    fn touch(&mut self, now: u32) {
+        self.mtime = now;
+        self.mtime_ns = 0;
+    }
+
     fn kind(&self) -> Kind {
         match self.mode & 0xf000 {
             0x8000 => Kind::File,
@@ -237,14 +259,27 @@ impl<B: Blocks> Ext2<B> {
 
     fn read_inode(&mut self, ino: u32) -> Result<Inode, Error> {
         let (block, at) = self.inode_at(ino)?;
+        let size = self.inode_size;
         let b = self.blocks.get(block)?;
-        let d = &b[at..at + 128];
+        let d = &b[at..at + size];
+        let extra = if size > 128 { u16_at(d, 128) } else { 0 };
+        let ns = |at: usize, need: u16| {
+            if extra >= need && at + 4 <= size {
+                (u32_at(d, at) >> 2).min(999_999_999)
+            } else {
+                0
+            }
+        };
         let mut inode = Inode {
             mode: u16_at(d, 0),
             uid: u16_at(d, 2),
             gid: u16_at(d, 24),
             size: u32_at(d, 4) as u64,
             mtime: u32_at(d, 16),
+            atime: u32_at(d, 8),
+            mtime_ns: ns(136, 12),
+            atime_ns: ns(140, EXTRA_TIMES),
+            extra,
             links: u16_at(d, 26),
             sectors: u32_at(d, 28),
             block: [0; 15],
@@ -260,13 +295,23 @@ impl<B: Blocks> Ext2<B> {
 
     fn write_inode(&mut self, ino: u32, inode: &Inode) -> Result<(), Error> {
         let (block, at) = self.inode_at(ino)?;
+        let size = self.inode_size;
         let b = self.blocks.get(block)?;
-        let d = &mut b[at..at + 128];
+        let d = &mut b[at..at + size];
         put16(d, 0, inode.mode);
         put16(d, 2, inode.uid);
         put16(d, 24, inode.gid);
         put32(d, 4, inode.size as u32);
+        put32(d, 8, inode.atime);
         put32(d, 16, inode.mtime);
+        if size > 128 && inode.extra >= EXTRA_TIMES {
+            put16(d, 128, inode.extra);
+            // The low two bits extend the seconds' epoch: kept as they are.
+            let keep = |v: u32| v & 3;
+            let (m, a) = (keep(u32_at(d, 136)), keep(u32_at(d, 140)));
+            put32(d, 136, inode.mtime_ns << 2 | m);
+            put32(d, 140, inode.atime_ns << 2 | a);
+        }
         put16(d, 26, inode.links);
         put32(d, 28, inode.sectors);
         for (i, p) in inode.block.iter().enumerate() {
@@ -308,6 +353,9 @@ impl<B: Blocks> Ext2<B> {
             size: inode.size,
             kind: inode.kind(),
             mtime: inode.mtime,
+            mtime_ns: inode.mtime_ns,
+            atime: inode.atime,
+            atime_ns: inode.atime_ns,
             links: inode.links,
             uid: inode.uid as u32,
             gid: inode.gid as u32,
@@ -532,22 +580,111 @@ impl<B: Blocks> Ext2<B> {
             Ok(())
         })();
         inode.size = inode.size.max(pos + done as u64);
-        inode.mtime = now;
+        inode.touch(now);
         self.write_inode(ino, &inode)?;
         result.map(|()| done)
     }
 
-    /// Frees every block of the file and sets its size to 0.
-    pub fn truncate(&mut self, ino: u32, now: u32) -> Result<(), Error> {
+    /// Sets the file's size to `size` (any size, was 0 only): blocks past it are
+    /// freed; growing leaves a hole that reads as zeros.
+    pub fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
         let mut inode = self.read_inode(ino)?;
         if inode.kind() == Kind::Dir {
             return Err(Error::IsDir);
         }
-        self.free_tree(&inode)?;
-        inode.block = [0; 15];
-        inode.sectors = 0;
-        inode.size = 0;
-        inode.mtime = now;
+        let max =
+            (DIRECT as u64 + PER_BLOCK + PER_BLOCK * PER_BLOCK + PER_BLOCK.pow(3)) * BLOCK as u64;
+        if size > max {
+            return Err(Error::TooLarge);
+        }
+        if size < inode.size {
+            // Blocks from `keep` on go; the rest of the last kept block becomes zeros, so
+            // that growing again later reads zeros there.
+            let keep = size.div_ceil(BLOCK as u64);
+            let mut freed = 0;
+            for slot in 0..15 {
+                let block = inode.block[slot];
+                if block == 0 {
+                    continue;
+                }
+                let (base, level) = match slot {
+                    s if s < DIRECT => (s as u64, 0),
+                    12 => (DIRECT as u64, 1),
+                    13 => (DIRECT as u64 + PER_BLOCK, 2),
+                    _ => (DIRECT as u64 + PER_BLOCK + PER_BLOCK * PER_BLOCK, 3),
+                };
+                if self.trim(block, level, base, keep, &mut freed)? {
+                    inode.block[slot] = 0;
+                }
+            }
+            inode.sectors = inode.sectors.saturating_sub(freed * (BLOCK / 512) as u32);
+            let tail = (size % BLOCK as u64) as usize;
+            if tail != 0 {
+                let block = self.bmap(ino, &mut inode, size / BLOCK as u64, false)?;
+                if block != 0 {
+                    self.blocks.get(block as u64)?[tail..].fill(0);
+                    self.blocks.dirty(block as u64);
+                }
+            }
+        }
+        inode.size = size;
+        inode.touch(now);
+        self.write_inode(ino, &inode)
+    }
+
+    /// Frees what lies at logical blocks `keep` and after below `block` (an indirect block of
+    /// `level`, or a data block at level 0, whose first logical block is `base`); true if
+    /// `block` itself was freed. `freed` counts the blocks given back.
+    fn trim(
+        &mut self,
+        block: u32,
+        level: u32,
+        base: u64,
+        keep: u64,
+        freed: &mut u32,
+    ) -> Result<bool, Error> {
+        if base >= keep {
+            *freed += self.free_level(block, level as usize)?;
+            return Ok(true);
+        }
+        if level == 0 {
+            return Ok(false);
+        }
+        let span = PER_BLOCK.pow(level - 1);
+        for i in 0..PER_BLOCK {
+            let child_base = base + i * span;
+            if child_base + span <= keep {
+                continue;
+            }
+            let child = u32_at(self.blocks.get(block as u64)?, i as usize * 4);
+            if child != 0 && self.trim(child, level - 1, child_base, keep, freed)? {
+                put32(self.blocks.get(block as u64)?, i as usize * 4, 0);
+                self.blocks.dirty(block as u64);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sets the access and/or modification time (seconds, nanoseconds; WASI's
+    /// `filestat_set_times`). An inode without room for nanoseconds is given it.
+    pub fn set_times(
+        &mut self,
+        ino: u32,
+        atime: Option<(u32, u32)>,
+        mtime: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        let mut inode = self.read_inode(ino)?;
+        if self.inode_size > 128 && inode.extra < EXTRA_TIMES {
+            // Fields past the old extra size are zero in inodes made here and by mke2fs.
+            inode.extra = EXTRA_DEFAULT.min((self.inode_size - 128) as u16);
+        }
+        let room = inode.extra >= EXTRA_TIMES;
+        if let Some((s, ns)) = atime {
+            (inode.atime, inode.atime_ns) = (s, if room { ns.min(999_999_999) } else { 0 });
+        }
+        if let Some((s, ns)) = mtime {
+            (inode.mtime, inode.mtime_ns) = (s, if room { ns.min(999_999_999) } else { 0 });
+        }
         self.write_inode(ino, &inode)
     }
 
@@ -561,16 +698,19 @@ impl<B: Blocks> Ext2<B> {
         Ok(())
     }
 
-    fn free_level(&mut self, block: u32, level: usize) -> Result<(), Error> {
+    /// Frees `block` and, below an indirect one, its children; the number of blocks freed.
+    fn free_level(&mut self, block: u32, level: usize) -> Result<u32, Error> {
+        let mut freed = 1;
         if level > 0 {
             for i in 0..PER_BLOCK as usize {
                 let child = u32_at(self.blocks.get(block as u64)?, i * 4);
                 if child != 0 {
-                    self.free_level(child, level - 1)?;
+                    freed += self.free_level(child, level - 1)?;
                 }
             }
         }
-        self.free_block(block)
+        self.free_block(block)?;
+        Ok(freed)
     }
 
     // ---- directories ----
@@ -705,7 +845,7 @@ impl<B: Blocks> Ext2<B> {
                     b[7] = ftype;
                     b[8..8 + name.len()].copy_from_slice(name.as_bytes());
                     self.blocks.dirty(block as u64);
-                    inode.mtime = now;
+                    inode.touch(now);
                     return self.write_inode(dir, &inode);
                 }
                 at += rec_len;
@@ -721,7 +861,7 @@ impl<B: Blocks> Ext2<B> {
         b[8..8 + name.len()].copy_from_slice(name.as_bytes());
         self.blocks.dirty(block as u64);
         inode.size += BLOCK as u64;
-        inode.mtime = now;
+        inode.touch(now);
         self.write_inode(dir, &inode)
     }
 
@@ -750,7 +890,7 @@ impl<B: Blocks> Ext2<B> {
                         None => put32(b, at, 0),
                     }
                     self.blocks.dirty(block as u64);
-                    inode.mtime = now;
+                    inode.touch(now);
                     self.write_inode(dir, &inode)?;
                     return Ok(e_ino);
                 }
@@ -897,12 +1037,6 @@ impl<B: Blocks> Ext2<B> {
         if dir == new_dir && name == new_name {
             return Ok(());
         }
-        match self.lookup(new_dir, new_name) {
-            Ok(_) if kind == Kind::Dir => return Err(Error::Exists),
-            Ok(_) => self.unlink(new_dir, new_name, now)?,
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
         if kind == Kind::Dir && dir != new_dir {
             let mut up = new_dir;
             while up != ROOT {
@@ -911,6 +1045,19 @@ impl<B: Blocks> Ext2<B> {
                 }
                 up = self.lookup(up, "..")?;
             }
+        }
+        // What is there already goes as POSIX's rename says (WASI `path_rename`):
+        // a file replaces a file, a directory an empty directory.
+        match self.lookup(new_dir, new_name) {
+            Ok(old) if old == ino => return Ok(()),
+            Ok(old) => match (kind, self.read_inode(old)?.kind()) {
+                (Kind::Dir, Kind::Dir) => self.rmdir(new_dir, new_name, now)?,
+                (Kind::Dir, _) => return Err(Error::NotDir),
+                (_, Kind::Dir) => return Err(Error::IsDir),
+                _ => self.unlink(new_dir, new_name, now)?,
+            },
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
         }
         self.add_entry(new_dir, new_name, ino, kind, now)?;
         self.remove_entry(dir, name, now)?;

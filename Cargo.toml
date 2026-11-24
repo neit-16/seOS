@@ -31,8 +31,9 @@ getrandom = { version = "0.2.17", default-features = false, features = ["custom"
 #.
 sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # the WebAssembly interpreter of /bin/wasm (ADR-36).
-# `validate`: modules are untrusted input; `libm`: floats without std.
-wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm"] }
+# `validate`: modules are untrusted input; `libm`: floats without std. ADR-40:
+# `simd`; `unstable`: handlers dispatched by `become` (guaranteed tail calls; nightly).
+wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd", "unstable"] }
 ed25519-dalek = { version = "3.0", default-features = false }
 getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
