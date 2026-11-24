@@ -1,0 +1,82 @@
+diff --git a/crates/ir/src/decode/op.rs b/crates/ir/src/decode/op.rs
+index ef7eff7..324b4d5 100644
+--- a/crates/ir/src/decode/op.rs
++++ b/crates/ir/src/decode/op.rs
+@@ -269,7 +269,7 @@ impl<Ptr: Decode, Val: Decode> Decode for StoreOpMem0Offset16<Ptr, Val> {
+ #[cfg(feature = "simd")]
+ pub struct StoreLaneOp<Ptr, Val, LaneIdx> {
+     pub ptr: Ptr,
+-    pub offset: u64,
++    pub offset: Offset,
+     pub value: Val,
+     pub memory: MemoryAddr,
+     pub lane: LaneIdx,
+@@ -433,3 +433,68 @@ impl<V: Decode, const N: u8> Decode for V128ReplaceLaneOp<V, N> {
+         })
+     }
+ }
++
++#[cfg(all(test, feature = "simd"))]
++mod tests {
++    use super::*;
++    use crate::{BlockFuel, BranchOffset, Encode, Encoder, MemoryAddr, Op, OpCode};
++    use alloc::vec::Vec;
++
++    /// Collects the operand bytes of an encoded [`Op`] (its [`OpCode`] is left out).
++    struct Operands(Vec<u8>);
++
++    impl Encoder for Operands {
++        type Pos = ();
++        type Error = ();
++
++        fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
++            self.0.extend_from_slice(bytes);
++            Ok(())
++        }
++
++        fn encode_op_code(&mut self, _code: OpCode) -> Result<(), ()> {
++            Ok(())
++        }
++
++        fn branch_offset(&mut self, _pos: (), _offset: BranchOffset) -> Result<(), ()> {
++            Ok(())
++        }
++
++        fn block_fuel(&mut self, _pos: (), _fuel: BlockFuel) -> Result<(), ()> {
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn store_lane_with_offset_round_trips() {
++        let (ptr, value) = (Slot::from(1), Slot::from(2));
++        let offset = Offset::new(0x1_0000).unwrap();
++        let memory = MemoryAddr::from(1_u16);
++        let lane8 = ImmLaneIdx::<16>::try_from(3).ok().unwrap();
++        let lane16 = ImmLaneIdx::<8>::try_from(5).ok().unwrap();
++
++        let mut bytes = Operands(Vec::new());
++        Op::v128_store_lane8_ss(ptr, offset, value, memory, lane8)
++            .encode(&mut bytes)
++            .unwrap();
++        let mut rest = &bytes.0[..];
++        let op = crate::decode::V128StoreLane8_Ss::decode(&mut rest).unwrap();
++        assert!(rest.is_empty());
++        assert_eq!(
++            (op.ptr, u64::from(op.offset), op.value, op.memory, op.lane),
++            (ptr, 0x1_0000, value, memory, lane8)
++        );
++
++        let mut bytes = Operands(Vec::new());
++        Op::v128_store_lane16_ss(ptr, offset, value, memory, lane16)
++            .encode(&mut bytes)
++            .unwrap();
++        let mut rest = &bytes.0[..];
++        let op = crate::decode::V128StoreLane16_Ss::decode(&mut rest).unwrap();
++        assert!(rest.is_empty());
++        assert_eq!(
++            (op.ptr, u64::from(op.offset), op.value, op.memory, op.lane),
++            (ptr, 0x1_0000, value, memory, lane16)
++        );
++    }
++}
