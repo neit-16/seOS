@@ -44,7 +44,7 @@ pub(crate) const ENOTSUP: i32 = 58;
 /// A module's linear memory may grow to this much unless its manifest or `--memory` says
 /// otherwise (ADR-39).
 pub(crate) const MEMORY_DEFAULT_MIB: u32 = sandbox::MEMORY_DEFAULT_MIB;
-pub(crate) const USAGE: &str = "usage: run [--engine wasmi|aot] [--dir path[:as]]... [--env NAME[=value]]... [--net 'listen tcp PORT' | 'connect tcp HOST:PORT']... [--memory MiB] [--fuel millions] <module.wasm|module.aot> [args]";
+pub(crate) const USAGE: &str = "usage: run [--engine wasmi|aot] [--dir path[:as]]... [--env NAME[=value]]... [--net 'listen tcp|udp PORT' | 'connect tcp|udp HOST:PORT']... [--memory MiB] [--fuel millions] <module.wasm|module.aot> [args]";
 
 pub(crate) struct Wasi {
     /// Fuel for each burst: refilled on every input or output (`refuel`).

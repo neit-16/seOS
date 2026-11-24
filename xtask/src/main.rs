@@ -2170,7 +2170,7 @@ fn aot_checks() -> Result {
     // Its `exit(3)` ends with 1: WASI 0.2's `exit` takes ok or error (`exit-with-code` is still
     // unstable), as on Wasmtime elsewhere.
     let p = format!("{w}/p2");
-    let components: [(String, &[&str]); 5] = [
+    let components: [(String, &[&str]); 7] = [
         (
             format!("run {p}/hello.wasm a b; echo code=$?"),
             &["hello from wasm", "arg 2: b", "code=1"],
@@ -2192,6 +2192,23 @@ fn aot_checks() -> Result {
             format!("run --dir {w}/box:/ {p}/escape2.wasm"),
             &["inside: ok", "hard link in: ok", "escape2: all blocked"],
         ),
+        // wasi:sockets: nothing without rules; TCP and UDP to itself with them, nothing more.
+        (
+            format!("run {p}/netprobe2.wasm none"),
+            &["netprobe2: no network"],
+        ),
+        (
+            format!(
+                "run --net 'listen tcp 5600' --net 'connect tcp localhost:5600' --net 'listen udp 5601' \
+                 --net 'connect udp localhost:5601' {p}/netprobe2.wasm loop 5600"
+            ),
+            &[
+                "tcp: ok",
+                "udp: ok",
+                "other port: blocked",
+                "lookup of another name: blocked",
+            ],
+        ),
     ];
     for (cmd, wants) in components {
         let out = ssh(&cmd)?;
@@ -2199,7 +2216,9 @@ fn aot_checks() -> Result {
             return Err(format!("aot: component: {cmd}: no {missing:?} in {out:?}"));
         }
     }
-    println!("aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2: ok");
+    println!(
+        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP): ok"
+    );
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
     // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
     let out = ssh(&format!(
@@ -5700,7 +5719,7 @@ fn install_programs(tree: &Path) -> Result {
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
     // ADR-43: WASI Preview 2 components (wasm32-wasip2) in /usr/share/wasm/p2.
-    const P2: [&str; 4] = ["hello", "files", "escape2", "probe2"];
+    const P2: [&str; 5] = ["hello", "files", "escape2", "probe2", "netprobe2"];
     let mut build = cargo();
     build.args(["build", "-q", "--release", "--target", "wasm32-wasip2"]);
     for m in P2 {

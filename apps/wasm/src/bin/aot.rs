@@ -21,6 +21,8 @@ mod files;
 mod p2;
 #[path = "../p2_fs.rs"]
 mod p2_fs;
+#[path = "../p2_net.rs"]
+mod p2_net;
 #[path = "../wasi.rs"]
 mod wasi;
 
@@ -275,6 +277,8 @@ fn run_component(
     let state = p2::State {
         wasi: state,
         table: ResourceTable::new(),
+        names: alloc::vec::Vec::new(),
+        holders: alloc::collections::BTreeMap::new(),
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.wasi.limits);

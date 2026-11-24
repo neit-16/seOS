@@ -24,6 +24,7 @@ bindgen!({
     trappable_error_type: {
         "wasi:io/streams.stream-error" => StreamError,
         "wasi:filesystem/types.error-code" => crate::p2_fs::FsError,
+        "wasi:sockets/network.error-code" => crate::p2_net::SockError,
     },
     with: {
         "wasi:io/error.error": IoError,
@@ -34,6 +35,12 @@ bindgen!({
         "wasi:cli/terminal-output.terminal-output": Terminal,
         "wasi:filesystem/types.descriptor": crate::p2_fs::Descriptor,
         "wasi:filesystem/types.directory-entry-stream": crate::p2_fs::DirEntries,
+        "wasi:sockets/network.network": crate::p2_net::Network,
+        "wasi:sockets/tcp.tcp-socket": crate::p2_net::TcpSocket,
+        "wasi:sockets/udp.udp-socket": crate::p2_net::UdpSocket,
+        "wasi:sockets/udp.incoming-datagram-stream": crate::p2_net::InDatagrams,
+        "wasi:sockets/udp.outgoing-datagram-stream": crate::p2_net::OutDatagrams,
+        "wasi:sockets/ip-name-lookup.resolve-address-stream": crate::p2_net::Lookup,
     },
 });
 
@@ -46,25 +53,36 @@ use wasi::clocks::wall_clock::Datetime;
 pub struct State {
     pub wasi: Wasi,
     pub table: ResourceTable,
+    /// Names the component looked up and the addresses they gave (`p2_net`: the `net` rules
+    /// name hosts, connections go to addresses).
+    pub names: Vec<(core::net::IpAddr, String)>,
+    /// Socket descriptors and how many resources hold each (the socket, its two streams).
+    pub holders: alloc::collections::BTreeMap<u32, u32>,
 }
 
 /// `wasi:io/error.error`: what went wrong, for `to-debug-string`.
 pub struct IoError(pub String, pub Option<wasi::filesystem::types::ErrorCode>);
 /// `wasi:io/poll.pollable`: ready now, or at an instant of the monotonic clock.
+#[derive(Clone, Copy)]
 pub enum Pollable {
     Ready,
     At(u64),
+    /// Ready when `libos::poll` says so of this source (`READ` or `WRITE`): sockets.
+    Io(libos::Source, u64),
 }
-/// `wasi:io/streams.input-stream`: stdin, or a file descriptor (`p2_fs`) from `pos`.
+/// `wasi:io/streams.input-stream`: stdin, a file descriptor (`p2_fs`) from `pos`, or a
+/// connection's (`p2_net`).
 pub enum Input {
     Stdin,
     File { fd: u32, pos: u64 },
+    Socket { fd: u32 },
 }
 /// `wasi:io/streams.output-stream`: stdout (1) or stderr (2), or a file descriptor at `pos`, or
 /// at its end (`None`).
 pub enum Output {
     Stdio(usize),
     File { fd: u32, pos: Option<u64> },
+    Socket { fd: u32 },
 }
 /// A terminal: stdin, stdout or stderr on the console or a pty.
 pub struct Terminal;
@@ -107,7 +125,8 @@ fn sleep_until(at: u64) {
 
 /// Every interface of the world on `linker`; `fuel` is the CPU limit's burst.
 pub fn define(linker: &mut Linker<State>, fuel: u64) -> wasmtime::Result<()> {
-    P2::add_to_linker::<State, HasSelf<State>>(linker, |s| s)?;
+    // Unstable parts of WASI (`@unstable`) stay off.
+    P2::add_to_linker::<State, HasSelf<State>>(linker, &LinkOptions::default(), |s| s)?;
     // Preview 1's `refuel`: input or output starts a new burst. The functions `bindgen!` made see
     // the state only, and fuel is the store's, so those that wait or move data are defined again.
     linker.allow_shadowing(true);
@@ -202,43 +221,91 @@ impl wasi::io::error::HostError for State {
     }
 }
 
+impl State {
+    /// Waits until one of `list` is ready; which are.
+    fn wait(&mut self, list: &[Pollable]) -> Vec<u32> {
+        loop {
+            let now = now_ns();
+            let mut ready: Vec<u32> = (0..list.len() as u32)
+                .filter(|&i| match list[i as usize] {
+                    Pollable::Ready => true,
+                    Pollable::At(t) => t <= now,
+                    Pollable::Io(..) => false,
+                })
+                .collect();
+            let (io, mut fds): (Vec<u32>, Vec<libos::PollFd>) = (0..list.len() as u32)
+                .filter_map(|i| match list[i as usize] {
+                    Pollable::Io(source, ev) => Some((i, libos::PollFd::new(source, ev))),
+                    _ => None,
+                })
+                .unzip();
+            let first = list
+                .iter()
+                .filter_map(|p| match p {
+                    Pollable::At(t) => Some(*t),
+                    _ => None,
+                })
+                .min();
+            // Something ready already: only look at the sockets. Else wait for them or the
+            // first clock.
+            let wait = if !ready.is_empty() {
+                Some(core::time::Duration::ZERO)
+            } else {
+                first.map(|t| core::time::Duration::from_nanos(t.saturating_sub(now)))
+            };
+            if fds.is_empty() {
+                if let Some(t) = first.filter(|_| ready.is_empty()) {
+                    sleep_until(t);
+                    continue;
+                }
+                return ready;
+            }
+            match libos::poll(&mut fds, wait) {
+                Ok(_) => {
+                    for (i, fd) in io.iter().zip(&fds) {
+                        if fd.ready != 0 {
+                            ready.push(*i);
+                        }
+                    }
+                }
+                // A source that failed (closed): ready, so the call on it says so.
+                Err(_) => ready.extend(&io),
+            }
+            if !ready.is_empty() {
+                ready.sort_unstable();
+                return ready;
+            }
+        }
+    }
+}
+
 impl wasi::io::poll::Host for State {
     fn poll(&mut self, list: Vec<Resource<Pollable>>) -> wasmtime::Result<Vec<u32>> {
         if list.is_empty() {
             return Err(wasmtime::format_err!("poll: an empty list"));
         }
-        let mut first = u64::MAX;
+        let mut all = Vec::with_capacity(list.len());
         for p in &list {
-            first = first.min(match self.table.get(p)? {
-                Pollable::Ready => 0,
-                Pollable::At(t) => *t,
-            });
+            all.push(*self.table.get(p)?);
         }
-        sleep_until(first);
-        let now = now_ns();
-        let mut ready = Vec::new();
-        for (i, p) in list.iter().enumerate() {
-            if matches!(self.table.get(p)?, Pollable::Ready)
-                || matches!(self.table.get(p)?, Pollable::At(t) if *t <= now)
-            {
-                ready.push(i as u32);
-            }
-        }
-        Ok(ready)
+        Ok(self.wait(&all))
     }
 }
 
 impl wasi::io::poll::HostPollable for State {
     fn ready(&mut self, p: Resource<Pollable>) -> wasmtime::Result<bool> {
-        Ok(match self.table.get(&p)? {
+        Ok(match *self.table.get(&p)? {
             Pollable::Ready => true,
-            Pollable::At(t) => *t <= now_ns(),
+            Pollable::At(t) => t <= now_ns(),
+            Pollable::Io(source, ev) => {
+                let mut fds = [libos::PollFd::new(source, ev)];
+                libos::poll(&mut fds, Some(core::time::Duration::ZERO)).map_or(true, |n| n > 0)
+            }
         })
     }
     fn block(&mut self, p: Resource<Pollable>) -> wasmtime::Result<()> {
-        if let Pollable::At(t) = self.table.get(&p)? {
-            sleep_until(*t);
-        }
+        let p = *self.table.get(&p)?;
+        self.wait(&[p]);
         Ok(())
     }
     fn drop(&mut self, p: Resource<Pollable>) -> wasmtime::Result<()> {
@@ -273,7 +340,8 @@ impl wasi::io::streams::Host for State {
 }
 
 impl State {
-    fn read(&mut self, s: &Resource<Input>, len: u64) -> Result<Vec<u8>, StreamError> {
+    /// Up to `len` bytes; `block`: wait for some (a connection; the others always wait).
+    fn read(&mut self, s: &Resource<Input>, len: u64, block: bool) -> Result<Vec<u8>, StreamError> {
         match self.table.get(s)? {
             Input::Stdin => {
                 let mut buf = alloc::vec![0u8; len.min(CHUNK) as usize];
@@ -297,6 +365,22 @@ impl State {
                 }
                 Ok(data)
             }
+            &Input::Socket { fd } => {
+                let fail = |e: libos::Error| StreamError::Failed(alloc::format!("{e:?}"));
+                let c = self.stream(fd).map_err(fail)?;
+                c.set_nonblocking(!block).map_err(fail)?;
+                let mut buf = alloc::vec![0u8; len.min(CHUNK) as usize];
+                match c.read(&mut buf) {
+                    Ok(0) if !buf.is_empty() => Err(StreamError::Closed),
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(buf)
+                    }
+                    Err(libos::Error::WouldBlock) => Ok(Vec::new()),
+                    Err(libos::Error::Closed) => Err(StreamError::Closed),
+                    Err(e) => Err(fail(e)),
+                }
+            }
         }
     }
 
@@ -310,6 +394,15 @@ impl State {
                     *p += data.len() as u64;
                 }
             }
+            &Output::Socket { fd } => {
+                let fail = |e: libos::Error| match e {
+                    libos::Error::Closed => StreamError::Closed,
+                    e => StreamError::Failed(alloc::format!("{e:?}")),
+                };
+                let c = self.stream(fd).map_err(fail)?;
+                c.set_nonblocking(false).map_err(fail)?;
+                c.write_all(data).map_err(fail)?;
+            }
         }
         Ok(())
     }
@@ -317,23 +410,33 @@ impl State {
 
 impl wasi::io::streams::HostInputStream for State {
     fn read(&mut self, s: Resource<Input>, len: u64) -> Result<Vec<u8>, StreamError> {
-        State::read(self, &s, len)
+        State::read(self, &s, len, false)
     }
     fn blocking_read(&mut self, s: Resource<Input>, len: u64) -> Result<Vec<u8>, StreamError> {
-        State::read(self, &s, len)
+        State::read(self, &s, len, true)
     }
     fn skip(&mut self, s: Resource<Input>, len: u64) -> Result<u64, StreamError> {
-        Ok(State::read(self, &s, len)?.len() as u64)
+        Ok(State::read(self, &s, len, false)?.len() as u64)
     }
     fn blocking_skip(&mut self, s: Resource<Input>, len: u64) -> Result<u64, StreamError> {
-        Ok(State::read(self, &s, len)?.len() as u64)
+        Ok(State::read(self, &s, len, true)?.len() as u64)
     }
-    fn subscribe(&mut self, _s: Resource<Input>) -> wasmtime::Result<Resource<Pollable>> {
-        // shortcut: stdin is reported ready and `read` blocks; a real poll comes with sockets.
-        Ok(self.table.push(Pollable::Ready)?)
+    fn subscribe(&mut self, s: Resource<Input>) -> wasmtime::Result<Resource<Pollable>> {
+        let p = match *self.table.get(&s)? {
+            Input::Socket { fd } => match self.stream(fd) {
+                Ok(c) => Pollable::Io(c.source(), libos::poll::READ),
+                Err(_) => Pollable::Ready,
+            },
+            // shortcut: stdin is reported ready and its `read` waits; poll it when a component
+            // needs stdin and a socket at once.
+            Input::Stdin | Input::File { .. } => Pollable::Ready,
+        };
+        Ok(self.table.push(p)?)
     }
     fn drop(&mut self, s: Resource<Input>) -> wasmtime::Result<()> {
-        self.table.delete(s)?;
+        if let Input::Socket { fd } = self.table.delete(s)? {
+            self.release(fd);
+        }
         Ok(())
     }
 }
@@ -377,7 +480,7 @@ impl wasi::io::streams::HostOutputStream for State {
         src: Resource<Input>,
         len: u64,
     ) -> Result<u64, StreamError> {
-        let data = State::read(self, &src, len)?;
+        let data = State::read(self, &src, len, false)?;
         State::write(self, &s, &data)?;
         Ok(data.len() as u64)
     }
@@ -387,12 +490,14 @@ impl wasi::io::streams::HostOutputStream for State {
         src: Resource<Input>,
         len: u64,
     ) -> Result<u64, StreamError> {
-        let data = State::read(self, &src, len)?;
+        let data = State::read(self, &src, len, true)?;
         State::write(self, &s, &data)?;
         Ok(data.len() as u64)
     }
     fn drop(&mut self, s: Resource<Output>) -> wasmtime::Result<()> {
-        self.table.delete(s)?;
+        if let Output::Socket { fd } = self.table.delete(s)? {
+            self.release(fd);
+        }
         Ok(())
     }
 }

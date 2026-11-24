@@ -176,6 +176,9 @@ A module has no network unless it is given some, by `net` in its manifest or by 
 | `listen tcp 8080` | Listening on port 8080 (`listen tcp *`: any port) |
 | `connect tcp example.com:443` | Connecting to that host and port. The host must be written as the module writes it |
 | `connect tcp *:443` | Any host on port 443 (`*:*`: anywhere) |
+| `listen udp 5353`, `connect udp ntp.org:123` | The same for UDP (WASI Preview 2 components only, Preview 1 has no UDP) |
+
+Components (WASI Preview 2) connect to addresses: a name looked up through `wasi:sockets/ip-name-lookup` is allowed when a `connect` rule names it (or `*`), and then lets the component reach the addresses it gave. A UDP socket bound to port 0 (a client's) needs no `listen udp` rule; each datagram it sends needs a `connect udp` rule.
 
 Without a rule, opening a socket fails with `EACCES`, which Rust shows as "Permission denied". The firewall (`fw`) still applies, and ports below 1024 are root's only.
 

@@ -228,7 +228,7 @@ pub struct Files {
     /// Indexed by descriptor.
     pub(crate) fds: Vec<Option<Desc>>,
     /// What the module was given; its `net` rules decide `listen` and `connect`.
-    grants: sandbox::Grants,
+    pub(crate) grants: sandbox::Grants,
 }
 
 /// A path below a directory descriptor: the given directory it is in, its components, its
@@ -1550,7 +1550,7 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> 
             }) else {
                 return EINVAL;
             };
-            if !c.data().files.grants.may_listen(port) {
+            if !c.data().files.grants.may_listen(sandbox::Proto::Tcp, port) {
                 return EACCES;
             }
             match TcpListener::bind(port) {
@@ -1575,7 +1575,12 @@ fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> 
             if port == 0 || host.is_empty() {
                 return EINVAL;
             }
-            if !c.data().files.grants.may_connect(&host, port) {
+            if !c
+                .data()
+                .files
+                .grants
+                .may_connect(sandbox::Proto::Tcp, &host, port)
+            {
                 return EACCES;
             }
             match TcpStream::connect_host(&host, port, None) {

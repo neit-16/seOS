@@ -136,19 +136,29 @@ pub fn engine(name: &str) -> Result<Engine, String> {
     }
 }
 
+/// TCP, or (WASI Preview 2's `wasi:sockets`) UDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
 /// One network permission; `None` is `*` (any).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetRule {
-    /// `listen tcp PORT`
-    Listen(Option<u16>),
-    /// `connect tcp HOST:PORT` (a name or an address, as the module gives it)
-    Connect(Option<String>, Option<u16>),
+    /// `listen tcp PORT`; `listen udp PORT`: bind it.
+    Listen(Proto, Option<u16>),
+    /// `connect tcp HOST:PORT` (a name or an address, as the module gives it); `connect udp
+    /// HOST:PORT`: send there.
+    Connect(Proto, Option<String>, Option<u16>),
 }
 
-/// `listen tcp 8080`, `listen tcp *`, `connect tcp example.com:443`, `connect tcp *:443`.
+/// `listen tcp 8080`, `listen tcp *`, `connect tcp example.com:443`, `connect tcp *:443`, and the
+/// same with `udp`.
 pub fn net_rule(spec: &str) -> Result<NetRule, String> {
-    let bad =
-        || alloc::format!("{spec}: expected \"listen tcp PORT\" or \"connect tcp HOST:PORT\"");
+    let bad = || {
+        alloc::format!("{spec}: expected \"listen tcp|udp PORT\" or \"connect tcp|udp HOST:PORT\"")
+    };
     let port = |p: &str| match p {
         "*" => Ok(None),
         p => p
@@ -159,35 +169,50 @@ pub fn net_rule(spec: &str) -> Result<NetRule, String> {
             .ok_or_else(bad),
     };
     let words: Vec<&str> = spec.split_whitespace().collect();
+    let proto = match words.get(1) {
+        Some(&"tcp") => Proto::Tcp,
+        Some(&"udp") => Proto::Udp,
+        _ => return Err(bad()),
+    };
     match words[..] {
-        ["listen", "tcp", p] => Ok(NetRule::Listen(port(p)?)),
-        ["connect", "tcp", hp] => {
+        ["listen", _, p] => Ok(NetRule::Listen(proto, port(p)?)),
+        ["connect", _, hp] => {
             let (host, p) = hp.rsplit_once(':').ok_or_else(bad)?;
             let host = match host.trim_start_matches('[').trim_end_matches(']') {
                 "" => return Err(bad()),
                 "*" => None,
                 h => Some(h.to_ascii_lowercase()),
             };
-            Ok(NetRule::Connect(host, port(p)?))
+            Ok(NetRule::Connect(proto, host, port(p)?))
         }
         _ => Err(bad()),
     }
 }
 
 impl Grants {
-    pub fn may_listen(&self, port: u16) -> bool {
-        self.net
-            .iter()
-            .any(|r| matches!(r, NetRule::Listen(p) if p.is_none_or(|p| p == port)))
+    pub fn may_listen(&self, proto: Proto, port: u16) -> bool {
+        self.net.iter().any(
+            |r| matches!(r, NetRule::Listen(q, p) if *q == proto && p.is_none_or(|p| p == port)),
+        )
     }
 
     /// `host` as the module names it (a name is not resolved to match an address rule).
-    pub fn may_connect(&self, host: &str, port: u16) -> bool {
+    pub fn may_connect(&self, proto: Proto, host: &str, port: u16) -> bool {
         self.net.iter().any(|r| match r {
-            NetRule::Connect(h, p) => {
-                h.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(host))
+            NetRule::Connect(q, h, p) => {
+                *q == proto
+                    && h.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(host))
                     && p.is_none_or(|p| p == port)
             }
+            _ => false,
+        })
+    }
+
+    /// whether a name may be looked up (`wasi:sockets/ip-name-lookup`): a `connect`
+    /// rule names it, or any host.
+    pub fn may_resolve(&self, name: &str) -> bool {
+        self.net.iter().any(|r| match r {
+            NetRule::Connect(_, h, _) => h.as_ref().is_none_or(|h| h.eq_ignore_ascii_case(name)),
             _ => false,
         })
     }
@@ -578,7 +603,7 @@ mod tests {
     fn bad_manifests() {
         for bad in [
             "net = true",
-            "net = [\"listen udp 53\"]",
+            "net = [\"listen sctp 53\"]",
             "net = [\"listen tcp 0\"]",
             "net = [\"connect tcp example.com\"]",
             "net = [\"connect tcp :443\"]",
@@ -604,13 +629,23 @@ mod tests {
             "net = [\"listen tcp 8080\", \"connect tcp *:443\", \"connect tcp Example.com:*\", \"connect tcp [::1]:22\"]",
         )
         .unwrap();
-        assert!(g.may_listen(8080) && !g.may_listen(8081));
-        assert!(g.may_connect("anything.org", 443) && !g.may_connect("anything.org", 80));
-        assert!(g.may_connect("example.COM", 80) && !g.may_connect("example.net", 80));
-        assert!(g.may_connect("::1", 22) && !g.may_connect("::1", 23));
+        use Proto::{Tcp, Udp};
+        assert!(g.may_listen(Tcp, 8080) && !g.may_listen(Tcp, 8081));
+        assert!(g.may_connect(Tcp, "anything.org", 443) && !g.may_connect(Tcp, "anything.org", 80));
+        assert!(g.may_connect(Tcp, "example.COM", 80) && !g.may_connect(Tcp, "example.net", 80));
+        assert!(g.may_connect(Tcp, "::1", 22) && !g.may_connect(Tcp, "::1", 23));
+        // a TCP rule allows no UDP; names may be looked up when a rule names them.
+        assert!(!g.may_listen(Udp, 8080) && !g.may_connect(Udp, "example.com", 80));
+        assert!(g.may_resolve("anything.org") && g.may_resolve("EXAMPLE.com"));
+        let u = manifest("net = [\"listen udp 53\", \"connect udp ntp.org:123\"]").unwrap();
+        assert!(u.may_listen(Udp, 53) && !u.may_listen(Tcp, 53));
+        assert!(u.may_connect(Udp, "ntp.org", 123) && !u.may_connect(Tcp, "ntp.org", 123));
+        assert!(u.may_resolve("ntp.org") && !u.may_resolve("example.com"));
         // No rule, no network.
         let none = Grants::default();
-        assert!(!none.may_listen(8080) && !none.may_connect("example.com", 443));
-        assert_eq!(net_rule("listen tcp *"), Ok(NetRule::Listen(None)));
+        assert!(!none.may_listen(Tcp, 8080) && !none.may_connect(Tcp, "example.com", 443));
+        assert!(!none.may_resolve("example.com"));
+        assert_eq!(net_rule("listen tcp *"), Ok(NetRule::Listen(Tcp, None)));
+        assert!(net_rule("listen sctp 1").is_err() && net_rule("connect udp nohost").is_err());
     }
 }
