@@ -2155,8 +2155,17 @@ fn aot_checks() -> Result {
             return Err(format!("aot: {cmd}: no {missing:?} in {out:?}"));
         }
     }
+    // the modules wasmi 2.0.2 got wrong (vendor/wasmi_ir) give the same answers here.
+    let out = ssh(&wasi::REGRESS
+        .trim_end_matches('\r')
+        .replace("run ", "run --engine aot "))?;
+    for want in ["store-lane=0", "f1=134", "f2=134", "f3=134", "f4=134"] {
+        if !out.contains(want) {
+            return Err(format!("aot: regression modules: no {want:?} in {out:?}"));
+        }
+    }
     println!(
-        "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest: ok"
+        "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest, regressions: ok"
     );
     wasi::suite()?;
     wasi::apps()

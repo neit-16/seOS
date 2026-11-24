@@ -224,6 +224,8 @@ pub fn install(tree: &Path) -> Result {
         &to.join("wasi-testsuite"),
     )?;
     fs::write(to.join("many.wasm"), many_functions(MANY_FUNCTIONS)).map_err(|e| e.to_string())?;
+    // modules wasmi 2.0.2 got wrong (vendor/wasmi_ir), checked on both engines.
+    copy_tree(&root().join("tests/wasm/wat"), &to.join("regress"))?;
     build_apps()?;
     let dest = to.join("apps");
     fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
@@ -732,6 +734,15 @@ pub fn steps() -> Vec<Step<'static>> {
         Step::Send("run /usr/share/wasm-tests/many.wasm; echo code=$?\r"),
         Step::Expect("code=7"),
         Step::Expect("> "),
+        // store lanes at offsets of 64 KiB and more (vendor/wasmi_ir), and the four
+        // fuzzer modules that crashed wasmi 2.0.2: right bytes, and out-of-bounds traps.
+        Step::Send(REGRESS),
+        Step::Expect("store-lane=0"),
+        Step::Expect("f1=134"),
+        Step::Expect("f2=134"),
+        Step::Expect("f3=134"),
+        Step::Expect("f4=134"),
+        Step::Expect("> "),
         // Past what 1 MiB of memory allows (10,000 functions): refused, saying why.
         Step::Send("run --memory 1 /usr/share/wasm-tests/many.wasm; echo code=$?\r"),
         Step::Expect("60001 functions (at most 10000 here; more memory allows more"),
@@ -739,6 +750,13 @@ pub fn steps() -> Vec<Step<'static>> {
         Step::Expect("> "),
     ]
 }
+
+/// The regression modules on `/bin/wasm`; `aot_checks` runs them on `/bin/aot`.
+pub const REGRESS: &str = "run /usr/share/wasm-tests/regress/store-lane.wasm; echo store-lane=$?; \
+     run /usr/share/wasm-tests/regress/fuzz-100080.wasm > /tmp/rg; echo f1=$?; \
+     run /usr/share/wasm-tests/regress/fuzz-116081.wasm > /tmp/rg; echo f2=$?; \
+     run /usr/share/wasm-tests/regress/fuzz-119893.wasm > /tmp/rg; echo f3=$?; \
+     run /usr/share/wasm-tests/regress/fuzz-129782.wasm > /tmp/rg; echo f4=$?\r";
 
 /// `cargo xtask wasi-test`: the headless build, the suite and the applications, nothing else.
 pub fn quick() -> Result {

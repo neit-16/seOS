@@ -90,3 +90,6 @@ opt-level = 3
 # seOS patches to dependencies, each recorded in docs/deps.md and offered upstream.
 [patch.crates-io]
 sunset = { path = "vendor/sunset" }
+# store8_lane/store16_lane offsets decoded as u64 but encoded as u32 without
+# `memory64` (docs/deps.md; offered upstream through patches/upstream/wasmi-store-lane-offset).
+wasmi_ir = { path = "vendor/wasmi_ir" }

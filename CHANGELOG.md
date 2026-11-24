@@ -11,6 +11,7 @@
 - Fixed (found by the engine fuzzing): a module whose start function called `proc_exit` ended with 1 and an empty message instead of its own code.
 - Fixed: ext2 looked for a free block from the start of the bitmap, one bit at a time, for every block: writing slowed as the disk filled (35 % on the test disk). It now starts after the last block taken and skips full bytes.
 - Fixed: `run --engine aot ... &` took the console from the shell.
+- Fixed (found by the engine fuzzing, patched in `vendor/wasmi_ir` until a Wasmi release has it): `wasmi` 2.0.2 decoded `v128.store8_lane`/`store16_lane` 4 bytes off when the offset was 64 KiB or more. `/bin/wasm` panicked, or worse.
 
 ## CPU benchmarks, and a Wasmtime spike
 
