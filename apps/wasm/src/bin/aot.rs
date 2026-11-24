@@ -21,6 +21,8 @@ mod files;
 mod p2;
 #[path = "../p2_fs.rs"]
 mod p2_fs;
+#[path = "../p2_http.rs"]
+mod p2_http;
 #[path = "../p2_net.rs"]
 mod p2_net;
 #[path = "../wasi.rs"]
@@ -30,12 +32,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 
-use wasmtime::component::{Component, ResourceTable};
+use wasmtime::component::Component;
 use wasmtime::{
     Config, CustomCodeMemory, Engine, ExternType, Linker, Module, Precompiled, Store, Val, ValType,
 };
 
 use wasi::{ENOSYS, OFFERED, WASI, Wasi, define_wasi};
+
+use libos::eprintln;
 
 libos::entry!(main);
 
@@ -263,35 +267,131 @@ fn exit_code(ended: wasmtime::Result<i64>) -> Result<i64, String> {
     }
 }
 
-/// ADR-43: a WASI Preview 2 component, run through `wasi:cli/run`.
+/// ADR-43: a WASI Preview 2 component. A command (`wasi:cli/run`) runs once; an
+/// HTTP handler (`wasi:http/incoming-handler`) is served (`serve`).
 fn run_component(
     path: &str,
     engine: &Engine,
     code: &'static [u8],
     state: Wasi,
 ) -> Result<i64, String> {
+    let err = |e: wasmtime::Error| alloc::format!("{e}");
     // SAFETY: as for a module (`run`).
     let component = unsafe { Component::deserialize_raw(engine, NonNull::from(code)) }
         .map_err(|e| alloc::format!("{}: {e}", aot_path(path)))?;
-    let fuel = state.fuel;
-    let state = p2::State {
-        wasi: state,
-        table: ResourceTable::new(),
-        names: alloc::vec::Vec::new(),
-        holders: alloc::collections::BTreeMap::new(),
+    let mut linker = wasmtime::component::Linker::<p2::State>::new(engine);
+    p2::define(&mut linker, state.fuel).map_err(err)?;
+    let pre = linker.instantiate_pre(&component).map_err(err)?;
+    // What it exports, by name: any 0.2 version.
+    let exported = |prefix: &str| {
+        component
+            .component_type()
+            .exports(engine)
+            .map(|(name, _)| name)
+            .find(|name| name.starts_with(prefix))
+            .map(String::from)
     };
+    let mut stack = libos::Scratch::new(STACK).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    let state = p2::State::new(state);
+    if let Some(name) = exported("wasi:cli/run@0.2") {
+        let mut store = component_store(engine, state)?;
+        let mut ended = None;
+        on_stack(stack.bytes(), || {
+            ended = Some((|| {
+                let instance = pre.instantiate(&mut store)?;
+                let run = export_func(&instance, &mut store, &name, "run")?;
+                let run = run.typed::<(), (Result<(), ()>,)>(&store)?;
+                Ok(run.call(&mut store, ())?.0)
+            })());
+        });
+        return exit_code(ended.unwrap().map(|r| if r.is_ok() { 0 } else { 1 }));
+    }
+    if let Some(name) = exported("wasi:http/incoming-handler@0.2") {
+        return serve(path, engine, &pre, &name, state, &mut stack);
+    }
+    Err(String::from(
+        "a component must export wasi:cli/run or wasi:http/incoming-handler (WASI 0.2)",
+    ))
+}
+
+/// A store for a component, with its memory and CPU limits.
+fn component_store(engine: &Engine, state: p2::State) -> Result<Store<p2::State>, String> {
+    let fuel = state.wasi.fuel;
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.wasi.limits);
     store.set_fuel(fuel).map_err(|e| alloc::format!("{e}"))?;
-    let mut linker = wasmtime::component::Linker::<p2::State>::new(engine);
-    p2::define(&mut linker, fuel).map_err(|e| alloc::format!("{e}"))?;
-    let mut stack = libos::Scratch::new(STACK).map_err(|e| alloc::format!("stack: {e:?}"))?;
-    let mut ended = None;
-    on_stack(stack.bytes(), || {
-        ended = Some((|| {
-            let world = p2::P2::instantiate(&mut store, &component, &linker)?;
-            world.wasi_cli_run().call_run(&mut store)
-        })());
-    });
-    exit_code(ended.unwrap().map(|r| if r.is_ok() { 0 } else { 1 }))
+    Ok(store)
+}
+
+/// Function `func` of exported instance `instance` (`wasi:cli/run@0.2.0`...).
+fn export_func(
+    i: &wasmtime::component::Instance,
+    store: &mut Store<p2::State>,
+    instance: &str,
+    func: &str,
+) -> wasmtime::Result<wasmtime::component::Func> {
+    let at = i
+        .get_export_index(&mut *store, None, instance)
+        .ok_or_else(|| wasmtime::format_err!("no export {instance}"))?;
+    let f = i
+        .get_export_index(&mut *store, Some(&at), func)
+        .ok_or_else(|| wasmtime::format_err!("no function {func} in {instance}"))?;
+    i.get_func(&mut *store, f)
+        .ok_or_else(|| wasmtime::format_err!("{instance}: {func} is not a function"))
+}
+
+/// Serves an HTTP handler on the port of its `listen tcp PORT` rule, until it is stopped: each
+/// request in a new store (its own fuel and memory), as `wasmtime serve` does. A request that
+/// traps is answered 500, and the next one is served.
+fn serve(
+    path: &str,
+    engine: &Engine,
+    pre: &wasmtime::component::InstancePre<p2::State>,
+    name: &str,
+    first: p2::State,
+    stack: &mut libos::Scratch,
+) -> Result<i64, String> {
+    use wasmtime::component::Resource;
+    let port = p2_http::serve_port(&first.wasi.files.grants)?;
+    let listener =
+        libos::net::TcpListener::bind(port).map_err(|e| alloc::format!("port {port}: {e:?}"))?;
+    libos::println!("{path}: serving wasi:http on port {port}");
+    loop {
+        let Ok((conn, _)) = listener.accept() else {
+            continue;
+        };
+        let mut state = first.again();
+        let (req, mut conn) = p2_http::read_request(&mut state, conn);
+        let req = match req {
+            Ok(r) => r,
+            Err(Some(status)) => {
+                p2_http::respond(&mut state, &mut conn, status, false);
+                continue;
+            }
+            Err(None) => continue,
+        };
+        let head = p2_http::is_head(&state, &req);
+        let out = p2_http::new_outparam(&mut state).map_err(|e| alloc::format!("{e}"))?;
+        let mut store = component_store(engine, state)?;
+        let mut args = Some((req, out));
+        let mut ended = None;
+        on_stack(stack.bytes(), || {
+            ended = Some((|| {
+                let instance = pre.instantiate(&mut store)?;
+                let handle = export_func(&instance, &mut store, name, "handle")?;
+                let handle = handle
+                    .typed::<(Resource<p2_http::InRequest>, Resource<p2_http::ResponseOut>), ()>(
+                        &store,
+                    )?;
+                handle.call(&mut store, args.take().unwrap())
+            })());
+        });
+        if let Some(Err(e)) = ended {
+            eprintln!(
+                "{path}: a request failed: {}",
+                exit_code(Err(e)).unwrap_err()
+            );
+        }
+        p2_http::respond(store.data_mut(), &mut conn, 500, head);
+    }
 }

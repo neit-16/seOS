@@ -105,7 +105,7 @@ pub fn follow<E>(
 /// What a module is given: directories (the system's path, and the path the module sees),
 /// environment variables (`NAME`: copied from the caller's; `NAME=value`: as written) and its
 /// memory limit.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Grants {
     pub dirs: Vec<(String, String)>,
     pub env: Vec<String>,

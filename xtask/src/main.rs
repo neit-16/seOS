@@ -2170,7 +2170,7 @@ fn aot_checks() -> Result {
     // Its `exit(3)` ends with 1: WASI 0.2's `exit` takes ok or error (`exit-with-code` is still
     // unstable), as on Wasmtime elsewhere.
     let p = format!("{w}/p2");
-    let components: [(String, &[&str]); 7] = [
+    let components: [(String, &[&str]); 8] = [
         (
             format!("run {p}/hello.wasm a b; echo code=$?"),
             &["hello from wasm", "arg 2: b", "code=1"],
@@ -2209,6 +2209,25 @@ fn aot_checks() -> Result {
                 "lookup of another name: blocked",
             ],
         ),
+        // wasi:http: served on its `listen tcp` port, one store per request; outgoing requests
+        // where a rule allows (counter.wasm on 8081), refused elsewhere.
+        (
+            format!(
+                "run {w}/examples/counter.wasm & run --net 'listen tcp 8082' --net 'connect tcp localhost:8081' \
+                 {w}/examples/hello_http.wasm & sleep 2; fetch http://localhost:8082/; \
+                 fetch -H 'X-Test: yes' http://localhost:8082/echo?x=1; fetch http://localhost:8082/proxy/localhost:8081; \
+                 fetch http://localhost:8082/proxy/localhost:22; fetch http://localhost:8082/nope; kill aot; kill run"
+            ),
+            &[
+                "Hello from a WASI 0.2 component on seOS",
+                "Get /echo?x=1",
+                "x-test: yes",
+                "proxy: localhost:8081 answered 200",
+                "proxy: localhost:22: ErrorCode::HttpRequestDenied",
+                "HTTP/1.1 502 Bad Gateway",
+                "not found",
+            ],
+        ),
     ];
     for (cmd, wants) in components {
         let out = ssh(&cmd)?;
@@ -2217,7 +2236,7 @@ fn aot_checks() -> Result {
         }
     }
     println!(
-        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP): ok"
+        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), hello_http (served, proxy, refused): ok"
     );
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
     // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
@@ -5766,6 +5785,23 @@ fn install_programs(tree: &Path) -> Result {
         fs::copy(&built, shown.join(format!("{m}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
+    // ADR-43: a WASI 0.2 HTTP component (examples/wasm-http).
+    let http = root().join("examples/wasm-http");
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip2",
+            "--manifest-path",
+        ])
+        .arg(http.join("Cargo.toml")))?;
+    fs::copy(
+        http.join("target/wasm32-wasip2/release/hello_http.wasm"),
+        shown.join("hello_http.wasm"),
+    )
+    .map_err(|e| format!("hello_http.wasm: {e}"))?;
     for f in ["web.toml", "counter.toml", "www/index.html"] {
         fs::copy(examples.join(f), shown.join(f)).map_err(|e| format!("{f}: {e}"))?;
     }

@@ -41,6 +41,17 @@ bindgen!({
         "wasi:sockets/udp.incoming-datagram-stream": crate::p2_net::InDatagrams,
         "wasi:sockets/udp.outgoing-datagram-stream": crate::p2_net::OutDatagrams,
         "wasi:sockets/ip-name-lookup.resolve-address-stream": crate::p2_net::Lookup,
+        "wasi:http/types.fields": crate::p2_http::Fields,
+        "wasi:http/types.incoming-request": crate::p2_http::InRequest,
+        "wasi:http/types.outgoing-request": crate::p2_http::OutRequest,
+        "wasi:http/types.request-options": crate::p2_http::ReqOptions,
+        "wasi:http/types.response-outparam": crate::p2_http::ResponseOut,
+        "wasi:http/types.incoming-response": crate::p2_http::InResponse,
+        "wasi:http/types.incoming-body": crate::p2_http::InBody,
+        "wasi:http/types.future-trailers": crate::p2_http::FutureTrailers,
+        "wasi:http/types.outgoing-response": crate::p2_http::OutResponse,
+        "wasi:http/types.outgoing-body": crate::p2_http::OutBody,
+        "wasi:http/types.future-incoming-response": crate::p2_http::FutureResponse,
     },
 });
 
@@ -58,6 +69,36 @@ pub struct State {
     pub names: Vec<(core::net::IpAddr, String)>,
     /// Socket descriptors and how many resources hold each (the socket, its two streams).
     pub holders: alloc::collections::BTreeMap<u32, u32>,
+    /// `wasi:http`'s headers and bodies (`p2_http`).
+    pub http: crate::p2_http::Http,
+}
+
+impl State {
+    pub fn new(wasi: Wasi) -> State {
+        State {
+            wasi,
+            table: ResourceTable::new(),
+            names: Vec::new(),
+            holders: alloc::collections::BTreeMap::new(),
+            http: Default::default(),
+        }
+    }
+
+    /// A state as new for the same command line: a served component's next request.
+    pub fn again(&self) -> State {
+        let w = &self.wasi;
+        let mut grants = w.files.grants.clone();
+        grants.dirs = w.files.roots.clone();
+        State::new(Wasi {
+            fuel: w.fuel,
+            args: w.args.clone(),
+            env: w.env.clone(),
+            limits: w.limits.clone(),
+            files: crate::files::Files::new(grants),
+            wall_base: None,
+            memory: None,
+        })
+    }
 }
 
 /// `wasi:io/error.error`: what went wrong, for `to-debug-string`.
@@ -74,15 +115,34 @@ pub enum Pollable {
 /// connection's (`p2_net`).
 pub enum Input {
     Stdin,
-    File { fd: u32, pos: u64 },
-    Socket { fd: u32 },
+    File {
+        fd: u32,
+        pos: u64,
+    },
+    Socket {
+        fd: u32,
+    },
+    /// An HTTP body (`p2_http`) from `pos`.
+    Mem {
+        id: usize,
+        pos: usize,
+    },
 }
 /// `wasi:io/streams.output-stream`: stdout (1) or stderr (2), or a file descriptor at `pos`, or
 /// at its end (`None`).
 pub enum Output {
     Stdio(usize),
-    File { fd: u32, pos: Option<u64> },
-    Socket { fd: u32 },
+    File {
+        fd: u32,
+        pos: Option<u64>,
+    },
+    Socket {
+        fd: u32,
+    },
+    /// An HTTP body being written (`p2_http`).
+    Mem {
+        id: usize,
+    },
 }
 /// A terminal: stdin, stdout or stderr on the console or a pty.
 pub struct Terminal;
@@ -381,6 +441,16 @@ impl State {
                     Err(e) => Err(fail(e)),
                 }
             }
+            &Input::Mem { id, pos } => {
+                let data = self.body_read(id, pos, len.min(CHUNK) as usize).to_vec();
+                if data.is_empty() && len > 0 {
+                    return Err(StreamError::Closed);
+                }
+                if let Input::Mem { pos, .. } = self.table.get_mut(s)? {
+                    *pos += data.len();
+                }
+                Ok(data)
+            }
         }
     }
 
@@ -402,6 +472,11 @@ impl State {
                 let c = self.stream(fd).map_err(fail)?;
                 c.set_nonblocking(false).map_err(fail)?;
                 c.write_all(data).map_err(fail)?;
+            }
+            &Output::Mem { id } => {
+                if !self.body_write(id, data) {
+                    return Err(StreamError::Failed(String::from("body larger than 64 MiB")));
+                }
             }
         }
         Ok(())
@@ -429,7 +504,7 @@ impl wasi::io::streams::HostInputStream for State {
             },
             // shortcut: stdin is reported ready and its `read` waits; poll it when a component
             // needs stdin and a socket at once.
-            Input::Stdin | Input::File { .. } => Pollable::Ready,
+            Input::Stdin | Input::File { .. } | Input::Mem { .. } => Pollable::Ready,
         };
         Ok(self.table.push(p)?)
     }
