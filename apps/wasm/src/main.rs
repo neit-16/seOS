@@ -43,13 +43,10 @@ mod engine {
         wasmi::Error::i32_exit(code)
     }
 
-    /// The memory `run` kept, or (before that: a start function) the module's export.
+    /// The memory `run` kept once the module was instantiated: none for a start function's
+    /// calls, as on `/bin/aot` (the engines must answer alike).
     pub fn memory(caller: &Caller<'_, crate::Wasi>) -> Option<Memory> {
-        caller.data().memory.or_else(|| {
-            caller
-                .get_export("memory")
-                .and_then(wasmi::Extern::into_memory)
-        })
+        caller.data().memory
     }
 }
 
@@ -103,9 +100,18 @@ fn run(path: &str, state: Wasi, mib: u32) -> Result<i64, String> {
                 .map_err(|e| alloc::format!("{e}"))?;
         }
     }
-    let instance = linker
-        .instantiate_and_start(&mut store, &module)
-        .map_err(|e| ended(&e).map_or_else(|| alloc::format!("trap: {e}"), |_| String::new()))?;
+    let instance = linker.instantiate_and_start(&mut store, &module);
+    // a start function's `proc_exit` ends the module with
+    // its code (it ended with 1 and an empty message).
+    let instance = match instance {
+        Ok(i) => i,
+        Err(e) => {
+            return match ended(&e) {
+                Some(code) => Ok(code as i64),
+                None => Err(alloc::format!("trap: {e}")),
+            };
+        }
+    };
     store.data_mut().memory = instance.get_memory(&store, "memory");
     let start = instance
         .get_typed_func::<(), ()>(&store, "_start")

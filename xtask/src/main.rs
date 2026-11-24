@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 mod aotc;
+mod fuzzeng;
 mod wasi;
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -102,6 +103,26 @@ fn headless() -> bool {
     HEADLESS.load(Ordering::Relaxed)
 }
 
+/// ADR-42: the tests' modules run on `/bin/aot` (each test disk module has its
+/// signed `.aot`); `run_cmd` is how they start.
+static AOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn run_cmd() -> &'static str {
+    if AOT.load(Ordering::Relaxed) {
+        "run --engine aot"
+    } else {
+        "run"
+    }
+}
+
+fn engine_label() -> &'static str {
+    if AOT.load(Ordering::Relaxed) {
+        "aot"
+    } else {
+        "wasmi"
+    }
+}
+
 /// How long one console session may take; `stress` raises it.
 static SESSION_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(BOOT_TIMEOUT.as_secs());
@@ -109,7 +130,9 @@ const VM: &str = "seOS";
 /// The VM's UART 1 is a TCP server on this host port: xtask reads output and sends input.
 const VBOX_SERIAL_PORT: &str = "6001";
 /// Default disk size (`--disk-mib` changes it): a 64 MiB EFI partition, the rest ext2.
-const DISK_MIB: u64 = 160;
+// 320 (was 160): test disks carry every test module compiled for /bin/aot too
+// (about 70 MB: compiled code is about six times its `.wasm`). Release disks set 256.
+const DISK_MIB: u64 = 320;
 const ESP_FIRST: u64 = 2048; // 1 MiB aligned
 const ESP_SECTORS: u64 = 64 << 11;
 
@@ -147,6 +170,12 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("app_open_us", 200_000),
     // `run hello.wasm` from Enter to the prompt again (process, load, run).
     ("wasm_start_us", 20_000),
+    // a module on /bin/aot at most 2.5 times native code's time. Always
+    // with fuel there (the CPU limit), so the 1.5 asked for without fuel has no case to measure.
+    ("aot_cpu_ratio_sha256_pct", 250),
+    ("aot_cpu_ratio_json_pct", 250),
+    ("aot_cpu_ratio_lz_pct", 250),
+    ("aot_cpu_ratio_coremark_pct", 250),
 ];
 
 /// MVP budgets from the project plan.
@@ -174,6 +203,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("httpd_bytes", 1 << 20),
     // sshd, with its own cryptography (RustCrypto).
     ("sshd_bytes", 1 << 20),
+    // /bin/aot, Wasmtime and WASI.
+    ("aot_bytes", 1 << 20),
     // /bin may be 4 MiB (programs with crypto).
     ("bin_bytes", 4 << 20),
     // the headless build idle with sshd and a shell: 12 MB (stretch 8);
@@ -304,6 +335,11 @@ fn main() {
         Some("wasi-test") => wasi::quick(),
         // ADR-42: a module compiled for /bin/aot and signed.
         Some("aot") => aotc::command(&args),
+        // random modules on both engines, compared.
+        Some("fuzz-engines") => fuzzeng::command_line(
+            args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
+            args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1),
+        ),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
         _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--headless] [--disk-mib N]".into()),
     });
@@ -1828,6 +1864,8 @@ fn wasm_steps() -> Vec<Step<'static>> {
         // the official WASI tests, and real applications, over SSH.
         Step::Do(&wasi::suite),
         Step::Do(&wasi::apps),
+        // ADR-42: the same modules, compiled and signed, on /bin/aot.
+        Step::Do(&aot_pass),
         // files in a directory given; every way out of one blocked; a manifest
         // decides alone.
         Step::Send("mkdir /tmp/wbox; run --dir /tmp/wbox:/ /usr/share/wasm/files.wasm\r"),
@@ -2019,6 +2057,108 @@ fn crash_suite() -> Result {
         start.elapsed().as_secs_f64()
     );
     wasm_web_from_host()
+}
+
+/// ADR-42: the WebAssembly tests again on `/bin/aot`, over SSH: the official WASI
+/// tests, the applications, files and the escape tests, traps and CPU limits, and the ways a
+/// compiled module is refused (`sectest` checks the signature itself).
+fn aot_pass() -> Result {
+    AOT.store(true, Ordering::Relaxed);
+    let r = aot_checks();
+    AOT.store(false, Ordering::Relaxed);
+    r
+}
+
+fn aot_checks() -> Result {
+    let ssh = |cmd: &str| -> Result<String> {
+        let (_, out) = ssh_run(&["root@127.0.0.1", cmd], &[], None)?;
+        Ok(out.replace("\r\n", "\n"))
+    };
+    let w = "/usr/share/wasm";
+    let run = run_cmd();
+    let checks: &[(String, &[&str])] = &[
+        (
+            format!("{run} {w}/hello.wasm a b; echo code=$?"),
+            &["hello from wasm", "arg 2: b", "code=3"],
+        ),
+        (
+            format!("{run} {w}/hello.aot; echo code=$?"),
+            &["arg 0: /usr/share/wasm/hello.aot", "code=3"],
+        ),
+        (
+            format!("{run} {w}/trap.wasm; echo code=$?"),
+            &[
+                "trap: wasm trap: wasm `unreachable` instruction executed",
+                "code=134",
+            ],
+        ),
+        (
+            format!("{run} {w}/probe.wasm"),
+            &[
+                "wall clock: ok",
+                "monotonic: ok",
+                "random: ok",
+                "sched_yield: 0",
+                "fd_dup: 52",
+            ],
+        ),
+        (
+            format!("{run} {w}/simd.wasm; echo code=$?"),
+            &["simd: ok", "code=0"],
+        ),
+        (
+            format!("rm -r /tmp/abox; mkdir /tmp/abox; {run} --dir /tmp/abox:/ {w}/files.wasm"),
+            &["files: all ok"],
+        ),
+        (
+            format!("rm -r /root/abox; mkdir /root/abox; {run} --dir /root/abox:/ {w}/files.wasm"),
+            &["files: all ok"],
+        ),
+        (
+            format!("{run} --dir {w}/box:/ {w}/escape.wasm"),
+            &["inside: ok", "escape: all blocked"],
+        ),
+        (
+            format!("{run} {w}/netprobe.wasm"),
+            &["netprobe: listen 2, connect 2", "netprobe: no network"],
+        ),
+        (
+            format!(
+                "{run} {w}/crash.wasm oob; echo oob=$?; {run} {w}/crash.wasm stack; echo stack=$?; \
+                 {run} {w}/crash.wasm alloc; echo alloc=$?; {run} --fuel 200 {w}/crash.wasm clock; echo clock=$?; \
+                 {run} --fuel 200 {w}/crash.wasm loop; echo loop=$?"
+            ),
+            &["oob=134", "stack=134", "alloc=134", "clock=152", "loop=152"],
+        ),
+        // Refused: no .aot beside the .wasm; an .aot compiled from another module.
+        (
+            format!("cp {w}/hello.wasm /tmp/h.wasm; {run} /tmp/h.wasm; echo code=$?"),
+            &["/tmp/h.aot: not found", "code=1"],
+        ),
+        (
+            format!("cp {w}/trap.aot /tmp/h.aot; {run} /tmp/h.wasm; echo code=$?"),
+            &["/tmp/h.aot: not compiled from /tmp/h.wasm", "code=1"],
+        ),
+        // A manifest may ask for it (beat's box, with `engine = "aot"` added).
+        (
+            format!(
+                "rm -r /tmp/ab; mkdir /tmp/ab; cp {w}/hello.wasm /tmp/ab/h.wasm; cp {w}/hello.aot /tmp/ab/h.aot; \
+                 echo 'engine = \"aot\"' > /tmp/ab/h.toml; run /tmp/ab/h.wasm x; echo code=$?; ps"
+            ),
+            &["arg 1: x", "code=3"],
+        ),
+    ];
+    for (cmd, wants) in checks {
+        let out = ssh(cmd)?;
+        if let Some(missing) = wants.iter().find(|w| !out.contains(*w)) {
+            return Err(format!("aot: {cmd}: no {missing:?} in {out:?}"));
+        }
+    }
+    println!(
+        "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest: ok"
+    );
+    wasi::suite()?;
+    wasi::apps()
 }
 
 /// a module loops with no CPU limit while the gateway is pinged; it runs below the
@@ -4333,6 +4473,13 @@ fn demo_edge() -> Result {
         .arg(dir.join("hello-go.wasm"))
         .arg(examples.join("go/hello.go")))
     .map_err(|e| format!("{e} ({hint})"))?;
+    // ADR-42: each also compiled and signed for /bin/aot; the demo runs twice.
+    let key = aotc::dev_key()?;
+    for m in ["web", "wc", "hello-c", "hello-go"] {
+        let wasm = fs::read(dir.join(format!("{m}.wasm"))).map_err(|e| e.to_string())?;
+        fs::write(dir.join(format!("{m}.aot")), aotc::make(&wasm, &key)?)
+            .map_err(|e| e.to_string())?;
+    }
     HEADLESS.store(true, Ordering::Relaxed);
     let out = build(Platform::Qemu, true, true).and_then(|loader| {
         disk_image(&qemu_disk(), None)?;
@@ -4357,6 +4504,12 @@ fn demo_edge() -> Result {
                 Step::Send("run --net 'listen tcp 80' /root/web.wasm &\r"),
                 Step::Expect("web: serving on port 80"),
                 Step::Do(&edge_run),
+                // again, every module compiled ahead of time (/bin/aot).
+                Step::Send("kill run\r"),
+                Step::Expect("> "),
+                Step::Send("run --engine aot --net 'listen tcp 80' /root/web.wasm &\r"),
+                Step::Expect("web: serving on port 80"),
+                Step::Do(&edge_run_aot),
                 Step::Send("shutdown\r"),
                 Step::Expect("Powering off."),
                 Step::Off,
@@ -4380,7 +4533,7 @@ fn edge_upload() -> Result {
     let dir = root().join("target/demo-edge");
     let files: Vec<String> = ["web", "wc", "hello-c", "hello-go"]
         .iter()
-        .map(|m| dir.join(format!("{m}.wasm")).display().to_string())
+        .flat_map(|m| ["wasm", "aot"].map(|x| dir.join(format!("{m}.{x}")).display().to_string()))
         .collect();
     let mut args: Vec<&str> = vec!["-q"];
     args.extend(files.iter().map(String::as_str));
@@ -4389,8 +4542,18 @@ fn edge_upload() -> Result {
     if code != 0 {
         return Err(format!("scp of the modules: {code} {out:?}"));
     }
-    println!("demo-edge: scp put 4 modules on seOS (Rust: web, wc; C: hello-c; Go: hello-go)");
+    println!(
+        "demo-edge: scp put 4 modules on seOS, each also compiled and signed (Rust: web, wc; C: hello-c; Go: hello-go)"
+    );
     Ok(())
+}
+
+/// `edge_run` with every module on `/bin/aot`.
+fn edge_run_aot() -> Result {
+    AOT.store(true, Ordering::Relaxed);
+    let r = edge_run();
+    AOT.store(false, Ordering::Relaxed);
+    r
 }
 
 /// `demo-edge`: the modules run beside the web server; `crash.wasm` fails and ends alone.
@@ -4412,9 +4575,10 @@ fn edge_run() -> Result {
     };
     page("before")?;
     let crash = "/usr/share/wasm/crash.wasm";
+    let run = run_cmd();
     let line = format!(
-        "run /root/hello-c.wasm edge; run /root/hello-go.wasm edge; echo one two three | run /root/wc.wasm; \
-         run {crash} oob; echo oob=$?; run --fuel 200 {crash} loop; echo loop=$?; ping -c 3 10.0.2.2"
+        "{run} /root/hello-c.wasm edge; {run} /root/hello-go.wasm edge; echo one two three | {run} /root/wc.wasm; \
+         {run} {crash} oob; echo oob=$?; {run} --fuel 200 {crash} loop; echo loop=$?; ping -c 3 10.0.2.2"
     );
     let (code, out) = ssh_run(&["root@127.0.0.1", &line], &[], None)?;
     for want in [
@@ -4439,7 +4603,10 @@ fn edge_run() -> Result {
         })
         .fold(0.0, f64::max);
     page("after the crashes")?;
-    println!("demo-edge: hello-c, hello-go and wc ran beside web.wasm, which served the Mac");
+    println!(
+        "demo-edge ({}): hello-c, hello-go and wc ran beside web.wasm, which served the Mac",
+        engine_label()
+    );
     println!(
         "demo-edge: crash.wasm trapped (134) and looped (stopped, 152); web.wasm still serves; ping to the gateway at most {worst:.3} ms"
     );
@@ -4692,6 +4859,7 @@ fn budget(save: bool) -> Result {
         ("fetch_bytes", size(&app_elf("fetch"))?),
         ("httpd_bytes", size(&app_elf("httpd"))?),
         ("sshd_bytes", size(&app_elf("sshd"))?),
+        ("aot_bytes", size(&app_elf("aot"))?),
         (
             "bin_bytes",
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
@@ -4966,6 +5134,10 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("> "),
                 Step::Send("run --memory 32 /usr/share/wasm/cpu.wasm\r"),
                 Step::Expect("CPU wasmi coremark "),
+                Step::Expect("> "),
+                // ADR-42: the same module compiled ahead of time, on /bin/aot.
+                Step::Send("run --engine aot --env CPU_ENGINE=aot --memory 32 /usr/share/wasm/cpu.wasm\r"),
+                Step::Expect("CPU aot coremark "),
                 Step::Expect("> "),
                 // the WebAssembly web server, 8 MB over the loopback (into /root/b: /tmp
                 // holds 2 MiB).

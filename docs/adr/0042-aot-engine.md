@@ -52,6 +52,7 @@ Three properties must survive the second engine:
 - **Memory:** `StoreLimits`, from the same `--memory` and `memory_mib` as `/bin/wasm`.
 - **CPU:** fuel, in bursts with `sched_yield` between them, as `/bin/wasm` does. Epoch interruption is not used for now (it needs a timer thread).
 - **Exit codes:** a trap ends with 134, the CPU limit with 152, as under `/bin/wasm`. `nice` as `/bin/wasm`.
+- **Module limits:** `/bin/wasm` refuses modules beyond `wasmi`'s strict limits before loading them (`sandbox::module`, ADR-40: one memory, the number of functions by memory, and others). Those bound the interpreter. `/bin/aot` has Wasmtime's own limits instead, so it may run a module `/bin/wasm` refuses (two memories, for one). The engines' fuzzing compares only modules both accept.
 
 ### Choosing the engine
 
@@ -59,6 +60,7 @@ Three properties must survive the second engine:
   - The `.aot` file must come from that `.wasm`: its SHA-256 is in the signed header.
   - A missing, unsigned or foreign `.aot` is an error that says so. It never falls back to `wasmi`, which would hide it.
 - `run app.aot` also works; the rights still come from `app.toml` and the command line.
+- `/bin/wasm` starts `/bin/aot` as a child **tied** to it (`SpawnHeader::tied`, new): `init` ends a tied child when its parent ends. So `kill run`, or `svcd` restarting a daemon, ends the module too. (seOS has no `exec`; the handing-over process waits, at the cost of its memory.)
 
 ## Consequences
 

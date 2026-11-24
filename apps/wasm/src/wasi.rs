@@ -189,13 +189,14 @@ pub(crate) fn main(
             eprintln!("run: {path}: /bin/aot runs compiled modules only; `run` runs the others");
             return 2;
         }
-        // The same command line: `/bin/aot` reads the manifest and options again.
+        // The same command line: `/bin/aot` reads the manifest and options again. Tied: ending
+        // `run` (`kill run`, `svcd` restarting a daemon) ends the module too.
         let code = libos::Command::new("/bin/aot")
             .args(&argv[1..])
+            .tied()
             .spawn()
             .and_then(libos::wait);
         return match code {
-            Ok(code) if code == abi::init::KILLED => TRAPPED,
             Ok(code) => code,
             Err(e) => {
                 eprintln!("run: /bin/aot: {e:?}");

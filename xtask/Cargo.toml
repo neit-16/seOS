@@ -11,3 +11,6 @@ sha2.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "std"] }
 ed25519-dalek.workspace = true
 aotfile.workspace = true
+wasm-smith.workspace = true
+arbitrary.workspace = true
+sandbox.workspace = true

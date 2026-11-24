@@ -22,6 +22,7 @@ arg 2: b
 | `run --net 'listen tcp 8080' app.wasm` | Gives it network access (see "Network" below). Repeat for more rules |
 | `run --memory 64 app.wasm` | Lets its memory grow to 64 MiB (16 by default, 1,024 at most), taken when it starts: if that much is not free, it does not start |
 | `run --fuel 500 app.wasm` | Its CPU limit: 500 million instructions without input or output, then it stops with code 152 (100,000 million by default, about 30 s; 0: no limit) |
+| `run --engine aot app.wasm` | Runs it compiled ahead of time, about 6 times faster on computation (see "Two engines" below) |
 | `wasm <module.wasm> [args]` | The same (`run` is another name for `/bin/wasm`) |
 
 It works in the console, in a Terminal window, in pipes (`run app.wasm | grep x`) and over SSH (`ssh -p 2222 root@127.0.0.1 run /usr/share/wasm/hello.wasm`).
@@ -108,10 +109,48 @@ dirs = ["/var/lib/app:/", "/tmp"]   # system path[:path the module sees]
 env = ["HOME", "MODE=fast"]          # copied from yours, or as written
 memory_mib = 64                      # MiB its memory may grow to (16 by default, at most 1024)
 fuel_millions = 100000               # its CPU limit (0: none)
+engine = "aot"                       # compiled ahead of time ("wasmi": the default)
 net = ["listen tcp 8080", "connect tcp *:443"]   # earlier
 ```
 
 An unknown key or a malformed line is an error: the module does not run.
+
+## Two engines (ADR-42)
+
+| | `wasmi` (the default) | `aot` |
+|---|---|---|
+| What runs | the `.wasm`, interpreted by `/bin/wasm` | its `.aot` file, compiled on a build machine, run by Wasmtime in `/bin/aot` |
+| Speed on computation (`bench`) | 7 to 13 times slower than native code | 1.0 to 2.1 times |
+| Who can add modules | anyone who can copy a file | anyone, but the `.aot` must be signed by a key in `/etc/aot-keys` |
+
+Everything else is the same on both: the WASI calls, the manifest and options, files, network, memory and CPU limits, and the exit codes (134 for a trap, 152 for the CPU limit).
+
+Compile and sign a module on the build machine, then copy both files beside each other:
+
+```
+$ cargo xtask aot app.wasm                    # writes app.aot, signed with target/aot-dev.key
+$ cargo xtask aot app.wasm --key my.key       # or with your own 32-byte Ed25519 secret
+$ scp -P 2222 app.wasm app.aot root@127.0.0.1:/root/
+/root> run --engine aot app.wasm
+```
+
+`run app.aot` works too. `/etc/aot-keys` (root's, one public key per line, as `cargo xtask aot` prints it) lists the keys `init` trusts; it is read at boot. Test disks list the development key; release disks list none, so nothing compiled runs on them until you add a key.
+
+When the compiled module is refused, it does not run at all (never on `wasmi` instead):
+
+| Case | Message | Exit code |
+|---|---|---|
+| No `app.aot` beside `app.wasm` | `run: app.wasm: /root/app.aot: not found (compile it with cargo xtask aot, ADR-42)` | 1 |
+| `app.aot` was compiled from another `.wasm` | `... app.aot: not compiled from app.wasm` | 1 |
+| Not signed by a trusted key, or changed after signing | `... app.aot: not signed by a key in /etc/aot-keys; refused` | 1 |
+| Compiled by another Wasmtime version or with other settings | Wasmtime's message | 1 |
+
+Only signed bytes ever become executable: `init` checks the signature before it maps the compiled code, and that memory can never be written again.
+
+Limits:
+- A module that uses `externref` (reference types beyond functions) does not compile for `aot`: Wasmtime here is built without garbage collection.
+- `/bin/wasm`'s limits on a module's shape (one memory, the number of functions for its memory, and others) do not apply: they bound the interpreter. Wasmtime has its own. So a module with two memories runs on `aot` only.
+- Fuel is counted per WebAssembly instruction on both engines, but the two engines do not count exactly alike: a `--fuel` limit stops a loop on both, not after the same instruction.
 
 ## Running a module as a daemon
 

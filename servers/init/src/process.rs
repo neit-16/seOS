@@ -216,6 +216,8 @@ struct Process {
     session: bool,
     /// A daemon (`SpawnHeader::daemon`): its badges say so (`ipc::BADGE_DAEMON`).
     daemon: bool,
+    /// ends with its parent (`SpawnHeader::tied`).
+    tied: bool,
 }
 
 impl Process {
@@ -2021,6 +2023,7 @@ impl Processes {
             scratch_frames: Vec::new(),
             code_frames: Vec::new(),
             code_sealed: false,
+            tied: false,
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
@@ -2166,6 +2169,17 @@ impl Processes {
         }
         if let Some(which) = which {
             self.service_ended(which, code);
+        }
+        // its tied children end with it.
+        let tied: Vec<usize> = (0..self.procs.len())
+            .filter(|&i| {
+                self.procs[i]
+                    .as_ref()
+                    .is_some_and(|c| c.tied && c.parent == Some(index))
+            })
+            .collect();
+        for c in tied {
+            self.end(c, abi::init::KILLED);
         }
     }
 
@@ -2696,7 +2710,14 @@ impl Processes {
                     });
                 self.free_exec(index);
                 match result {
-                    Ok(pid) => Response::ok(pid),
+                    Ok(pid) => {
+                        if h.tied != 0
+                            && let Some(c) = self.find(pid)
+                        {
+                            self.procs[c].as_mut().unwrap().tied = true;
+                        }
+                        Response::ok(pid)
+                    }
                     Err(e) => {
                         if self.noisy.allow() {
                             log::warn!("spawn {name}: {e:?}");

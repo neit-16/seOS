@@ -1,4 +1,4 @@
-//! File commands (moved here from the shell): cat, cp, df, find, ls,
+//! File commands (moved here from the shell): cat, cmp, cp, df, find, ls,
 //! mkdir, mv, rm, touch. Relative paths are taken from the current directory.
 
 use alloc::string::String;
@@ -29,6 +29,25 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             code
         }
         "cat" => cat(args),
+        // compare two files (the engines' fuzzing compares outputs on the device).
+        "cmp" => match args {
+            [a, b] => match (fs::read(a), fs::read(b)) {
+                (Ok(x), Ok(y)) => match x.iter().zip(&y).position(|(p, q)| p != q) {
+                    Some(at) => {
+                        println!("{a} {b} differ: byte {}", at + 1);
+                        1
+                    }
+                    None if x.len() != y.len() => {
+                        println!("cmp: EOF on {}", if x.len() < y.len() { a } else { b });
+                        1
+                    }
+                    None => 0,
+                },
+                (Err(e), _) => fail("cmp", a, e) * 2,
+                (_, Err(e)) => fail("cmp", b, e) * 2,
+            },
+            _ => usage("cmp <file> <file>"),
+        },
         // The system log: the rotated file first, then the current one.
         "logs" => {
             let old = "/var/log/system.log.1";

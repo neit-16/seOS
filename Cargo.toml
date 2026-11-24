@@ -38,6 +38,10 @@ ed25519-dalek = { version = "3.0", default-features = false }
 # ADR-42: the second WebAssembly engine. `/bin/aot` takes `runtime` (no std, modules
 # compiled ahead of time); `xtask` takes `cranelift` to compile them. One lock file: one version.
 wasmtime = { version = "=51.0.0", default-features = false }
+# `xtask fuzz-engines` makes random valid modules (host only). The same
+# release train as Wasmtime 51's wasm-encoder.
+wasm-smith = { version = "=0.263.0", default-features = false, features = ["wasmparser"] }
+arbitrary = { version = "1.4", default-features = false }
 getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
 # Our own crates (not counted as dependencies).

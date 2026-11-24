@@ -151,6 +151,7 @@ pub struct Command {
     tty: u32,
     session: bool,
     daemon: bool,
+    tied: bool,
 }
 
 impl Command {
@@ -166,6 +167,7 @@ impl Command {
             tty: u32::MAX,
             session: false,
             daemon: false,
+            tied: false,
         }
     }
 
@@ -235,6 +237,12 @@ impl Command {
         self
     }
 
+    /// Ends it when this program ends, by exit or kill (`/bin/wasm` and `/bin/aot`).
+    pub fn tied(&mut self) -> &mut Command {
+        self.tied = true;
+        self
+    }
+
     pub fn focus(&mut self, focus: bool) -> &mut Command {
         self.focus = focus;
         self
@@ -297,6 +305,7 @@ impl Command {
                 tty: self.tty,
                 session: self.session as u32,
                 daemon: self.daemon as u32,
+                tied: self.tied as u32,
             };
             // SAFETY: plain repr(C) data into the session page, unaligned write.
             unsafe { (shm.as_mut_ptr() as *mut abi::SpawnHeader).write_unaligned(header) };

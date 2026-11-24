@@ -60,7 +60,7 @@ fn main(args: libos::Args) -> i64 {
         return 0;
     }
     match name {
-        "cat" | "logs" | "cp" | "df" | "ls" | "mkdir" | "mv" | "rm" | "touch" | "find" => {
+        "cat" | "cmp" | "logs" | "cp" | "df" | "ls" | "mkdir" | "mv" | "rm" | "touch" | "find" => {
             files::run(name, rest)
         }
         "grep" | "head" | "tail" | "wc" | "sort" | "uniq" => text::run(name, rest),

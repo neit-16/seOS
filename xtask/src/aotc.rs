@@ -28,6 +28,7 @@ fn config() -> Result<wasmtime::Config> {
         .memory_init_cow(false)
         // The CPU limit (fuel), as `/bin/wasm` always has one.
         .consume_fuel(true);
+
     Ok(c)
 }
 
@@ -124,12 +125,27 @@ pub fn command(args: &[String]) -> Result {
 pub fn sign_dir(dir: &Path, secret: &[u8; 32]) -> Result {
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|e| e == "wasm") {
+        // `many.wasm` tests wasmi's limit on functions (60,001 of them: 15 MB compiled).
+        if path.extension().is_some_and(|e| e == "wasm")
+            && path.file_name().is_some_and(|n| n != "many.wasm")
+        {
             let wasm = fs::read(&path).map_err(|e| e.to_string())?;
             // A module xtask keeps broken on purpose (the fuzzer's) does not compile.
             if let Ok(file) = make(&wasm, secret) {
                 fs::write(path.with_extension("aot"), file).map_err(|e| e.to_string())?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// `sign_dir` in `dir` and every directory below it.
+pub fn sign_tree(dir: &Path, secret: &[u8; 32]) -> Result {
+    sign_dir(dir, secret)?;
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() && !path.is_symlink() {
+            sign_tree(&path, secret)?;
         }
     }
     Ok(())

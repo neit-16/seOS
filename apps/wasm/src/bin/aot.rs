@@ -113,27 +113,36 @@ fn aot_path(path: &str) -> String {
     }
 }
 
-/// Seals the module's `.aot` file in the code region; the compiled module there.
+/// Seals the module's `.aot` file in the code region; the compiled module there. The file is
+/// read straight into the region: a large one (ripgrep's is 17 MB) is in memory once.
 fn load(path: &str) -> Result<&'static [u8], String> {
     let aot = aot_path(path);
-    let file = libos::fs::read(&aot).map_err(|e| match e {
+    let fail = |e: libos::Error| match e {
         libos::Error::NotFound => {
             alloc::format!("{aot}: not found (compile it with `cargo xtask aot`, ADR-42)")
         }
         e => alloc::format!("{aot}: {e:?}"),
-    })?;
-    if file.len() < aotfile::HEADER {
+    };
+    let mut file = libos::fs::File::open(&aot).map_err(fail)?;
+    let len = file.metadata().map_err(fail)?.size as usize;
+    if len < aotfile::HEADER || len > abi::CODE_MAX {
         return Err(alloc::format!("{aot}: not a compiled module"));
     }
+    let region = libos::code_region(len).map_err(|e| alloc::format!("{aot}: {e:?}"))?;
+    let mut at = 0;
+    while at < len {
+        match file.read(&mut region[at..]).map_err(fail)? {
+            0 => return Err(alloc::format!("{aot}: shorter than it says")),
+            n => at += n,
+        }
+    }
+    drop(file);
     if path != aot {
         let wasm = libos::fs::read(path).map_err(|e| alloc::format!("{path}: {e:?}"))?;
-        if file[104..136] != aotfile::wasm_sha256(&wasm) {
+        if region[104..136] != aotfile::wasm_sha256(&wasm) {
             return Err(alloc::format!("{aot}: not compiled from {path}"));
         }
     }
-    let region = libos::code_region(file.len()).map_err(|e| alloc::format!("{aot}: {e:?}"))?;
-    region.copy_from_slice(&file);
-    drop(file);
     let len = libos::seal_code().map_err(|e| match e {
         libos::Error::NotPermitted => {
             alloc::format!("{aot}: not signed by a key in /etc/aot-keys; refused")

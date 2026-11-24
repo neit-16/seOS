@@ -234,7 +234,17 @@ pub fn install(tree: &Path) -> Result {
     {
         fs::copy(apps_dir().join(&f), dest.join(&f)).map_err(|e| format!("{f}: {e}"))?;
     }
-    Ok(())
+    // `fuzz-engines`' batch of modules, if one is being run.
+    let batch = super::fuzzeng::BATCH.lock().unwrap().clone();
+    if !batch.is_empty() {
+        let d = to.join("fuzz");
+        fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        for (i, (_, m)) in batch.iter().enumerate() {
+            fs::write(d.join(format!("m{i}.wasm")), m).map_err(|e| e.to_string())?;
+        }
+    }
+    // ADR-42: each also compiled for /bin/aot and signed (the tests run both engines).
+    super::aotc::sign_tree(&to, &super::aotc::dev_key()?)
 }
 
 // ---- a little JSON: what the tests' `.json` files hold ----
@@ -505,7 +515,7 @@ pub fn quote(s: &str) -> String {
 pub fn command(c: &Case) -> String {
     let (suite, name) = c.id.split_once('/').unwrap();
     let base = format!("{GUEST_DIR}/wasi-testsuite/{suite}");
-    let mut cmd = String::from("run --memory 16");
+    let mut cmd = format!("{} --memory 16", super::run_cmd());
     if let Some(r) = &c.root {
         cmd += &format!(" --dir {}", quote(&format!("{base}/{r}:/")));
     }
@@ -542,6 +552,44 @@ pub fn judge(c: &Case, out: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Removes from the tests' directories on the machine what the vendored copy does not hold.
+fn reset_fixtures(cases: &[Case]) -> Result {
+    let mut dirs: Vec<(&str, &str)> = cases
+        .iter()
+        .filter_map(|c| Some((c.id.split_once('/')?.0, c.root.as_deref()?)))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    for (suite, r) in dirs {
+        let host = root().join("tests/wasi-testsuite").join(suite).join(r);
+        let keep: Vec<String> = fs::read_dir(&host)
+            .map_err(|e| format!("{}: {e}", host.display()))?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let dir = format!("{GUEST_DIR}/wasi-testsuite/{suite}/{r}");
+        let (code, out) = ssh_run(&["root@127.0.0.1", &format!("ls {dir}")], &[], None)?;
+        if code != 0 {
+            return Err(format!("{dir}: {out:?}"));
+        }
+        let extra: Vec<String> = out
+            .split_whitespace()
+            // `ls` marks directories with a slash.
+            .map(|n| n.trim_end_matches('/'))
+            .filter(|n| !keep.iter().any(|k| k == n) && !n.ends_with(".aot"))
+            .map(|n| quote(&format!("{dir}/{n}")))
+            .collect();
+        if !extra.is_empty() {
+            ssh_run(
+                &["root@127.0.0.1", &format!("rm -r {}", extra.join(" "))],
+                &[],
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the whole suite on the machine booted (SSH as root with the test key). Fails if a test
 /// outside `EXCEPTIONS` fails; says so if an exception passes.
 pub fn suite() -> Result {
@@ -551,6 +599,10 @@ pub fn suite() -> Result {
         .into_iter()
         .filter(|c| only.as_ref().is_none_or(|o| c.id.contains(o.as_str())))
         .collect();
+    // Some tests leave files in the directory they are given (`dangling_fd`: the official
+    // runner gives each a fresh copy). the suite runs once per engine, so what the
+    // vendored suite does not have goes first.
+    reset_fixtures(&cases)?;
     let (mut passed, mut failed, mut expected, mut surprises) = (0, Vec::new(), 0, Vec::new());
     let start = std::time::Instant::now();
     for c in &cases {
@@ -601,13 +653,21 @@ pub fn suite() -> Result {
         .filter(|c| LINK_TESTS.contains(&c.id.as_str()))
         .collect();
     if !in_tmp.is_empty() {
-        ssh_run(&["root@127.0.0.1", "mkdir /tmp/wts-links"], &[], None)?;
+        ssh_run(
+            &[
+                "root@127.0.0.1",
+                "rm -r /tmp/wts-links; mkdir /tmp/wts-links",
+            ],
+            &[],
+            None,
+        )?;
     }
     for c in &in_tmp {
         let name = c.id.split_once('/').unwrap().1;
         let cmd = format!(
-            "run --memory 16 --dir /tmp/wts-links:/ {GUEST_DIR}/wasi-testsuite/rust/{name}.wasm \
-             2>/tmp/wts.err; echo @@exit=$?"
+            "{} --memory 16 --dir /tmp/wts-links:/ {GUEST_DIR}/wasi-testsuite/rust/{name}.wasm \
+             2>/tmp/wts.err; echo @@exit=$?",
+            super::run_cmd()
         );
         let (_, out) = ssh_run(&["root@127.0.0.1", &cmd], &[], None)?;
         match judge(c, &out) {
@@ -624,7 +684,8 @@ pub fn suite() -> Result {
         }
     }
     println!(
-        "wasi-testsuite: {passed} passed, {} failed, {expected} expected failures (EXCEPTIONS), {} tests ({} in /tmp) in {:.0} s",
+        "wasi-testsuite ({}): {passed} passed, {} failed, {expected} expected failures (EXCEPTIONS), {} tests ({} in /tmp) in {:.0} s",
+        super::engine_label(),
         failed.len(),
         cases.len() + in_tmp.len(),
         in_tmp.len(),
@@ -715,6 +776,8 @@ pub fn quick() -> Result {
             .chain([
                 Step::Do(&suite),
                 Step::Do(&apps_soft),
+                // ADR-42: the same on /bin/aot.
+                Step::Do(&super::aot_pass),
                 // What init said meanwhile (a module killed over SSH shows only here).
                 Step::Send("echo @@console\r"),
                 Step::Expect("@@console"),
@@ -945,7 +1008,10 @@ pub fn apps() -> Result {
     let start = std::time::Instant::now();
     // SQLite: a table of 100,000 rows in one transaction, counted.
     // `-list`: plain lines (SSH sessions have a terminal: the shell would draw boxes).
-    let sql = format!("run --memory 32 --dir /root/sql:/ {dir}/sqlite3.wasm -list /k.db");
+    let run = super::run_cmd();
+    let sql = format!("{run} --memory 32 --dir /root/sql:/ {dir}/sqlite3.wasm -list /k.db");
+    // compiled, the 3,000,000 rows take about 4 s: killed after 1 s there.
+    let wait = if run.contains("aot") { 1 } else { 4 };
     let out = ssh(&format!(
         "rm -r /root/sql; mkdir /root/sql; {sql} \"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); \
          WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<100000) \
@@ -958,7 +1024,7 @@ pub fn apps() -> Result {
     // A transaction of 3,000,000 more rows, killed half-way: the journal it left rolls it back.
     let out = ssh(&format!(
         "{} \"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000000) \
-         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep 4; ls /root/sql; kill wasm; echo killed=$?",
+         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep {wait}; ls /root/sql; kill wasm; echo killed=$?",
         sql.replacen("run ", "wasm ", 1)
     ))?;
     if !out.contains("k.db-journal") || !out.contains("killed=0") {
@@ -974,11 +1040,11 @@ pub fn apps() -> Result {
         return Err(format!("sqlite3: after the kill: {out:?}"));
     }
     println!(
-        "apps: sqlite3: 100,000 rows in {wrote:.1} s; a write of 3,000,000 killed after 4 s; reopened: integrity_check ok, 100,000 rows, the journal rolled back"
+        "apps: sqlite3: 100,000 rows in {wrote:.1} s; a write of 3,000,000 killed after {wait} s; reopened: integrity_check ok, 100,000 rows, the journal rolled back"
     );
     // QuickJS: a script that writes, reads and appends to files in the directory it is given.
     let out = ssh(&format!(
-        "rm -r /root/qjs; mkdir /root/qjs; run --memory 32 --dir {dir}:/app --dir /root/qjs:/out {dir}/qjs.wasm --std /app/files.js; echo @@exit=$?"
+        "rm -r /root/qjs; mkdir /root/qjs; {run} --memory 32 --dir {dir}:/app --dir /root/qjs:/out {dir}/qjs.wasm --std /app/files.js; echo @@exit=$?"
     ))?;
     if !out.contains("qjs: 1000 rows, sum of squares 332833500,")
         || !out.contains("files: rows.json")
@@ -992,7 +1058,7 @@ pub fn apps() -> Result {
     );
     // ripgrep: a search in /etc (given as /etc), and a count in the test suite's sources.
     let out = ssh(&format!(
-        "run --dir /etc:/etc {dir}/rg.wasm --no-config --no-heading -n daemon /etc; echo @@exit=$?"
+        "{run} --dir /etc:/etc {dir}/rg.wasm --no-config --no-heading -n daemon /etc; echo @@exit=$?"
     ))?;
     if !out.contains("/etc/services:")
         || !out.contains("[daemon httpd]")
@@ -1001,7 +1067,7 @@ pub fn apps() -> Result {
         return Err(format!("rg: {out:?}"));
     }
     let out = ssh(&format!(
-        "run --dir {GUEST_DIR}/wasi-testsuite:/suite {dir}/rg.wasm --no-config -l root /suite; echo @@exit=$?"
+        "{run} --dir {GUEST_DIR}/wasi-testsuite:/suite {dir}/rg.wasm --no-config -l root /suite; echo @@exit=$?"
     ))?;
     let found = out.lines().filter(|l| l.ends_with(".json")).count();
     if found < 40 || !out.contains("@@exit=0") {

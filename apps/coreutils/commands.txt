@@ -2,6 +2,7 @@
 # /bin/<name> holding "#!/bin/core" for each.
 capture	capture packets (root): capture [-c count] [-t seconds] [-w file.pcap] [tcp|udp|icmp|arp] [host <addr>] [port <n>]
 cat	print files (or stdin)
+cmp	compare two files (exit 0: the same, 1: they differ): cmp <file> <file>
 chmod	change permissions: chmod <octal mode> <path>...
 chown	change owner (root only): chown <user>[:<group>] <path>...
 cp	copy a file: cp <from> <to>
