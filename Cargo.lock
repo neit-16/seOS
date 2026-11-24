@@ -1055,6 +1055,7 @@ name = "init"
 version = "0.2.0"
 dependencies = [
  "abi",
+ "aotfile",
  "dlmalloc",
  "elf",
  "fdt",

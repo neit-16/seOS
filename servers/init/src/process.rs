@@ -190,6 +190,10 @@ struct Process {
     exec_large: bool,
     /// The frames of its scratch memory (`SCRATCH`), freed when it asks for none.
     scratch_frames: Vec<Slot>,
+    /// ADR-42: its code region (`CODE`): frames, and whether each is a large page.
+    code_frames: Vec<(Slot, bool)>,
+    /// `CODE_SEAL` checked the region's signature: it is read-only and executable for good.
+    code_sealed: bool,
     /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
     /// framebuffer (`FRAMEBUFFER`). Freed when replaced.
     display: Vec<Slot>,
@@ -391,6 +395,8 @@ pub struct Processes {
     init_ntfn: Option<Slot>,
     /// The service manager's table.
     pub services: Vec<crate::services::Service>,
+    /// ADR-42: the keys trusted to sign compiled modules (`/etc/aot-keys`, from fs).
+    aot_keys: Vec<[u8; 32]>,
     /// Set while `svc restart` ends a service: no crash is counted.
     manual: bool,
     devices_started: bool,
@@ -458,6 +464,7 @@ impl Processes {
             dev_signal: None,
             init_ntfn: None,
             services: crate::services::table(),
+            aot_keys: Vec::new(),
             manual: false,
             devices_started: false,
             leader_image: None,
@@ -2012,6 +2019,8 @@ impl Processes {
             exec_piece: None,
             exec_large: false,
             scratch_frames: Vec::new(),
+            code_frames: Vec::new(),
+            code_sealed: false,
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
@@ -2405,6 +2414,29 @@ impl Processes {
                 Ok(()) => Response::ok(0),
                 Err(e) => Response::err(e.status()),
             },
+            abi::init::CODE => match self.code(index, req.offset as usize) {
+                Ok(()) => Response::ok(0),
+                Err(e) => Response::err(e.status()),
+            },
+            abi::init::CODE_SEAL => match self.code_seal(index) {
+                Ok(len) => Response::ok(len),
+                Err((status, why)) => {
+                    if self.noisy.allow() {
+                        log::warn!("process {index}: compiled code refused: {why}");
+                    }
+                    Response::err(status)
+                }
+            },
+            abi::init::AOT_KEYS if Some(index) == self.fs => {
+                let len = (req.len as usize).min(PAGE);
+                // SAFETY: fs's session page, which init maps for every process.
+                let text = unsafe { core::slice::from_raw_parts(session(index), len) };
+                let mut keys = [[0u8; 32]; 16];
+                let n = core::str::from_utf8(text).map_or(0, |t| aotfile::parse_keys(t, &mut keys));
+                self.aot_keys = keys[..n].to_vec();
+                log::info!("/etc/aot-keys: {n} trusted keys for compiled modules");
+                Response::ok(n as u64)
+            }
             abi::init::EXEC_BUFFER => match self.exec_buffer(index, req.offset as usize) {
                 Ok(()) => Response::ok(0),
                 Err(e) => {
@@ -3224,6 +3256,88 @@ impl Processes {
         mapped
     }
 
+    /// `CODE` (ADR-42): frees process `index`'s code region, then maps `len` bytes of fresh,
+    /// read-write memory at `CODE`, as `scratch` does at `SCRATCH`.
+    fn code(&mut self, index: usize, len: usize) -> Result<(), SpawnError> {
+        if len > abi::CODE_MAX {
+            return Err(SpawnError::TooManyArgs);
+        }
+        let p = self.procs[index].as_mut().unwrap();
+        let old = core::mem::take(&mut p.code_frames);
+        p.code_sealed = false;
+        res::with(|r| old.iter().try_for_each(|&(f, _)| r.free(f))).expect("free code region");
+        let (owner, vspace) = (owner_of(index), p.vspace);
+        let len = len.next_multiple_of(PAGE);
+        let mut frames = Vec::new();
+        let mut off = 0;
+        let mapped = res::with(|r| -> Result<(), SpawnError> {
+            while off < len {
+                let large = off % LARGE == 0 && len - off >= LARGE;
+                let f = map_new(r, owner, cap(vspace), abi::CODE + off, Rights::RW, large)?;
+                frames.push((f, large));
+                off += if large { LARGE } else { PAGE };
+            }
+            Ok(())
+        });
+        if mapped.is_err() {
+            res::with(|r| frames.drain(..).try_for_each(|(f, _)| r.free(f))).expect("free code");
+        }
+        self.procs[index].as_mut().unwrap().code_frames = frames;
+        mapped
+    }
+
+    /// `CODE_SEAL` (ADR-42): takes process `index`'s code region out of its address space, reads
+    /// it one frame at a time through `init`'s own read-only mapping, and checks it is an `.aot`
+    /// file signed by a trusted key with every other byte zero. Then maps the same frames back:
+    /// read-only and executable if it is, read-write as before if not. Out of the process while
+    /// checked, so no other thread of it can change a byte after the check. Returns the
+    /// compiled module's length.
+    fn code_seal(&mut self, index: usize) -> Result<u64, (Status, &'static str)> {
+        let p = self.procs[index].as_ref().unwrap();
+        if p.code_sealed {
+            return Err((Status::BadRequest, "already sealed"));
+        }
+        if p.code_frames.is_empty() {
+            return Err((Status::BadRequest, "no code region"));
+        }
+        let (frames, owner, vspace) = (p.code_frames.clone(), owner_of(index), p.vspace);
+        for &(f, _) in &frames {
+            cap::<sel4::cap_type::UnspecifiedPage>(f)
+                .frame_unmap()
+                .expect("unmap a code frame");
+        }
+        let checked = check_code(&frames, &self.aot_keys);
+        let rights = if checked.is_ok() {
+            Rights::RX
+        } else {
+            Rights::RW
+        };
+        // The page tables are there already (the frames were mapped at these addresses), so
+        // mapping again allocates nothing and cannot run out of memory.
+        res::with(|r| -> Result<(), ResError> {
+            let mut off = 0;
+            for &(f, large) in &frames {
+                let size = if large { LARGE } else { PAGE };
+                vspace::map(r, owner, cap(vspace), f, abi::CODE + off, rights)?;
+                if checked.is_ok() {
+                    match sel4::with_ipc_buffer_mut(|b| {
+                        b.inner_mut()
+                            .seL4_ARM_Page_Unify_Instruction(cptr(f).bits(), 0, size as _)
+                    }) {
+                        0 => {}
+                        e => return Err(ResError::Kernel(e)),
+                    }
+                }
+                off += size;
+            }
+            Ok(())
+        })
+        .expect("map a code region back");
+        let len = checked?;
+        self.procs[index].as_mut().unwrap().code_sealed = true;
+        Ok(len)
+    }
+
     /// Frees process `index`'s `EXEC` buffer (unmapping it from the process).
     fn free_exec(&mut self, index: usize) {
         if let Some(p) = self.procs[index].as_mut() {
@@ -3434,6 +3548,58 @@ fn matches_digest(image: &[u8], len: &str, sha256_hex: &str) -> bool {
 }
 
 /// Undoes `map_exec`: deleting the cap copies unmaps them from `init`.
+/// Checks code `frames` (ADR-42, `CODE_SEAL`): an `.aot` file signed by one of `keys`, every
+/// other byte zero. Returns the compiled module's length.
+fn check_code(frames: &[(Slot, bool)], keys: &[[u8; 32]]) -> Result<u64, (Status, &'static str)> {
+    let refused = |e: aotfile::Error| match e {
+        aotfile::Error::Untrusted => (Status::NotPermitted, "signed by an untrusted key"),
+        aotfile::Error::Signature => (Status::NotPermitted, "bad signature"),
+        aotfile::Error::Format => (Status::BadRequest, "not an .aot file"),
+        aotfile::Error::Length => (Status::BadRequest, "length does not match"),
+        aotfile::Error::Trailing => (Status::BadRequest, "unsigned bytes after the module"),
+    };
+    let mut v: Option<aotfile::Verifier> = None;
+    for (i, &(f, large)) in frames.iter().enumerate() {
+        read_frame(f, large, |bytes| {
+            let rest = if i == 0 {
+                v = Some(aotfile::Verifier::new(aotfile::header(bytes, keys)?));
+                &bytes[aotfile::HEADER..]
+            } else {
+                bytes
+            };
+            v.as_mut().unwrap().update(rest)
+        })
+        .map_err(|_| (Status::NoMemory, "cannot read it"))?
+        .map_err(refused)?;
+    }
+    v.unwrap().finish().map(|h| h.len).map_err(refused)
+}
+
+/// Runs `f` on frame `f` (a large page if `large`) through a read-only mapping in `init`'s
+/// `EXEC` view, which is free between requests.
+fn read_frame<T>(frame: Slot, large: bool, f: impl FnOnce(&[u8]) -> T) -> Result<T, ResError> {
+    let (size, at) = if large {
+        (LARGE, INIT_EXEC_LARGE)
+    } else {
+        (PAGE, INIT_EXEC)
+    };
+    let copy = res::with(|r| -> Result<Slot, ResError> {
+        let copy = r.alloc_copy(ROOT)?;
+        abs(copy)
+            .copy(&abs(frame), CapRights::all())
+            .map_err(crate::kernel::err)
+            .and_then(|()| vspace::map(r, ROOT, VSPACE.cap(), copy, at, Rights::R))
+            .inspect_err(|_| {
+                let _ = r.free(copy);
+            })?;
+        Ok(copy)
+    })?;
+    // SAFETY: mapped read-only at `at` until the copy is freed below.
+    let out = f(unsafe { core::slice::from_raw_parts(at as *const u8, size) });
+    unmap_exec(alloc::vec![copy]);
+    Ok(out)
+}
+
 fn unmap_exec(copies: Vec<Slot>) {
     res::with(|r| copies.iter().try_for_each(|&c| r.free(c))).expect("unmap EXEC view");
 }

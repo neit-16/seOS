@@ -9,7 +9,7 @@
 //! (`target/aot-cache`): Cranelift takes seconds on the larger applications.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{Result, root};
 
@@ -117,6 +117,21 @@ pub fn command(args: &[String]) -> Result {
         file.len(),
         key_line(&secret, "").trim()
     );
+    Ok(())
+}
+
+/// Beside each `<name>.wasm` in `dir` (a disk tree's directory), its signed `<name>.aot`.
+pub fn sign_dir(dir: &Path, secret: &[u8; 32]) -> Result {
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "wasm") {
+            let wasm = fs::read(&path).map_err(|e| e.to_string())?;
+            // A module xtask keeps broken on purpose (the fuzzer's) does not compile.
+            if let Ok(file) = make(&wasm, secret) {
+                fs::write(path.with_extension("aot"), file).map_err(|e| e.to_string())?;
+            }
+        }
+    }
     Ok(())
 }
 

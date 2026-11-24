@@ -4700,17 +4700,22 @@ fn budget(save: bool) -> Result {
             dir_size(&root().join("target/qemu/rootfs/bin"))?,
         ),
         // M1: the system on the disk (everything in the system partition's tree), but what
-        // only tests use (not on release disks).
+        // only tests use (not on release disks; nor the modules compiled
+        // and signed with the development key).
         (
             "system_disk_bytes",
-            tree_size(&root().join("target/qemu/rootfs"))?.saturating_sub(
-                tree_size(
-                    &root()
-                        .join("target/qemu/rootfs")
-                        .join(wasi::GUEST_DIR.trim_start_matches('/')),
+            tree_size(&root().join("target/qemu/rootfs"))?
+                .saturating_sub(
+                    tree_size(
+                        &root()
+                            .join("target/qemu/rootfs")
+                            .join(wasi::GUEST_DIR.trim_start_matches('/')),
+                    )
+                    .unwrap_or(0),
                 )
-                .unwrap_or(0),
-            ),
+                .saturating_sub(aot_files_size(
+                    &root().join("target/qemu/rootfs/usr/share/wasm"),
+                )),
         ),
         ("rust_loc", rust_loc(&root())?),
         ("deps", deps(&root())?),
@@ -4770,6 +4775,23 @@ fn budget(save: bool) -> Result {
 
 /// Total size of the files in `dir`.
 /// Bytes of the files under `dir`, subdirectories included.
+/// The `.aot` files under `dir` (test disks only, ADR-42).
+fn aot_files_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => aot_files_size(&e.path()),
+            Ok(t) if t.is_file() && e.path().extension().is_some_and(|x| x == "aot") => {
+                e.metadata().map_or(0, |m| m.len())
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
 fn tree_size(dir: &Path) -> Result<u64> {
     let mut total = 0;
     for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -5478,6 +5500,22 @@ fn install_programs(tree: &Path) -> Result {
     }
     for f in ["web.toml", "counter.toml", "www/index.html"] {
         fs::copy(examples.join(f), shown.join(f)).map_err(|e| format!("{f}: {e}"))?;
+    }
+    // ADR-42: test disks carry each module compiled for /bin/aot, signed with the
+    // development key `/etc/aot-keys` names (release disks: neither).
+    if !reproducible() {
+        let key = aotc::dev_key()?;
+        aotc::sign_dir(&modules, &key)?;
+        aotc::sign_dir(&shown, &key)?;
+        fs::write(
+            tree.join("etc/aot-keys"),
+            format!(
+                "# Keys trusted to sign compiled WebAssembly modules (ADR-42), one per line.
+{}",
+                aotc::key_line(&key, "xtask development key")
+            ),
+        )
+        .map_err(|e| e.to_string())?;
     }
     // The module the fuzzer found: 638,280 imports claimed in 86 bytes.
     fs::copy(

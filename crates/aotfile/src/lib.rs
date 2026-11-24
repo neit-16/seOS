@@ -48,47 +48,106 @@ pub struct Checked<'a> {
     pub module: &'a [u8],
 }
 
-fn message(wasm_sha256: &[u8], len: u64, module: &[u8]) -> [u8; 80] {
+fn message(wasm_sha256: &[u8], len: u64, module_sha256: &[u8]) -> [u8; 80] {
     let mut m = [0u8; 80];
     m[..8].copy_from_slice(&MAGIC);
     m[8..40].copy_from_slice(wasm_sha256);
     m[40..48].copy_from_slice(&len.to_le_bytes());
-    m[48..].copy_from_slice(&Sha256::digest(module));
+    m[48..].copy_from_slice(module_sha256);
     m
+}
+
+/// The header page, checked but for the signature (which needs the module's bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub key: [u8; 32],
+    sig: [u8; 64],
+    pub wasm_sha256: [u8; 32],
+    /// The compiled module's length.
+    pub len: u64,
+}
+
+/// Checks the header page (the first `HEADER` bytes of `page`): magic, zero padding, a
+/// trusted key.
+pub fn header(page: &[u8], trusted: &[[u8; 32]]) -> Result<Header, Error> {
+    if page.len() < HEADER || page[..8] != MAGIC || page[USED..HEADER].iter().any(|&b| b != 0) {
+        return Err(Error::Format);
+    }
+    let key: [u8; 32] = page[KEY].try_into().unwrap();
+    if !trusted.contains(&key) {
+        return Err(Error::Untrusted);
+    }
+    Ok(Header {
+        key,
+        sig: page[SIG].try_into().unwrap(),
+        wasm_sha256: page[WASM].try_into().unwrap(),
+        len: u64::from_le_bytes(page[LEN].try_into().unwrap()),
+    })
+}
+
+/// The signature check, fed the bytes after the header page in pieces (`init` sees a sealed
+/// region one frame at a time): the module's bytes are hashed, any byte after them must be zero.
+pub struct Verifier {
+    header: Header,
+    sha: Sha256,
+    seen: u64,
+}
+
+impl Verifier {
+    pub fn new(header: Header) -> Self {
+        Verifier {
+            header,
+            sha: Sha256::new(),
+            seen: 0,
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let left = (self.header.len - self.seen).min(bytes.len() as u64) as usize;
+        self.sha.update(&bytes[..left]);
+        self.seen += left as u64;
+        if bytes[left..].iter().any(|&b| b != 0) {
+            return Err(Error::Trailing);
+        }
+        Ok(())
+    }
+
+    /// The header, if all of the module came and the signature matches.
+    pub fn finish(self) -> Result<Header, Error> {
+        if self.seen != self.header.len {
+            return Err(Error::Length);
+        }
+        let h = self.header;
+        let digest: [u8; 32] = self.sha.finalize().into();
+        VerifyingKey::from_bytes(&h.key)
+            .and_then(|k| {
+                k.verify_strict(
+                    &message(&h.wasm_sha256, h.len, &digest),
+                    &Signature::from_bytes(&h.sig),
+                )
+            })
+            .map_err(|_| Error::Signature)?;
+        Ok(h)
+    }
 }
 
 /// Checks `data`: a whole `.aot` file, possibly followed by bytes that must all be zero (the
 /// rest of the last page). Every byte of `data` is either signed or zero, so nothing unsigned
 /// can become executable with it.
 pub fn check<'a>(data: &'a [u8], trusted: &[[u8; 32]]) -> Result<Checked<'a>, Error> {
-    if data.len() < HEADER || data[..8] != MAGIC {
-        return Err(Error::Format);
-    }
-    if data[USED..HEADER].iter().any(|&b| b != 0) {
-        return Err(Error::Format);
-    }
-    let len = u64::from_le_bytes(data[LEN].try_into().unwrap());
-    let end = usize::try_from(len)
+    let h = header(data, trusted)?;
+    let end = usize::try_from(h.len)
         .ok()
         .and_then(|l| l.checked_add(HEADER))
         .filter(|&e| e <= data.len())
         .ok_or(Error::Length)?;
-    if data[end..].iter().any(|&b| b != 0) {
-        return Err(Error::Trailing);
-    }
-    let key: [u8; 32] = data[KEY].try_into().unwrap();
-    if !trusted.contains(&key) {
-        return Err(Error::Untrusted);
-    }
-    let module = &data[HEADER..end];
-    let sig = Signature::from_bytes(data[SIG].try_into().unwrap());
-    VerifyingKey::from_bytes(&key)
-        .and_then(|k| k.verify_strict(&message(&data[WASM], len, module), &sig))
-        .map_err(|_| Error::Signature)?;
+    let mut v = Verifier::new(h);
+    v.update(&data[HEADER..])?;
+    let h = v.finish()?;
     Ok(Checked {
-        key,
-        wasm_sha256: data[WASM].try_into().unwrap(),
-        module,
+        key: h.key,
+        wasm_sha256: h.wasm_sha256,
+        module: &data[HEADER..end],
     })
 }
 
@@ -100,7 +159,8 @@ pub fn sign(module: &[u8], wasm_sha256: &[u8; 32], secret: &[u8; 32]) -> [u8; HE
     let mut h = [0u8; HEADER];
     h[..8].copy_from_slice(&MAGIC);
     h[KEY].copy_from_slice(key.verifying_key().as_bytes());
-    h[SIG].copy_from_slice(&key.sign(&message(wasm_sha256, len, module)).to_bytes());
+    let digest: [u8; 32] = Sha256::digest(module).into();
+    h[SIG].copy_from_slice(&key.sign(&message(wasm_sha256, len, &digest)).to_bytes());
     h[WASM].copy_from_slice(wasm_sha256);
     h[LEN].copy_from_slice(&len.to_le_bytes());
     h
@@ -202,6 +262,22 @@ mod tests {
         let mut f = good.clone();
         f[LEN].copy_from_slice(&10u64.to_le_bytes());
         assert_eq!(check(&f, &trusted), Err(Error::Trailing));
+    }
+
+    #[test]
+    fn checks_in_pieces() {
+        let module = b"frame by frame".repeat(1000);
+        let f = file(&module, 3000);
+        let trusted = [public_key(&SECRET)];
+        let mut v = Verifier::new(header(&f, &trusted).unwrap());
+        for piece in f[HEADER..].chunks(4096) {
+            v.update(piece).unwrap();
+        }
+        assert_eq!(v.finish().unwrap().len, module.len() as u64);
+        // Stopped before the module's end.
+        let mut v = Verifier::new(header(&f, &trusted).unwrap());
+        v.update(&f[HEADER..HEADER + 100]).unwrap();
+        assert_eq!(v.finish(), Err(Error::Length));
     }
 
     #[test]

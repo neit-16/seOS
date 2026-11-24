@@ -1436,11 +1436,25 @@ fn send_image(fs: &mut Fs, path: &str, code: u64) {
     }
 }
 
-/// `/etc/services`, if there is one, goes to `init`'s service manager.
+/// `/etc/services`, if there is one, goes to `init`'s service manager; earlier
+/// (ADR-42): `/etc/aot-keys` goes to `init` too, the keys it trusts to sign compiled modules.
 fn send_services(fs: &mut Fs) {
-    let Ok((m, ino)) = fs.resolve(&ROOT, "/etc/services") else {
+    send_etc(fs, "/etc/services", abi::init::SERVICES);
+    send_etc(fs, "/etc/aot-keys", abi::init::AOT_KEYS);
+}
+
+fn send_etc(fs: &mut Fs, path: &str, op: u64) {
+    let Ok((m, ino)) = fs.resolve(&ROOT, path) else {
         return;
     };
+    // What init trusts must be root's alone: owned by root, writable by no one else.
+    match fs.vfs(m).and_then(|v| v.stat(ino)) {
+        Ok(st) if st.uid == 0 && st.perm & 0o022 == 0 => {}
+        _ => {
+            eprintln!("fs: {path} is not root's alone (owner root, mode 644 or less); not used");
+            return;
+        }
+    }
     // SAFETY: init maps SHM_INIT_SIZE bytes there for every process; fs is single-threaded.
     let shm =
         unsafe { core::slice::from_raw_parts_mut(abi::SHM_INIT as *mut u8, abi::SHM_INIT_SIZE) };
@@ -1448,11 +1462,8 @@ fn send_services(fs: &mut Fs) {
         return;
     };
     let init = libos::Handle::from_slot(abi::CAP_INIT);
-    if init
-        .call(Op::Control, abi::init::SERVICES, 0, n as u64)
-        .is_err()
-    {
-        eprintln!("fs: init refused /etc/services (see its log)");
+    if init.call(Op::Control, op, 0, n as u64).is_err() {
+        eprintln!("fs: init refused {path} (see its log)");
     }
 }
 

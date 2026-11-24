@@ -38,6 +38,11 @@ pub const fn exec_at(len: usize) -> usize {
 pub const SCRATCH: usize = 0x5a_0000_0000;
 pub const SCRATCH_MAX: usize = 16 << 20;
 
+/// ADR-42: a program's code region (`init::CODE`): read-write until
+/// `init::CODE_SEAL` finds a trusted signature on it, then read-only and executable for good.
+pub const CODE: usize = 0x5e_0000_0000;
+pub const CODE_MAX: usize = 64 << 20;
+
 /// Shared memory of a process's sessions, on the client side (ADR-9): `read`/`write` name an
 /// offset and length in these regions. All three share one 2 MiB page table.
 pub const SHM_INIT: usize = 0x20_0000_0000;
@@ -263,6 +268,16 @@ pub mod init {
     /// `offset` = new end of the caller's heap (on a 2 MiB boundary, past its first 2 MiB):
     /// the memory above it goes back to the pool (ADR-39).
     pub const SHRINK: u64 = 28;
+    /// ADR-42. `offset` = bytes (at most `CODE_MAX`; 0: none): fresh zeroed,
+    /// read-write memory at `CODE` in the caller, replacing its code region.
+    pub const CODE: u64 = 29;
+    /// The caller's code region holds an `.aot` file (`crates/aotfile`): `init` checks its
+    /// signature against the trusted keys and maps the region read-only and executable. Bad:
+    /// `NotPermitted` (key, signature) or `BadRequest` (format), and the region stays
+    /// read-write, never executable. Reply: the compiled module's length.
+    pub const CODE_SEAL: u64 = 30;
+    /// From `fs` only: `/etc/aot-keys` (`len` bytes) in its session page.
+    pub const AOT_KEYS: u64 = 31;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.

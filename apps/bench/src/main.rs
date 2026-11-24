@@ -266,6 +266,9 @@ fn pipebench() -> i64 {
 
 /// Security tests, run by an ordinary user (`bob` in the demo): every
 /// attempt below must be refused, or the process killed by `init`.
+/// A module compiled and signed for `/bin/aot` on test disks (ADR-42).
+const SIGNED: &str = "/usr/share/wasm/hello.aot";
+
 fn sectest(mode: Option<&str>) -> i64 {
     use libos::{Command, Error, Handle, fs};
     // Child modes: touch memory this process has no mapping for; init must kill it.
@@ -277,6 +280,31 @@ fn sectest(mode: Option<&str>) -> i64 {
         Some("nvme") => {
             // SAFETY: none; this is where fs maps the NVMe registers, not mapped here.
             return unsafe { core::ptr::read_volatile(abi::MMIO as *const u32) } as i64;
+        }
+        // ADR-42: run code in a code region that was never sealed (`ret`).
+        Some("code-exec") => {
+            let Ok(r) = libos::code_region(4096) else {
+                return 2;
+            };
+            r[..4].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+            // SAFETY: none; the page is not executable, so this must fault.
+            let f: extern "C" fn() = unsafe { core::mem::transmute(r.as_ptr()) };
+            f();
+            return 0;
+        }
+        // Write into signed code once init has sealed it.
+        Some("code-write") => {
+            let aot = fs::read(SIGNED).unwrap_or_default();
+            let Ok(r) = libos::code_region(aot.len()) else {
+                return 2;
+            };
+            r.copy_from_slice(&aot);
+            if libos::seal_code().is_err() {
+                return 3;
+            }
+            // SAFETY: none; the region is read-only now, so this must fault.
+            unsafe { core::ptr::write_volatile(abi::CODE as *mut u8, 0) };
+            return 0;
         }
         _ => {}
     }
@@ -290,93 +318,149 @@ fn sectest(mode: Option<&str>) -> i64 {
             failed += 1;
         }
     };
-    let me = libos::ids();
-    check(
-        "act as root (this test must run as an ordinary user)",
-        me.uid != 0,
-    );
-    check(
-        "power the machine off",
-        libos::sys::shutdown() == Error::NotPermitted,
-    );
-    check(
-        "listen on port 80",
-        libos::net::TcpListener::bind(80).err() == Some(Error::NotPermitted),
-    );
-    check(
-        "change the screen size",
-        libos::gfx::set_mode(800, 600) == Err(Error::NotPermitted),
-    );
-    check(
-        "take the desktop (only the session login started may)",
-        libos::gfx::desktop("bob", &[]) == Err(Error::NotPermitted),
-    );
-    check(
-        "restart a system service",
-        libos::sys::restart_service(2) == Err(Error::NotPermitted),
-    );
-    let denied = |r: libos::Result<()>| r == Err(Error::NotPermitted);
-    check(
-        "read another user's private file",
-        denied(fs::read("/home/alice/secret.txt").map(drop)),
-    );
-    check("read /etc/users", denied(fs::read("/etc/users").map(drop)));
-    check(
-        "write a system program",
-        denied(fs::File::create("/bin/core").map(drop)),
-    );
-    check(
-        "chmod another user's file",
-        denied(fs::chmod("/home/alice/secret.txt", 0o666)),
-    );
-    check("chown a file", denied(fs::chown("/home/bob", 0, 0)));
-    // Forged requests: handle numbers of other clients' files. The badge says who we are, so
-    // fs only looks in our own table.
-    let fsh = Handle::from_slot(abi::CAP_FS);
-    let forged = (1..=256u64).all(|h| fsh.call(ipc::Op::Read, h, 0, 16) == Err(Error::BadHandle));
-    check("use other clients' handle numbers", forged);
-    let guessed =
-        (1..64u64).all(|t| fsh.control(abi::fs::REDEEM, t * 0x9e37_79b9) == Err(Error::NotFound));
-    check("redeem guessed handle tokens", guessed);
-    // Process control: another user's processes and root's identity.
-    let mut procs = [abi::ProcInfo::default(); 64];
-    let n = libos::sys::ps(&mut procs).unwrap_or(0);
-    let root_programs: alloc::vec::Vec<u64> = procs[..n]
-        .iter()
-        .filter(|p| p.uid == 0 && p.state != abi::state::SERVER)
-        .map(|p| p.pid)
-        .collect();
-    check(
-        "kill a root program (login)",
-        !root_programs.is_empty()
-            && root_programs
-                .iter()
-                .all(|&pid| libos::sys::kill(pid).is_err()),
-    );
-    check("kill a system server", libos::sys::kill(1).is_err());
-    check(
-        "start a program as root",
-        Command::new("whoami").user(0, 0).spawn() == Err(Error::NotPermitted),
-    );
-    // Memory: device registers and data pages (W^X).
-    for (what, args) in [
-        ("read the UART's registers", &["uart"][..]),
-        ("read the disk's registers", &["nvme"][..]),
-    ] {
-        let killed = Command::new("sectest")
-            .args(args)
+    // `sectest code`: the compiled-code checks alone (any user; the others need a non-root one).
+    if mode != Some("code") {
+        let me = libos::ids();
+        check(
+            "act as root (this test must run as an ordinary user)",
+            me.uid != 0,
+        );
+        check(
+            "power the machine off",
+            libos::sys::shutdown() == Error::NotPermitted,
+        );
+        check(
+            "listen on port 80",
+            libos::net::TcpListener::bind(80).err() == Some(Error::NotPermitted),
+        );
+        check(
+            "change the screen size",
+            libos::gfx::set_mode(800, 600) == Err(Error::NotPermitted),
+        );
+        check(
+            "take the desktop (only the session login started may)",
+            libos::gfx::desktop("bob", &[]) == Err(Error::NotPermitted),
+        );
+        check(
+            "restart a system service",
+            libos::sys::restart_service(2) == Err(Error::NotPermitted),
+        );
+        let denied = |r: libos::Result<()>| r == Err(Error::NotPermitted);
+        check(
+            "read another user's private file",
+            denied(fs::read("/home/alice/secret.txt").map(drop)),
+        );
+        check("read /etc/users", denied(fs::read("/etc/users").map(drop)));
+        check(
+            "write a system program",
+            denied(fs::File::create("/bin/core").map(drop)),
+        );
+        check(
+            "chmod another user's file",
+            denied(fs::chmod("/home/alice/secret.txt", 0o666)),
+        );
+        check("chown a file", denied(fs::chown("/home/bob", 0, 0)));
+        // Forged requests: handle numbers of other clients' files. The badge says who we are, so
+        // fs only looks in our own table.
+        let fsh = Handle::from_slot(abi::CAP_FS);
+        let forged =
+            (1..=256u64).all(|h| fsh.call(ipc::Op::Read, h, 0, 16) == Err(Error::BadHandle));
+        check("use other clients' handle numbers", forged);
+        let guessed = (1..64u64)
+            .all(|t| fsh.control(abi::fs::REDEEM, t * 0x9e37_79b9) == Err(Error::NotFound));
+        check("redeem guessed handle tokens", guessed);
+        // Process control: another user's processes and root's identity.
+        let mut procs = [abi::ProcInfo::default(); 64];
+        let n = libos::sys::ps(&mut procs).unwrap_or(0);
+        let root_programs: alloc::vec::Vec<u64> = procs[..n]
+            .iter()
+            .filter(|p| p.uid == 0 && p.state != abi::state::SERVER)
+            .map(|p| p.pid)
+            .collect();
+        check(
+            "kill a root program (login)",
+            !root_programs.is_empty()
+                && root_programs
+                    .iter()
+                    .all(|&pid| libos::sys::kill(pid).is_err()),
+        );
+        check("kill a system server", libos::sys::kill(1).is_err());
+        check(
+            "start a program as root",
+            Command::new("whoami").user(0, 0).spawn() == Err(Error::NotPermitted),
+        );
+        // Memory: device registers and data pages (W^X).
+        for (what, args) in [
+            ("read the UART's registers", &["uart"][..]),
+            ("read the disk's registers", &["nvme"][..]),
+        ] {
+            let killed = Command::new("sectest")
+                .args(args)
+                .focus(false)
+                .spawn()
+                .and_then(libos::wait)
+                == Ok(abi::init::KILLED);
+            check(what, killed);
+        }
+        let killed = Command::new("wx")
             .focus(false)
             .spawn()
             .and_then(libos::wait)
             == Ok(abi::init::KILLED);
-        check(what, killed);
+        check("execute a data page", killed);
     }
-    let killed = Command::new("wx")
-        .focus(false)
-        .spawn()
-        .and_then(libos::wait)
-        == Ok(abi::init::KILLED);
-    check("execute a data page", killed);
+    // ADR-42: compiled modules. Only signed bytes may become executable.
+    match fs::read(SIGNED) {
+        Ok(aot) => {
+            let seal = |bytes: &[u8]| -> libos::Result<usize> {
+                let r = libos::code_region(bytes.len())?;
+                r.copy_from_slice(bytes);
+                libos::seal_code()
+            };
+            let changed = |at: usize, xor: u8| {
+                let mut f = aot.clone();
+                f[at] ^= xor;
+                f
+            };
+            // 40..104: the signature; past 4096: the compiled module.
+            check(
+                "seal compiled code with a forged signature",
+                seal(&changed(60, 0xff)) == Err(Error::NotPermitted),
+            );
+            check(
+                "seal compiled code changed after signing",
+                seal(&changed(4096 + 100, 1)) == Err(Error::NotPermitted),
+            );
+            let mut extra = aot.clone();
+            extra.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+            check(
+                "seal unsigned code after signed code",
+                seal(&extra) == Err(Error::BadRequest),
+            );
+            for (what, mode) in [
+                ("write signed code once sealed", "code-write"),
+                ("execute code it has not sealed", "code-exec"),
+            ] {
+                let killed = Command::new("sectest")
+                    .args(&[mode])
+                    .focus(false)
+                    .spawn()
+                    .and_then(libos::wait)
+                    == Ok(abi::init::KILLED);
+                check(what, killed);
+            }
+            // The real file must still seal, or the refusals above prove nothing.
+            let sealed = seal(&aot).is_ok();
+            println!(
+                "sectest: seal signed code: {}",
+                if sealed { "ok" } else { "FAILED" }
+            );
+            if !sealed {
+                failed += 1;
+            }
+        }
+        Err(_) => println!("sectest: no {SIGNED}: compiled-code checks skipped"),
+    }
     if failed == 0 {
         println!("SECURITY TESTS: PASS");
         0

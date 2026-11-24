@@ -280,6 +280,22 @@ impl Drop for Scratch {
     }
 }
 
+/// ADR-42: fresh zeroed, read-write memory at `abi::CODE` (`len` bytes, rounded
+/// up to pages), replacing this program's code region. Fill it with an `.aot` file, then
+/// `seal_code`.
+pub fn code_region(len: usize) -> Result<&'static mut [u8]> {
+    init().control(abi::init::CODE, len as u64)?;
+    // SAFETY: init mapped `len` bytes there for this program, until the next `code_region`.
+    Ok(unsafe { core::slice::from_raw_parts_mut(abi::CODE as *mut u8, len) })
+}
+
+/// Asks `init` to check the code region's signature and make it read-only and executable for
+/// good. Returns the compiled module's length (it starts at `abi::CODE + aotfile::HEADER`).
+/// After this, the region must not be written (doing so is a fault).
+pub fn seal_code() -> Result<usize> {
+    init().control(abi::init::CODE_SEAL, 0).map(|n| n as usize)
+}
+
 /// Defines the program's entry point: `libos::entry!(main);` with `fn main(args: libos::Args) -> i64`.
 #[macro_export]
 macro_rules! entry {
