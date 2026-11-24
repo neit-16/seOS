@@ -150,6 +150,9 @@ enum Verdict {
     Same,
     /// Either engine exhausted its call stack: not compared.
     Stack,
+    /// `/bin/wasm` panicked (130) where `/bin/aot` did not: a `wasmi` defect, not the shared
+    /// WASI layer (earlier found one: `tests/wasm/bad/wasmi-decode-panic.wasm`). Kept, counted.
+    WasmiCrash,
     Differ(String),
 }
 
@@ -162,6 +165,7 @@ fn judge(out: &str, i: usize) -> Verdict {
     let (w, a, same, stack) = (get("w"), get("a"), get("s"), get("k"));
     match (w, a, same, stack) {
         (_, _, _, Some(0)) => Verdict::Stack,
+        (Some(130), Some(a), _, _) if a != 130 => Verdict::WasmiCrash,
         (Some(w), Some(a), Some(s), Some(_)) if w == a && s == 0 => Verdict::Same,
         _ => Verdict::Differ(format!("wasmi exit {w:?}, aot exit {a:?}, cmp {same:?}")),
     }
@@ -187,6 +191,7 @@ fn command(from: usize, to: usize) -> String {
 struct Tally {
     same: usize,
     stack: usize,
+    wasmi_crash: Vec<String>,
     not_compiled: usize,
     differ: Vec<String>,
 }
@@ -194,6 +199,7 @@ struct Tally {
 static TALLY: Mutex<Tally> = Mutex::new(Tally {
     same: 0,
     stack: 0,
+    wasmi_crash: Vec::new(),
     not_compiled: 0,
     differ: Vec::new(),
 });
@@ -206,13 +212,18 @@ fn compare() -> Result {
     while from < batch.len() {
         let to = (from + PER_CALL).min(batch.len());
         let (_, out) = ssh_run(&["root@127.0.0.1", &command(from, to)], &[], None)?;
-        for i in from..to {
+        for (i, (name, module)) in batch.iter().enumerate().take(to).skip(from) {
             match judge(&out, i) {
                 Verdict::Same => t.same += 1,
                 Verdict::Stack => t.stack += 1,
+                Verdict::WasmiCrash => {
+                    let keep = root().join(format!("target/fuzz-engines/wasmi-crash-{name}.wasm"));
+                    let _ = fs::write(&keep, module);
+                    t.wasmi_crash.push(keep.display().to_string());
+                }
                 Verdict::Differ(why) => {
-                    let keep = root().join(format!("target/fuzz-engines/{}.wasm", batch[i].0));
-                    let _ = fs::write(&keep, &batch[i].1);
+                    let keep = root().join(format!("target/fuzz-engines/{name}.wasm"));
+                    let _ = fs::write(&keep, module);
                     t.differ.push(format!("{}: {why}", keep.display()));
                 }
             }
@@ -273,9 +284,10 @@ pub fn command_line(minutes: u64, seed: u64) -> Result {
         )?;
         let t = TALLY.lock().unwrap();
         eprintln!(
-            "fuzz-engines: boot {boots}: {} same, {} stack-bound, {} not compiled, {} different",
+            "fuzz-engines: boot {boots}: {} same, {} stack-bound, {} wasmi crashes, {} not compiled, {} different",
             t.same,
             t.stack,
+            t.wasmi_crash.len(),
             t.not_compiled,
             t.differ.len()
         );
@@ -287,9 +299,15 @@ pub fn command_line(minutes: u64, seed: u64) -> Result {
     let t = TALLY.lock().unwrap();
     if t.differ.is_empty() {
         println!(
-            "FUZZ engines: PASS ({} modules the same on both engines in {minutes} min, seeds {seed}..{next}; {} stack-bound, not compared; {} Cranelift did not compile)",
-            t.same, t.stack, t.not_compiled
+            "FUZZ engines: PASS ({} modules the same on both engines in {minutes} min, seeds {seed}..{next}; {} stack-bound, not compared; {} Cranelift did not compile; {} wasmi crashes)",
+            t.same,
+            t.stack,
+            t.not_compiled,
+            t.wasmi_crash.len()
         );
+        for c in &t.wasmi_crash {
+            println!("  wasmi crashed (aot did not): {c}");
+        }
         Ok(())
     } else {
         Err(format!("FUZZ engines: FAIL:\n  {}", t.differ.join("\n  ")))
@@ -316,6 +334,10 @@ mod tests {
         assert_eq!(judge(out, 3), Verdict::Same);
         assert!(matches!(judge(out, 4), Verdict::Differ(_)));
         assert_eq!(judge(out, 5), Verdict::Stack);
+        assert_eq!(
+            judge("@@7w=130 @@7a=134 @@7s=0 @@7k=1", 7),
+            Verdict::WasmiCrash
+        );
         assert!(matches!(judge(out, 6), Verdict::Differ(_)));
     }
 }

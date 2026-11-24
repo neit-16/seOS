@@ -468,3 +468,37 @@ fn rename_over_existing() {
     let image = fs.blocks_mut().0.clone();
     fsck(&tmp, &image);
 }
+
+/// block searches start after the last block taken. Filling the disk, freeing a
+/// file in the middle and writing again must find those blocks (the search wraps), and leave
+/// bitmaps `e2fsck` agrees with.
+#[test]
+fn allocator_wraps_and_reuses() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let mut fs = Ext2::mount(Image(fresh_image(&tmp, 8))).unwrap();
+    let now = 1_700_000_000;
+    let chunk = pattern(256 << 10, 7);
+    let mut files = Vec::new();
+    'fill: for i in 0.. {
+        let f = fs.create(ROOT, &format!("f{i}"), ME, now).unwrap();
+        files.push(f);
+        if fs.write(f, 0, &chunk, now).is_err() {
+            break 'fill;
+        }
+    }
+    assert!(files.len() > 10, "{} files", files.len());
+    let middle = files.len() / 2;
+    fs.unlink(ROOT, &format!("f{middle}"), now).unwrap();
+    let again = fs.create(ROOT, "again", ME, now).unwrap();
+    assert_eq!(fs.write(again, 0, &chunk, now).unwrap(), chunk.len());
+    let mut back = vec![0u8; chunk.len()];
+    assert_eq!(fs.read(again, 0, &mut back).unwrap(), chunk.len());
+    assert!(back == chunk);
+    fs.sync().unwrap();
+    let image = fs.blocks_mut().0.clone();
+    fsck(&tmp, &image);
+}

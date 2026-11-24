@@ -3796,7 +3796,8 @@ fn demo_steps<'a>(
         Step::Expect("> "),
         Step::Send("cat /home/hello.txt | grep chao | wc -l\r"),
         Step::Expect("\n1"),
-        Step::Send("ls /bin | sort > /home/apps.txt && head -n 3 /home/apps.txt\r"),
+        // /bin/aot sorts first, so `cat` comes fourth (aot, bench, capture, cat).
+        Step::Send("ls /bin | sort > /home/apps.txt && head -n 5 /home/apps.txt\r"),
         Step::Expect("cat"),
         Step::Send("wc -l < /home/hello.txt\r"),
         Step::Expect("\n2"),
@@ -4481,6 +4482,8 @@ fn demo_edge() -> Result {
             .map_err(|e| e.to_string())?;
     }
     HEADLESS.store(true, Ordering::Relaxed);
+    // the demo runs on both engines (about 3 minutes).
+    SESSION_SECS.store(400, Ordering::Relaxed);
     let out = build(Platform::Qemu, true, true).and_then(|loader| {
         disk_image(&qemu_disk(), None)?;
         boot(

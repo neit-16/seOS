@@ -125,7 +125,7 @@ fn load(path: &str) -> Result<&'static [u8], String> {
     };
     let mut file = libos::fs::File::open(&aot).map_err(fail)?;
     let len = file.metadata().map_err(fail)?.size as usize;
-    if len < aotfile::HEADER || len > abi::CODE_MAX {
+    if !(aotfile::HEADER..=abi::CODE_MAX).contains(&len) {
         return Err(alloc::format!("{aot}: not a compiled module"));
     }
     let region = libos::code_region(len).map_err(|e| alloc::format!("{aot}: {e:?}"))?;

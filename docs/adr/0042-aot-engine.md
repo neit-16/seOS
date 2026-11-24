@@ -60,7 +60,7 @@ Three properties must survive the second engine:
   - The `.aot` file must come from that `.wasm`: its SHA-256 is in the signed header.
   - A missing, unsigned or foreign `.aot` is an error that says so. It never falls back to `wasmi`, which would hide it.
 - `run app.aot` also works; the rights still come from `app.toml` and the command line.
-- `/bin/wasm` starts `/bin/aot` as a child **tied** to it (`SpawnHeader::tied`, new): `init` ends a tied child when its parent ends. So `kill run`, or `svcd` restarting a daemon, ends the module too. (seOS has no `exec`; the handing-over process waits, at the cost of its memory.)
+- `/bin/wasm` starts `/bin/aot` as a child **tied** to it (`SpawnHeader::tied`, new): `init` ends a tied child when its parent ends. So `kill run`, or `svcd` restarting a daemon, ends the module too. A tied child takes the console only from a parent that has it (`run ... &` leaves it to the shell). (seOS has no `exec`; the handing-over process waits, at the cost of its memory.)
 
 ## Consequences
 

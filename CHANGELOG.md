@@ -1,5 +1,17 @@
 # Changelog
 
+## a second engine, for signed modules compiled ahead of time
+
+- `run --engine aot app.wasm`, `engine = "aot"` in a manifest, or `run app.aot`: the module runs compiled ahead of time on Wasmtime 51 (`/bin/aot`, ADR-42), about 6 times faster than on `wasmi` for computation. `wasmi` stays the default. Both engines share one WASI layer (calls, rights, limits, exit codes).
+- `cargo xtask aot app.wasm` compiles and signs (Ed25519) a module on the build machine. `init` checks the signature against `/etc/aot-keys` (root's) before it maps a byte executable, and that memory can never be written again (new `init::CODE` and `CODE_SEAL`). Unsigned, changed, padded or foreign files are refused, never run on `wasmi` instead.
+- A process can be started tied to its parent (`Command::tied`): `init` ends it when the parent ends, so `kill run` ends a module on `/bin/aot` too.
+- `cargo xtask fuzz-engines`: random valid modules (`wasm-smith`) on both engines, outputs compared on the device. New command `cmp`.
+- `test`, `wasi-test` and `demo-edge` run the WebAssembly checks on both engines; `wasi-testsuite` passes 81/81 on each. `sectest` checks forged and changed code, unsigned bytes, writing sealed code and running unsealed code.
+- `bench`: `aot_cpu_ratio_*` (budget: at most 2.5 times native code). `budget`: `aot_bytes` (1 MB). Test disks are 320 MiB.
+- Fixed (found by the engine fuzzing): a module whose start function called `proc_exit` ended with 1 and an empty message instead of its own code.
+- Fixed: ext2 looked for a free block from the start of the bitmap, one bit at a time, for every block: writing slowed as the disk filled (35 % on the test disk). It now starts after the last block taken and skips full bytes.
+- Fixed: `run --engine aot ... &` took the console from the shell.
+
 ## CPU benchmarks, and a Wasmtime spike
 
 - CPU benchmarks (`crates/cpubench`): SHA-256 over 64 MiB, JSON, LZ compression, and CoreMark's workloads ported to Rust. The same source builds the native command `cpubench` and the module `cpu.wasm`. `cargo xtask bench` runs both, checks that the checksums match, and records `cpu_<kernel>_<engine>_us` and `wasm_cpu_ratio_<kernel>_pct`. `wasmi` is 7 to 14 times slower than native code (9.6 times on average).

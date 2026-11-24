@@ -2695,7 +2695,9 @@ impl Processes {
                             None,
                             prio,
                             Some(index),
-                            h.focus != 0,
+                            // a tied child (`/bin/aot` for `run`) takes the console only
+                            // from a parent that has it: `run ... &` must leave it to the shell.
+                            h.focus != 0 && (h.tied == 0 || self.foreground.contains(&Some(index))),
                             ids,
                             PROCESS_LIMIT,
                             (h.tty != u32::MAX).then_some(h.tty.min(255) as u8),
