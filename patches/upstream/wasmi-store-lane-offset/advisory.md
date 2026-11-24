@@ -1,35 +1,44 @@
-# Draft: private vulnerability report to Wasmi
+# Draft: private report to Wasmi (GitHub advisory form)
 
-Channel: https://github.com/wasmi-labs/wasmi/security/advisories/new (SECURITY.md). Post it yourself, under your name: Wasmi's AGENTS.md says agents never open issues or reports. Edit and shorten as you see fit, and check the impact yourself before sending.
+Post it yourself: https://github.com/wasmi-labs/wasmi/security/advisories/new. Tick "I used AI assistance".
 
----
+**Title**
+store8_lane/store16_lane decoded wrong without the memory64 feature
 
-**Title:** Valid Wasm makes `v128.store8_lane`/`store16_lane` misdecode and hit `unreachable_unchecked` without the `memory64` feature
+**Summary**
+When wasmi is built with `simd` but without `memory64`, some `v128.store8_lane` and `v128.store16_lane` instructions seem to be decoded wrong. In debug builds this panics; in release builds I got wrong results and sometimes a crash. Default builds have `memory64` and look fine.
 
-**Affected:** `wasmi`/`wasmi_ir` 2.0.0-beta.4 (the first version whose encoder writes `Offset`; beta.3 encoded and decoded `u64`) to 2.0.2, and `main` at 05d2de3, built with `simd` and **without** `memory64`. The default features include `memory64`, so default builds are not affected.
-
-**Symptom.** Valid modules (they pass `wasm-tools validate`) that run `v128.store8_lane` or `v128.store16_lane` with the vector in a slot (a local or a parameter, not a constant) and either:
-- an offset of 65,536 or more on memory 0, or
-- any offset on another memory (multi-memory).
-
-Results:
-- **Debug builds:** `panicked at crates/wasmi/src/engine/executor/handler/state.rs:455`: "internal error: entered unreachable code: failed to decode `OpCode` or op-handler: encountered invalid bit pattern".
-- **Release builds:** undefined behaviour (`unreachable_unchecked`). Observed on macOS aarch64:
-  - an in-bounds store traps with `MemoryOutOfBounds` and leaves memory unchanged;
-  - the multi-memory case exits without returning a result;
-  - four fuzzer-generated modules end with SIGSEGV (exit 139).
-
-**Cause.** Without `memory64`, `Offset` is 4 bytes (`OffsetRepr = u32`), and the encoder writes the `offset` field of `V128StoreLane{8,16}_{Rs,Ss}` as `Offset`. The decoder's `StoreLaneOp` declares `offset: u64` and reads 8 bytes, so every later field and the next instruction are read 4 bytes off:
+**Details**
+I think the decoder reads the `offset` of these instructions as a `u64`, while the encoder writes it as `Offset`, which is a `u32` without `memory64`:
 https://github.com/wasmi-labs/wasmi/blob/05d2de3057c323a3f807ef23eb19e0c2ab58d2a8/crates/ir/src/decode/op.rs#L270-L276
 
-`StoreOp` (L216-L221) and `StoreLaneOpMem0Offset16` declare the right types, which is why other stores and offsets under 65,536 on memory 0 work.
+It happens when the vector comes from a local and the offset is 65536 or more, or the store goes to a memory other than 0. Changing the field to `pub offset: Offset` fixed it for me. I have a small patch with a test if that helps.
 
-CI tests only default features and `--all-features`, both with `memory64`, so this configuration is built but never tested.
+**Proof of concept**
+wasmi 2.0.2 with `default-features = false, features = ["std", "validate", "simd"]`:
 
-**Reproduction** (attached `store8-lane-offset-65536.wat`): a 2-page memory, `i32.const 0`, a local vector, `v128.store8_lane offset=65536 3`. Byte 65,536 must become `0x11`. `store8-lane-memory1.wat` is the multi-memory case. `runner.rs` runs them with `wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd"] }`.
+```wat
+(module
+  (memory (export "memory") 2)
+  (func (export "_start") (local v128)
+    (local.set 0 (v128.const i32x4 0x11223344 0x55667788 0x99aabbcc 0xddeeff00))
+    i32.const 0
+    local.get 0
+    v128.store8_lane offset=65536 3))
+```
 
-**Fix.** `offset: Offset` in `StoreLaneOp`. The executor already turns `Offset` into `u64` (`GetValue<u64> for Offset`), as it does for `StoreOp`. I have a patch with a round-trip regression test in `wasmi_ir`, which fails without the fix (`OutOfBytes`). I can send it as a PR in the advisory's private fork.
+After `_start`, memory[65536] should be 0x11.
+- Debug: panic, "failed to decode `OpCode` ... invalid bit pattern".
+- Release: a MemoryOutOfBounds trap, and memory is not written.
 
-**Found by:** differential fuzzing of Wasmi against Wasmtime (wasm-smith modules) in seOS, an open-source OS that runs Wasmi with `simd` and without `memory64`.
+Some fuzzer modules (attached) crash with SIGSEGV in release. With `memory64` on, all of them work as in Wasmtime.
 
-**LLM use:** an AI coding agent (Claude) found, minimised and analysed this, and drafted this report and the patch. I checked the results and the patch.
+**Impact**
+Builds of wasmi 2.0.0-beta.4 to 2.0.2 with `simd` and without `memory64`. A module can crash the host or get wrong results. I am not sure whether it can do more.
+
+**Affected products**
+- Rust, `wasmi`: >= 2.0.0-beta.4, <= 2.0.2
+- Rust, `wasmi_ir`: >= 2.0.0-beta.4, <= 2.0.2
+- Patched versions: none yet
+
+**Severity:** leave it to the maintainers. **CWE:** CWE-843 (optional).
