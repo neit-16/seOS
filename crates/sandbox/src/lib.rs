@@ -114,6 +114,26 @@ pub struct Grants {
     /// Millions of instructions a module may run without input or output (its CPU
     /// limit); 0: no limit.
     pub fuel_millions: Option<u64>,
+    /// ADR-42: the engine it runs on (`None`: `wasmi`, the default).
+    pub engine: Option<Engine>,
+}
+
+/// A WebAssembly engine (ADR-42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// `/bin/wasm`: the `wasmi` interpreter.
+    Wasmi,
+    /// `/bin/aot`: Wasmtime, running the module's signed `.aot` file.
+    Aot,
+}
+
+/// `wasmi` or `aot` (`run --engine`, `engine =` in a manifest).
+pub fn engine(name: &str) -> Result<Engine, String> {
+    match name {
+        "wasmi" => Ok(Engine::Wasmi),
+        "aot" => Ok(Engine::Aot),
+        _ => Err(alloc::format!("{name}: the engine is \"wasmi\" or \"aot\"")),
+    }
 }
 
 /// One network permission; `None` is `*` (any).
@@ -194,7 +214,7 @@ pub fn dir_grant(spec: &str) -> Result<(String, String), String> {
 
 /// Reads a manifest: `key = value` lines, `#` comments. Keys: `dirs` (a list of `host[:guest]`),
 /// `env` (a list of `NAME` or `NAME=value`), `memory_mib` (a number), `net` (a list of
-/// `net_rule`s), `fuel_millions` (a number). A TOML subset: strings in
+/// `net_rule`s), `fuel_millions` (a number), `engine` (`"wasmi"` or `"aot"`). A TOML subset: strings in
 /// double quotes, lists on one line.
 pub fn manifest(text: &str) -> Result<Grants, String> {
     let mut g = Grants::default();
@@ -253,6 +273,17 @@ pub fn manifest(text: &str) -> Result<Grants, String> {
                     .map_err(|_| err("fuel_millions is a number (0: no limit)"))?;
                 g.fuel_millions = Some(n);
             }
+            "engine" => {
+                let name = value
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(|| err("engine is a string: \"wasmi\" or \"aot\""))?;
+                g.engine = Some(engine(name).map_err(|e| err(&e))?);
+            }
             "net" => {
                 for r in list(value).ok_or_else(|| err("net is a list of strings"))? {
                     g.net.push(net_rule(&r).map_err(|e| err(&e))?);
@@ -260,7 +291,7 @@ pub fn manifest(text: &str) -> Result<Grants, String> {
             }
             _ => {
                 return Err(err(
-                    "unknown key (dirs, env, memory_mib, net, fuel_millions)",
+                    "unknown key (dirs, env, memory_mib, net, fuel_millions, engine)",
                 ));
             }
         }
@@ -507,6 +538,22 @@ mod tests {
                 Err(Follow::Io(())) => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn manifest_engines() {
+        assert_eq!(
+            manifest("engine = \"aot\"  # fast").unwrap().engine,
+            Some(Engine::Aot)
+        );
+        assert_eq!(
+            manifest("engine = \"wasmi\"").unwrap().engine,
+            Some(Engine::Wasmi)
+        );
+        assert_eq!(manifest("dirs = []").unwrap().engine, None);
+        assert!(manifest("engine = aot").is_err());
+        assert!(manifest("engine = \"jit\"").is_err());
+        assert!(engine("cranelift").is_err());
     }
 
     #[test]

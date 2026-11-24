@@ -30,7 +30,6 @@ fn disk_sectors() -> u64 {
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-mod aot;
 mod aotc;
 mod wasi;
 
@@ -303,10 +302,8 @@ fn main() {
             None => Err("usage: cargo xtask wasi-vendor <wasi-testsuite clone, branch prod/testsuite-base>".into()),
         },
         Some("wasi-test") => wasi::quick(),
-        // the Wasmtime spike, against native code and wasmi.
         // ADR-42: a module compiled for /bin/aot and signed.
         Some("aot") => aotc::command(&args),
-        Some("aot-spike") => aot::spike(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(5)),
         Some("clean") => fs::remove_dir_all(root().join("target")).map_err(|e| e.to_string()),
         _ => Err("usage: cargo xtask <setup|build|run|test [--verbose]|check|budget [--save]|bench [runs] [--save]|image|disk|vbox-create|vbox-test|m1|clean> [--platform qemu|vbox] [--release] [--headless] [--disk-mib N]".into()),
     });
@@ -5441,10 +5438,8 @@ fn install_programs(tree: &Path) -> Result {
     copy("httpd", "bin/httpd")?;
     copy("sshd", "bin/sshd")?;
     copy("wasm", "bin/wasm")?;
-    // the Wasmtime spike's program, only while `aot-spike` runs.
-    if let Some(elf) = aot::ELF.get() {
-        fs::copy(elf, tree.join("bin/aot")).map_err(|e| format!("{}: {e}", elf.display()))?;
-    }
+    // ADR-42: signed modules compiled ahead of time, on Wasmtime.
+    copy("aot", "bin/aot")?;
     // test modules for `run` (tests/wasm, Rust for wasm32-wasip1) in /usr/share/wasm.
     sh(cargo()
         .args([

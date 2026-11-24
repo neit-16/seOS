@@ -1,0 +1,237 @@
+//! `/bin/aot` (ADR-42): runs a WebAssembly module compiled ahead of time on the host
+//! and signed (`cargo xtask aot`), with Wasmtime. `run --engine aot app.wasm`, `engine = "aot"`
+//! in `app.toml` and `run app.aot` come here (through `/bin/wasm`); `aot ...` works as well.
+//!
+//! - The module's `.aot` file (`app.aot` beside `app.wasm`) goes into this program's code
+//!   region; `init` checks its signature and maps it read-only and executable (`CODE_SEAL`), and
+//!   Wasmtime uses it there. Unsigned, changed or foreign files are refused, never run on
+//!   `wasmi` instead. When a `.wasm` is named, the `.aot` must have been compiled from it.
+//! - WASI, rights and limits are `/bin/wasm`'s own code (`wasi.rs`, `files.rs`); `engine` below
+//!   names Wasmtime's types for it.
+//! - The module runs on a 2 MiB stack in this program's scratch memory, with nothing mapped
+//!   below it: wasm frames are on the native stack, and a program's own stack is 64 KiB.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "../files.rs"]
+mod files;
+#[path = "../wasi.rs"]
+mod wasi;
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::ptr::NonNull;
+
+use wasmtime::{Config, CustomCodeMemory, Engine, ExternType, Linker, Module, Store, Val, ValType};
+
+use wasi::{ENOSYS, OFFERED, WASI, Wasi, define_wasi};
+
+libos::entry!(main);
+
+/// Wasmtime's types, as `wasi.rs` and `files.rs` use them.
+mod engine {
+    pub use wasmtime::{Caller, Linker, Memory, StoreLimits, StoreLimitsBuilder};
+    pub type LinkError = wasmtime::Error;
+    pub type Error = wasmtime::Error;
+
+    /// `proc_exit`'s code, carried out of the module as an error.
+    #[derive(Debug)]
+    pub struct Exit(pub i32);
+
+    impl core::fmt::Display for Exit {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "exit {}", self.0)
+        }
+    }
+
+    impl core::error::Error for Exit {}
+
+    pub fn exit(code: i32) -> Error {
+        wasmtime::Error::new(Exit(code))
+    }
+
+    /// The memory `run` kept (Wasmtime's `Caller::get_export` needs `&mut`).
+    pub fn memory(caller: &Caller<'_, crate::Wasi>) -> Option<Memory> {
+        caller.data().memory
+    }
+}
+
+fn main(args: libos::Args) -> i64 {
+    wasi::main(args, sandbox::Engine::Aot, run)
+}
+
+/// Wasmtime's settings: those `xtask` compiled with (xtask/src/aotc.rs, `config`), or it
+/// refuses the module.
+fn config() -> Config {
+    let mut c = Config::new();
+    c.signals_based_traps(false)
+        .memory_reservation(0)
+        .memory_guard_size(0)
+        .memory_init_cow(false)
+        .consume_fuel(true)
+        .with_custom_code_memory(Some(Arc::new(Sealed)));
+    c
+}
+
+/// The code is executable already: `init` sealed it.
+struct Sealed;
+
+impl CustomCodeMemory for Sealed {
+    fn required_alignment(&self) -> usize {
+        abi::PAGE
+    }
+    fn publish_executable(&self, _ptr: *const u8, _len: usize) -> wasmtime::Result<()> {
+        Ok(())
+    }
+    fn unpublish_executable(&self, _ptr: *const u8, _len: usize) -> wasmtime::Result<()> {
+        Ok(())
+    }
+}
+
+/// Wasmtime's per-thread state (wasmtime-platform.h): this program has one thread.
+static mut TLS: [*mut u8; 2] = [core::ptr::null_mut(); 2];
+
+#[unsafe(no_mangle)]
+extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
+    // SAFETY: one thread; Wasmtime passes slot 0 or 1.
+    unsafe { TLS[slot] }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
+    // SAFETY: as above.
+    unsafe { TLS[slot] = ptr }
+}
+
+/// The `.aot` file for `path`: itself, or `app.aot` beside `app.wasm`.
+fn aot_path(path: &str) -> String {
+    match path.strip_suffix(".wasm") {
+        Some(stem) => alloc::format!("{stem}.aot"),
+        None => String::from(path),
+    }
+}
+
+/// Seals the module's `.aot` file in the code region; the compiled module there.
+fn load(path: &str) -> Result<&'static [u8], String> {
+    let aot = aot_path(path);
+    let file = libos::fs::read(&aot).map_err(|e| match e {
+        libos::Error::NotFound => {
+            alloc::format!("{aot}: not found (compile it with `cargo xtask aot`, ADR-42)")
+        }
+        e => alloc::format!("{aot}: {e:?}"),
+    })?;
+    if file.len() < aotfile::HEADER {
+        return Err(alloc::format!("{aot}: not a compiled module"));
+    }
+    if path != aot {
+        let wasm = libos::fs::read(path).map_err(|e| alloc::format!("{path}: {e:?}"))?;
+        if file[104..136] != aotfile::wasm_sha256(&wasm) {
+            return Err(alloc::format!("{aot}: not compiled from {path}"));
+        }
+    }
+    let region = libos::code_region(file.len()).map_err(|e| alloc::format!("{aot}: {e:?}"))?;
+    region.copy_from_slice(&file);
+    drop(file);
+    let len = libos::seal_code().map_err(|e| match e {
+        libos::Error::NotPermitted => {
+            alloc::format!("{aot}: not signed by a key in /etc/aot-keys; refused")
+        }
+        libos::Error::BadRequest => alloc::format!("{aot}: not a valid compiled module; refused"),
+        e => alloc::format!("{aot}: {e:?}"),
+    })?;
+    // SAFETY: sealed: read-only and executable until this program ends (it asks for no other
+    // code region).
+    Ok(unsafe { core::slice::from_raw_parts((abi::CODE + aotfile::HEADER) as *const u8, len) })
+}
+
+/// Runs `f` with the stack pointer at the top of `stack`.
+fn on_stack(stack: &mut [u8], mut f: impl FnMut()) {
+    extern "C" fn tramp(data: *mut u8) {
+        // SAFETY: `data` is the `&mut dyn FnMut()` passed below, alive for the call.
+        let f = unsafe { &mut *(data as *mut &mut dyn FnMut()) };
+        f();
+    }
+    let mut dynf: &mut dyn FnMut() = &mut f;
+    let top = (stack.as_mut_ptr() as usize + stack.len()) & !15;
+    // SAFETY: x20 (callee-saved) keeps the old stack pointer across the call; `top` is
+    // 16-aligned, and the stack outlives the call.
+    unsafe {
+        core::arch::asm!(
+            "mov x20, sp",
+            "mov sp, {top}",
+            "blr {tramp}",
+            "mov sp, x20",
+            top = in(reg) top,
+            tramp = in(reg) tramp as *const () as usize,
+            in("x0") &mut dynf as *mut &mut dyn FnMut() as *mut u8,
+            out("x20") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// The module's stack.
+const STACK: usize = 2 << 20;
+
+/// Loads, links and starts the module; its exit code, or what went wrong (`trap: ...`, or
+/// "fuel" for the CPU limit, as `/bin/wasm`).
+fn run(path: &str, state: Wasi, _mib: u32) -> Result<i64, String> {
+    let code = load(path)?;
+    let engine = Engine::new(&config()).map_err(|e| alloc::format!("{e}"))?;
+    // SAFETY: `init` sealed these bytes after checking a trusted signature over them; they stay
+    // read-only and mapped while this program runs.
+    let module = unsafe { Module::deserialize_raw(&engine, NonNull::from(code)) }
+        .map_err(|e| alloc::format!("{}: {e}", aot_path(path)))?;
+    let fuel = state.fuel;
+    let mut store = Store::new(&engine, state);
+    store.limiter(|s| &mut s.limits);
+    store.set_fuel(fuel).map_err(|e| alloc::format!("{e}"))?;
+    let mut linker = Linker::<Wasi>::new(&engine);
+    define_wasi(&mut linker).map_err(|e| alloc::format!("{e}"))?;
+    files::define(&mut linker).map_err(|e| alloc::format!("{e}"))?;
+    // WASI calls not offered: ENOSYS (or a trap for other shapes), as in /bin/wasm.
+    for import in module.imports() {
+        if let ExternType::Func(ty) = import.ty()
+            && import.module() == WASI
+            && !OFFERED.contains(&import.name())
+            && !files::NAMES.contains(&import.name())
+        {
+            let mut results = ty.results();
+            let returns_errno = results.len() == 1 && matches!(results.next(), Some(ValType::I32));
+            let name = String::from(import.name());
+            linker
+                .func_new(WASI, import.name(), ty.clone(), move |_, _, results| {
+                    if returns_errno {
+                        results[0] = Val::I32(ENOSYS);
+                        Ok(())
+                    } else {
+                        Err(wasmtime::format_err!("{name} is not supported"))
+                    }
+                })
+                .map_err(|e| alloc::format!("{e}"))?;
+        }
+    }
+    let mut stack = libos::Scratch::new(STACK).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    let mut ended = None;
+    on_stack(stack.bytes(), || {
+        ended = Some((|| {
+            let instance = linker.instantiate(&mut store, &module)?;
+            store.data_mut().memory = instance.get_memory(&mut store, "memory");
+            let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
+            start.call(&mut store, ())
+        })());
+    });
+    match ended.unwrap() {
+        Ok(()) => Ok(0),
+        Err(e) => match e.downcast_ref::<engine::Exit>() {
+            Some(engine::Exit(code)) => Ok(*code as i64),
+            None => match e.downcast_ref::<wasmtime::Trap>() {
+                Some(wasmtime::Trap::OutOfFuel) => Err(String::from("out of fuel")),
+                Some(t) => Err(alloc::format!("trap: {t}")),
+                None => Err(alloc::format!("{e}")),
+            },
+        },
+    }
+}

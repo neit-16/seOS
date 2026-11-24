@@ -7,5 +7,3 @@
 /tests/wasm/target
 /examples/wasm/target
 /graphify-out
-/spikes/aot/target
-/spikes/aotc/target

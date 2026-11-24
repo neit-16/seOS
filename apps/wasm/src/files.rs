@@ -24,12 +24,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::engine::{Caller, Linker};
 use libos::fs::{File, Kind};
 use libos::net::{Shutdown, TcpListener, TcpStream};
 use libos::{PollFd, Source};
-use wasmi::{Caller, Linker};
 
-use crate::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory, refuel};
+use crate::wasi::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory, refuel};
 
 const EACCES: i32 = 2;
 const EADDRINUSE: i32 = 3;
@@ -448,7 +448,7 @@ fn stat_path(host: &str, slash: bool) -> Result<[u8; 64], i32> {
 
 /// Seconds and nanoseconds since the Unix epoch, now (`fstflags` `*_NOW`).
 fn now_wall(c: &mut Caller<'_, Wasi>) -> (u64, u32) {
-    let ns = crate::realtime_ns(c.data_mut());
+    let ns = crate::wasi::realtime_ns(c.data_mut());
     (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
 }
 
@@ -613,7 +613,7 @@ fn fdstat(d: &Desc) -> (u8, u64, u64) {
     }
 }
 
-pub fn define(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
+pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
     l.func_wrap(
         WASI,
         "fd_prestat_get",
@@ -1376,7 +1376,7 @@ fn poll_oneoff(c: &mut Caller<'_, Wasi>, subs: u32, events: u32, n: u32, out: u3
             0 => {
                 let (timeout, abstime) = (word(24), u16::from_le_bytes([s[40], s[41]]) & 1 != 0);
                 let wait = if abstime {
-                    timeout.saturating_sub(crate::clock_ns(c.data_mut(), word(16) as u32))
+                    timeout.saturating_sub(crate::wasi::clock_ns(c.data_mut(), word(16) as u32))
                 } else {
                     timeout
                 };
@@ -1492,7 +1492,7 @@ fn give(c: &mut Caller<'_, Wasi>, entry: Entry, flags: u16, out: u32) -> i32 {
     }
 }
 
-fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), wasmi::errors::LinkerError> {
+fn define_sockets(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
     l.func_wrap(
         SEOS,
         "listen",
