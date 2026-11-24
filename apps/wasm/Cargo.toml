@@ -9,5 +9,6 @@ wasmi.workspace = true
 sandbox.workspace = true
 abi.workspace = true
 # ADR-42: /bin/aot (src/bin/aot.rs) runs signed modules compiled ahead of time.
-wasmtime = { workspace = true, features = ["runtime"] }
+# ADR-43: WASI Preview 2 components.
+wasmtime = { workspace = true, features = ["runtime", "component-model"] }
 aotfile.workspace = true

@@ -203,11 +203,13 @@ const BUDGETS: &[(&str, u64)] = &[
     ("httpd_bytes", 1 << 20),
     // sshd, with its own cryptography (RustCrypto).
     ("sshd_bytes", 1 << 20),
-    // /bin/aot, Wasmtime and WASI.
-    ("aot_bytes", 1 << 20),
+    // /bin/aot, Wasmtime and WASI; 4 MiB (24/11/2026:
+    // the component model and WASI Preview 2).
+    ("aot_bytes", 4 << 20),
     // /bin may be 4 MiB (programs with crypto); 5 MiB from
-    // /bin/aot, the second WebAssembly engine.
-    ("bin_bytes", 5 << 20),
+    // /bin/aot, the second WebAssembly engine; 8 MiB
+    //: room for /bin/aot's 4 MiB.
+    ("bin_bytes", 8 << 20),
     // the headless build idle with sshd and a shell: 12 MB (stretch 8);
     // sshd listening within 1 s of the machine starting (init's self-tests left out).
     ("ram_headless_bytes", 12 << 20),
@@ -2162,6 +2164,15 @@ fn aot_checks() -> Result {
     for want in ["store-lane=0", "f1=134", "f2=134", "f3=134", "f4=134"] {
         if !out.contains(want) {
             return Err(format!("aot: regression modules: no {want:?} in {out:?}"));
+        }
+    }
+    // ADR-43: a WASI Preview 2 component; `run` sends it to /bin/aot by itself.
+    // Its `exit(3)` ends with 1: WASI 0.2's `exit` takes ok or error (`exit-with-code` is still
+    // unstable), as on Wasmtime elsewhere.
+    let out = ssh(&format!("run {w}/p2/hello.wasm a b; echo code=$?"))?;
+    for want in ["hello from wasm", "arg 2: b", "code=1"] {
+        if !out.contains(want) {
+            return Err(format!("aot: component: no {want:?} in {out:?}"));
         }
     }
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
@@ -5663,6 +5674,25 @@ fn install_programs(tree: &Path) -> Result {
         fs::copy(&built, modules.join(format!("{m}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
+    // ADR-43: the same hello as a WASI Preview 2 component (wasm32-wasip2).
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip2",
+            "--bin",
+            "hello",
+            "--manifest-path",
+        ])
+        .arg(root().join("tests/wasm/Cargo.toml")))?;
+    fs::create_dir_all(modules.join("p2")).map_err(|e| e.to_string())?;
+    fs::copy(
+        root().join("tests/wasm/target/wasm32-wasip2/release/hello.wasm"),
+        modules.join("p2/hello.wasm"),
+    )
+    .map_err(|e| format!("p2/hello.wasm: {e}"))?;
     // beat's manifest (a daemon in the tests); escape's box, with a symbolic link
     // out of it to /etc (fs follows none).
     fs::write(
@@ -5703,6 +5733,7 @@ fn install_programs(tree: &Path) -> Result {
     if !reproducible() {
         let key = aotc::dev_key()?;
         aotc::sign_dir(&modules, &key)?;
+        aotc::sign_dir(&modules.join("p2"), &key)?;
         aotc::sign_dir(&shown, &key)?;
         fs::write(
             tree.join("etc/aot-keys"),

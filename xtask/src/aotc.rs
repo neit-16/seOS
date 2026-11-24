@@ -39,14 +39,19 @@ pub fn compile(wasm: &[u8]) -> Result<Vec<u8>> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let cache = root().join("target/aot-cache");
-    let cached = cache.join(format!("{hash}.cwasm"));
+    // `-2`: compiled with the component model on (Wasmtime refuses older files).
+    let cached = cache.join(format!("{hash}-2.cwasm"));
     if let Ok(m) = fs::read(&cached) {
         return Ok(m);
     }
     let engine = wasmtime::Engine::new(&config()?).map_err(|e| format!("{e:?}"))?;
-    let module = engine
-        .precompile_module(wasm)
-        .map_err(|e| format!("{e:?}"))?;
+    // ADR-43: a WASI Preview 2 component (its layer field says so), or a module.
+    let module = if wasm.len() >= 8 && wasm[6..8] == [1, 0] {
+        engine.precompile_component(wasm)
+    } else {
+        engine.precompile_module(wasm)
+    }
+    .map_err(|e| format!("{e:?}"))?;
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     fs::write(&cached, &module).map_err(|e| e.to_string())?;
     Ok(module)

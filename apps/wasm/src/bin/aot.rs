@@ -17,6 +17,8 @@ extern crate alloc;
 
 #[path = "../files.rs"]
 mod files;
+#[path = "../p2.rs"]
+mod p2;
 #[path = "../wasi.rs"]
 mod wasi;
 
@@ -24,7 +26,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 
-use wasmtime::{Config, CustomCodeMemory, Engine, ExternType, Linker, Module, Store, Val, ValType};
+use wasmtime::component::{Component, ResourceTable};
+use wasmtime::{
+    Config, CustomCodeMemory, Engine, ExternType, Linker, Module, Precompiled, Store, Val, ValType,
+};
 
 use wasi::{ENOSYS, OFFERED, WASI, Wasi, define_wasi};
 
@@ -189,6 +194,9 @@ const STACK: usize = 2 << 20;
 fn run(path: &str, state: Wasi, _mib: u32) -> Result<i64, String> {
     let code = load(path)?;
     let engine = Engine::new(&config()).map_err(|e| alloc::format!("{e}"))?;
+    if Engine::detect_precompiled(code) == Some(Precompiled::Component) {
+        return run_component(path, &engine, code, state);
+    }
     // SAFETY: `init` sealed these bytes after checking a trusted signature over them; they stay
     // read-only and mapped while this program runs.
     let module = unsafe { Module::deserialize_raw(&engine, NonNull::from(code)) }
@@ -232,8 +240,14 @@ fn run(path: &str, state: Wasi, _mib: u32) -> Result<i64, String> {
             start.call(&mut store, ())
         })());
     });
-    match ended.unwrap() {
-        Ok(()) => Ok(0),
+    exit_code(ended.unwrap().map(|()| 0))
+}
+
+/// The exit code of a module or component that ended, or what went wrong (`trap: ...`, or
+/// "fuel" for the CPU limit, as `/bin/wasm`).
+fn exit_code(ended: wasmtime::Result<i64>) -> Result<i64, String> {
+    match ended {
+        Ok(code) => Ok(code),
         Err(e) => match e.downcast_ref::<engine::Exit>() {
             Some(engine::Exit(code)) => Ok(*code as i64),
             None => match e.downcast_ref::<wasmtime::Trap>() {
@@ -243,4 +257,35 @@ fn run(path: &str, state: Wasi, _mib: u32) -> Result<i64, String> {
             },
         },
     }
+}
+
+/// ADR-43: a WASI Preview 2 component, run through `wasi:cli/run`.
+fn run_component(
+    path: &str,
+    engine: &Engine,
+    code: &'static [u8],
+    state: Wasi,
+) -> Result<i64, String> {
+    // SAFETY: as for a module (`run`).
+    let component = unsafe { Component::deserialize_raw(engine, NonNull::from(code)) }
+        .map_err(|e| alloc::format!("{}: {e}", aot_path(path)))?;
+    let fuel = state.fuel;
+    let state = p2::State {
+        wasi: state,
+        table: ResourceTable::new(),
+    };
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.wasi.limits);
+    store.set_fuel(fuel).map_err(|e| alloc::format!("{e}"))?;
+    let mut linker = wasmtime::component::Linker::<p2::State>::new(engine);
+    p2::define(&mut linker, fuel).map_err(|e| alloc::format!("{e}"))?;
+    let mut stack = libos::Scratch::new(STACK).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    let mut ended = None;
+    on_stack(stack.bytes(), || {
+        ended = Some((|| {
+            let world = p2::P2::instantiate(&mut store, &component, &linker)?;
+            world.wasi_cli_run().call_run(&mut store)
+        })());
+    });
+    exit_code(ended.unwrap().map(|r| if r.is_ok() { 0 } else { 1 }))
 }

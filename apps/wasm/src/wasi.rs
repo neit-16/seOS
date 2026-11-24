@@ -177,13 +177,14 @@ pub(crate) fn main(
             return 1;
         }
     };
-    let engine = asked
-        .or(grants.engine)
-        .unwrap_or(if path.ends_with(".aot") {
-            sandbox::Engine::Aot
-        } else {
-            sandbox::Engine::Wasmi
-        });
+    let engine =
+        asked
+            .or(grants.engine)
+            .unwrap_or(if path.ends_with(".aot") || is_component(path) {
+                sandbox::Engine::Aot
+            } else {
+                sandbox::Engine::Wasmi
+            });
     if engine != this {
         if this == sandbox::Engine::Aot {
             eprintln!("run: {path}: /bin/aot runs compiled modules only; `run` runs the others");
@@ -255,6 +256,15 @@ pub(crate) fn main(
             if e.starts_with("trap") { TRAPPED } else { 1 }
         }
     }
+}
+
+/// Whether the file at `path` is a WASI Preview 2 component (its layer field), which only
+/// `/bin/aot` runs (ADR-43).
+fn is_component(path: &str) -> bool {
+    let mut head = [0u8; 8];
+    libos::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .is_ok_and(|n| n == 8 && head[..4] == *b"\0asm" && head[6..8] == [1, 0])
 }
 
 /// The manifest beside `path` (`app.toml` for `app.wasm` or `app.aot`), if there is one.

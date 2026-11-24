@@ -8,7 +8,7 @@ publish = false
 argon2.workspace = true
 sha2.workspace = true
 # ADR-42: `cargo xtask aot` compiles and signs modules for /bin/aot.
-wasmtime = { workspace = true, features = ["cranelift", "std"] }
+wasmtime = { workspace = true, features = ["cranelift", "std", "component-model"] }
 ed25519-dalek.workspace = true
 aotfile.workspace = true
 wasm-smith.workspace = true
