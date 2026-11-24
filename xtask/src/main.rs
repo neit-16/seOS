@@ -205,8 +205,9 @@ const BUDGETS: &[(&str, u64)] = &[
     ("sshd_bytes", 1 << 20),
     // /bin/aot, Wasmtime and WASI.
     ("aot_bytes", 1 << 20),
-    // /bin may be 4 MiB (programs with crypto).
-    ("bin_bytes", 4 << 20),
+    // /bin may be 4 MiB (programs with crypto); 5 MiB from
+    // /bin/aot, the second WebAssembly engine.
+    ("bin_bytes", 5 << 20),
     // the headless build idle with sshd and a shell: 12 MB (stretch 8);
     // sshd listening within 1 s of the machine starting (init's self-tests left out).
     ("ram_headless_bytes", 12 << 20),
