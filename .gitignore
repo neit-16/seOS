@@ -7,3 +7,5 @@
 /tests/wasm/target
 /examples/wasm/target
 /graphify-out
+/examples/wasm-http/target
+/tests/wasi-testsuite-p2/target

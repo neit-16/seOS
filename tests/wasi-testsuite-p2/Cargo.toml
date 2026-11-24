@@ -1,0 +1,19 @@
+# ADR-43: the official wasi-testsuite's Rust tests (their source, vendored from the
+# same commit as ../wasi-testsuite), built by xtask for wasm32-wasip2: each test is then a WASI
+# 0.2 component, its Preview 1 calls going through Rust's adapter to /bin/aot's Preview 2.
+# Not part of seOS's workspace.
+[workspace]
+
+[package]
+name = "wasi_tests"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+# What the suite's own build (buck2, third-party/rust/Cargo.toml) gives them.
+[dependencies]
+libc = "0.2.186"
+once_cell = "1.21.4"
+wasip1 = "1.0.0"

@@ -2170,7 +2170,7 @@ fn aot_checks() -> Result {
     // Its `exit(3)` ends with 1: WASI 0.2's `exit` takes ok or error (`exit-with-code` is still
     // unstable), as on Wasmtime elsewhere.
     let p = format!("{w}/p2");
-    let components: [(String, &[&str]); 8] = [
+    let components: [(String, &[&str]); 9] = [
         (
             format!("run {p}/hello.wasm a b; echo code=$?"),
             &["hello from wasm", "arg 2: b", "code=1"],
@@ -2209,6 +2209,15 @@ fn aot_checks() -> Result {
                 "lookup of another name: blocked",
             ],
         ),
+        // The crash suite: a trap ends with 134, the CPU limit with 152, as for modules.
+        (
+            format!(
+                "run {p}/crash.wasm oob; echo oob=$?; run {p}/crash.wasm stack; echo stack=$?; \
+                 run {p}/crash.wasm alloc; echo alloc=$?; run --fuel 200 {p}/crash.wasm clock; echo clock=$?; \
+                 run --fuel 200 {p}/crash.wasm loop; echo loop=$?"
+            ),
+            &["oob=134", "stack=134", "alloc=134", "clock=152", "loop=152"],
+        ),
         // wasi:http: served on its `listen tcp` port, one store per request; outgoing requests
         // where a rule allows (counter.wasm on 8081), refused elsewhere.
         (
@@ -2236,7 +2245,7 @@ fn aot_checks() -> Result {
         }
     }
     println!(
-        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), hello_http (served, proxy, refused): ok"
+        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), crash (134/152), hello_http (served, proxy, refused): ok"
     );
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
     // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
@@ -2259,6 +2268,7 @@ fn aot_checks() -> Result {
         "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest, regressions, exec: ok"
     );
     wasi::suite()?;
+    wasi::suite_p2()?;
     wasi::apps()
 }
 
@@ -5738,7 +5748,7 @@ fn install_programs(tree: &Path) -> Result {
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
     // ADR-43: WASI Preview 2 components (wasm32-wasip2) in /usr/share/wasm/p2.
-    const P2: [&str; 5] = ["hello", "files", "escape2", "probe2", "netprobe2"];
+    const P2: [&str; 6] = ["hello", "files", "escape2", "probe2", "netprobe2", "crash"];
     let mut build = cargo();
     build.args(["build", "-q", "--release", "--target", "wasm32-wasip2"]);
     for m in P2 {

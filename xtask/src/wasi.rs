@@ -224,6 +224,27 @@ pub fn install(tree: &Path) -> Result {
         &to.join("wasi-testsuite"),
     )?;
     fs::write(to.join("many.wasm"), many_functions(MANY_FUNCTIONS)).map_err(|e| e.to_string())?;
+    // ADR-43: the Rust tests again, as WASI 0.2 components (tests/wasi-testsuite-p2),
+    // in rust/p2 beside the modules: the same expectations and fixtures.
+    let src = root().join("tests/wasi-testsuite-p2");
+    sh(super::cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip2",
+            "--manifest-path",
+        ])
+        .arg(src.join("Cargo.toml")))?;
+    let p2 = to.join("wasi-testsuite/rust/p2");
+    fs::create_dir_all(&p2).map_err(|e| e.to_string())?;
+    for c in cases()?.iter().filter(|c| c.id.starts_with("rust/")) {
+        let name = c.id.split_once('/').unwrap().1;
+        let built = src.join(format!("target/wasm32-wasip2/release/{name}.wasm"));
+        fs::copy(&built, p2.join(format!("{name}.wasm")))
+            .map_err(|e| format!("{}: {e}", built.display()))?;
+    }
     // modules wasmi 2.0.2 got wrong (vendor/wasmi_ir), checked on both engines.
     copy_tree(&root().join("tests/wasm/wat"), &to.join("regress"))?;
     build_apps()?;
@@ -529,6 +550,44 @@ pub fn command(c: &Case) -> String {
         cmd += &format!(" {}", quote(a));
     }
     cmd + " 2>/tmp/wts.err; echo @@exit=$?"
+}
+
+/// ADR-43: the suite's Rust tests as WASI 0.2 components (`rust/p2`), with the same
+/// expectations: the pass rate is printed, not a gate (the suite has no Preview 2 set of its own).
+pub fn suite_p2() -> Result {
+    let cases: Vec<Case> = cases()?
+        .into_iter()
+        .filter(|c| c.id.starts_with("rust/"))
+        .collect();
+    reset_fixtures(&cases)?;
+    let (mut passed, mut failed) = (0, Vec::new());
+    for c in &cases {
+        let name = c.id.split_once('/').unwrap().1;
+        let cmd = command(c).replace(
+            &format!("/rust/{name}.wasm"),
+            &format!("/rust/p2/{name}.wasm"),
+        );
+        let (_, out) = ssh_run(&["root@127.0.0.1", &cmd], &[], None)?;
+        match judge(c, &out) {
+            Ok(()) => passed += 1,
+            Err(why) => {
+                let (_, err) = ssh_run(&["root@127.0.0.1", "cat /tmp/wts.err"], &[], None)?;
+                let err: String = err.lines().take(4).collect::<Vec<_>>().join(" | ");
+                println!("wasi-testsuite P2: fail {}: {why}; stderr: {err}", c.id);
+                failed.push(name.to_string());
+            }
+        }
+    }
+    println!(
+        "wasi-testsuite P2 (Rust tests as components): {passed} of {} passed{}",
+        cases.len(),
+        if failed.is_empty() {
+            String::new()
+        } else {
+            format!("; failed: {}", failed.join(", "))
+        }
+    );
+    Ok(())
 }
 
 /// Whether the output of `command(c)` is what `c` wants: its exit code, and its stdout if it

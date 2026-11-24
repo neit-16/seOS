@@ -71,10 +71,10 @@ pub(crate) const O_EXCL: u32 = 4;
 pub(crate) const O_TRUNC: u32 = 8;
 /// `fdflags`.
 const FD_APPEND: u16 = 1;
-const FD_DSYNC: u16 = 2;
+pub(crate) const FD_DSYNC: u16 = 2;
 const FD_NONBLOCK: u16 = 4;
-const FD_RSYNC: u16 = 8;
-const FD_SYNC: u16 = 16;
+pub(crate) const FD_RSYNC: u16 = 8;
+pub(crate) const FD_SYNC: u16 = 16;
 const FD_ALL: u16 = 31;
 /// `fstflags`.
 const ATIM: u32 = 1;
@@ -264,7 +264,7 @@ impl Files {
         }
     }
 
-    fn desc(&mut self, fd: u32) -> Option<&mut Desc> {
+    pub(crate) fn desc(&mut self, fd: u32) -> Option<&mut Desc> {
         self.fds.get_mut(fd as usize)?.as_mut()
     }
 

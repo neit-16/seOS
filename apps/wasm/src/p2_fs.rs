@@ -14,6 +14,14 @@ use crate::p2::wasi::filesystem::{preopens, types as t};
 use crate::p2::{Input, IoError, Output, State};
 use crate::wasi::EBADF;
 
+/// Preview 1's sync `fdflags`, which `descriptor-flags` also has.
+const SYNCS: u16 = files::FD_SYNC | files::FD_DSYNC | files::FD_RSYNC;
+const SYNC_FLAGS: [(t::DescriptorFlags, u16); 3] = [
+    (t::DescriptorFlags::FILE_INTEGRITY_SYNC, files::FD_SYNC),
+    (t::DescriptorFlags::DATA_INTEGRITY_SYNC, files::FD_DSYNC),
+    (t::DescriptorFlags::REQUESTED_WRITE_SYNC, files::FD_RSYNC),
+];
+
 /// `wasi:filesystem/types.descriptor`: a descriptor of `Files`.
 pub struct Descriptor(pub u32);
 
@@ -179,7 +187,17 @@ impl State {
                     None => file.metadata().map_err(files::errno)?.size,
                 };
                 file.seek(at).map_err(files::errno)?;
-                file.write_all(data).map_err(files::errno)
+                file.write_all(data).map_err(files::errno)?;
+                // Opened with a sync flag: on the disk before the call returns, as Preview 1.
+                if self
+                    .wasi
+                    .files
+                    .desc(fd)
+                    .is_some_and(|d| d.flags & SYNCS != 0)
+                {
+                    libos::fs::sync().map_err(files::errno)?;
+                }
+                Ok(())
             }
             Some(Entry::Dir { .. }) => Err(files::EISDIR),
             _ => Err(EBADF),
@@ -248,22 +266,30 @@ impl t::HostDescriptor for State {
     }
     fn get_flags(&mut self, d: Resource<Descriptor>) -> Result<t::DescriptorFlags, FsError> {
         let fd = self.fd(&d)?;
-        Ok(match self.wasi.files.get(fd) {
-            Some(Entry::File { read, write, .. }) => {
-                let mut f = t::DescriptorFlags::empty();
-                if *read {
-                    f |= t::DescriptorFlags::READ;
-                }
-                if *write {
-                    f |= t::DescriptorFlags::WRITE;
-                }
-                f
+        let synced = self.wasi.files.desc(fd).map_or(0, |d| d.flags);
+        let mut sync = t::DescriptorFlags::empty();
+        for (flag, bit) in SYNC_FLAGS {
+            if synced & bit != 0 {
+                sync |= flag;
             }
-            Some(Entry::Dir { .. }) => {
-                t::DescriptorFlags::READ | t::DescriptorFlags::MUTATE_DIRECTORY
-            }
-            _ => return Err(code(EBADF)),
-        })
+        }
+        Ok(sync
+            | match self.wasi.files.get(fd) {
+                Some(Entry::File { read, write, .. }) => {
+                    let mut f = t::DescriptorFlags::empty();
+                    if *read {
+                        f |= t::DescriptorFlags::READ;
+                    }
+                    if *write {
+                        f |= t::DescriptorFlags::WRITE;
+                    }
+                    f
+                }
+                Some(Entry::Dir { .. }) => {
+                    t::DescriptorFlags::READ | t::DescriptorFlags::MUTATE_DIRECTORY
+                }
+                _ => return Err(code(EBADF)),
+            })
     }
     fn get_type(&mut self, d: Resource<Descriptor>) -> Result<t::DescriptorType, FsError> {
         Ok(kind(self.meta(&d)?.kind))
@@ -434,7 +460,11 @@ impl t::HostDescriptor for State {
         let read = dflags.contains(t::DescriptorFlags::READ);
         let write = dflags.contains(t::DescriptorFlags::WRITE);
         let entry = files::open(r, oflags, read, write, false).map_err(code)?;
-        let fd = self.wasi.files.add(entry, 0).map_err(code)?;
+        let sync = SYNC_FLAGS
+            .iter()
+            .filter(|(flag, _)| dflags.contains(*flag))
+            .fold(0, |all, (_, bit)| all | bit);
+        let fd = self.wasi.files.add(entry, sync).map_err(code)?;
         Ok(self.table.push(Descriptor(fd))?)
     }
     fn readlink_at(&mut self, d: Resource<Descriptor>, path: String) -> Result<String, FsError> {
