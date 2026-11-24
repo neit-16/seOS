@@ -1,5 +1,10 @@
 # Changelog
 
+## earlier (in progress)
+
+- `init` has `exec` (`Command::exec`, `SpawnHeader::exec`): a program replaces the caller, keeping its PID, parent, children, terminal, console, user and daemon mark. `run` uses it to hand a module to `/bin/aot`, which saves about 1.3 MB per compiled module; the process is then named `aot`. `Command::tied` is gone.
+- `bench`: `fs_read_mbps` reads the 8 MiB file four times (one read took 4 ms, and the host's state moved it by 8 %); the firewall's slowdown is measured from two downloads each way, the faster of each.
+
 ## a second engine, for signed modules compiled ahead of time
 
 - `run --engine aot app.wasm`, `engine = "aot"` in a manifest, or `run app.aot`: the module runs compiled ahead of time on Wasmtime 51 (`/bin/aot`, ADR-42), about 6 times faster than on `wasmi` for computation. `wasmi` stays the default. Both engines share one WASI layer (calls, rights, limits, exit codes).

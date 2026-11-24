@@ -222,9 +222,11 @@ pub struct SpawnHeader {
     /// 1: a daemon (`svcd`): it may take the daemons' share of memory and of the
     /// servers' tables (ADR-39). Only a root process may ask for it.
     pub daemon: u32,
-    /// 1: ends with its parent (`/bin/wasm` hands a module to `/bin/aot`, and killing
-    /// `run` must stop the module).
-    pub tied: u32,
+    /// 1: the program replaces the caller, as Unix's `exec`. It takes the caller's
+    /// PID, parent, children, terminal, console, user and daemon mark; the caller ends without an
+    /// exit code of its own, and `SPAWN` does not reply to it. Not for servers or the shell
+    /// `init` restarts.
+    pub exec: u32,
 }
 
 /// Terminals `ui` keeps: 0 is the console (serial port, the screen's text console), the others

@@ -216,8 +216,6 @@ struct Process {
     session: bool,
     /// A daemon (`SpawnHeader::daemon`): its badges say so (`ipc::BADGE_DAEMON`).
     daemon: bool,
-    /// ends with its parent (`SpawnHeader::tied`).
-    tied: bool,
 }
 
 impl Process {
@@ -2023,7 +2021,6 @@ impl Processes {
             scratch_frames: Vec::new(),
             code_frames: Vec::new(),
             code_sealed: false,
-            tied: false,
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
@@ -2093,9 +2090,11 @@ impl Processes {
         mine.iter()
             .for_each(|w| res::delete(w.reply).expect("drop reply slot"));
         // Waiting for this one (its code), or for any child of theirs (its pid; the code stays
-        // in `exited` for the WAIT that follows).
+        // in `exited` for the WAIT that follows). Pid 0: replaced by `exec`, its program goes on.
         let (waiting, rest): (Vec<Waiter>, Vec<Waiter>) = rest.into_iter().partition(|w| {
-            w.target == p.pid || (w.target == abi::init::ANY_CHILD && Some(w.caller) == p.parent)
+            p.pid != 0
+                && (w.target == p.pid
+                    || (w.target == abi::init::ANY_CHILD && Some(w.caller) == p.parent))
         });
         self.waiters = rest;
         let mut woke = false;
@@ -2112,7 +2111,7 @@ impl Processes {
                 .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
             res::with(|r| r.free_slot(w.reply));
         }
-        if !woke {
+        if !woke && p.pid != 0 {
             if self.exited.len() == EXITED_KEPT {
                 self.exited.remove(0);
             }
@@ -2170,17 +2169,22 @@ impl Processes {
         if let Some(which) = which {
             self.service_ended(which, code);
         }
-        // its tied children end with it.
-        let tied: Vec<usize> = (0..self.procs.len())
-            .filter(|&i| {
-                self.procs[i]
-                    .as_ref()
-                    .is_some_and(|c| c.tied && c.parent == Some(index))
-            })
-            .collect();
-        for c in tied {
-            self.end(c, abi::init::KILLED);
+    }
+
+    /// earlier, `exec`: the new program (`pid`, just started) takes process `index`'s PID and
+    /// children, then `index` ends unseen: no exit code, nobody woken, no console handed back.
+    fn exec_replace(&mut self, index: usize, pid: Pid) {
+        let new = self.find(pid).expect("just started");
+        let old = self.procs[index].as_mut().unwrap();
+        let own = core::mem::replace(&mut old.pid, 0);
+        old.parent = None;
+        self.procs[new].as_mut().unwrap().pid = own;
+        for c in self.procs.iter_mut().flatten() {
+            if c.parent == Some(index) {
+                c.parent = Some(new);
+            }
         }
+        self.end(index, 0);
     }
 
     /// Gives terminal `tty`'s input to process `index`: written to the page shared with `ui`,
@@ -2670,12 +2674,29 @@ impl Processes {
                 let prio = p.priority;
                 // Children run as their parent; a root process may choose another user.
                 let pick = |asked: u32, own: u32| if asked == u32::MAX { own } else { asked };
-                let ids = (pick(h.uid, p.uid), pick(h.gid, p.gid), p.uid);
-                if p.uid != 0
-                    && (ids.0 != p.uid || ids.1 != p.gid || h.session != 0 || h.daemon != 0)
+                let mut ids = (pick(h.uid, p.uid), pick(h.gid, p.gid), p.uid);
+                let exec = h.exec != 0;
+                if (p.uid != 0
+                    && (ids.0 != p.uid || ids.1 != p.gid || h.session != 0 || h.daemon != 0))
+                    || (exec && (server || p.leader))
                 {
                     self.free_exec(index);
                     return Some(Response::err(Status::NotPermitted));
+                }
+                // `exec` keeps the caller's place: its parent, terminal, user (who
+                // started it too) and marks; the console if it has it.
+                let (mut parent, mut tty) = (Some(index), h.tty);
+                let mut marks = if h.session != 0 {
+                    ipc::BADGE_SESSION
+                } else {
+                    0
+                } | if h.daemon != 0 { ipc::BADGE_DAEMON } else { 0 };
+                let mut focus = h.focus != 0;
+                if exec {
+                    (parent, tty, ids.2) = (p.parent, p.tty as u32, p.ruid);
+                    marks |= if p.session { ipc::BADGE_SESSION } else { 0 }
+                        | if p.daemon { ipc::BADGE_DAEMON } else { 0 };
+                    focus &= self.foreground.contains(&Some(index));
                 }
                 let result = self
                     .map_exec(index, req.offset as usize)
@@ -2694,32 +2715,23 @@ impl Processes {
                             &strings,
                             None,
                             prio,
-                            Some(index),
-                            // a tied child (`/bin/aot` for `run`) takes the console only
-                            // from a parent that has it: `run ... &` must leave it to the shell.
-                            h.focus != 0 && (h.tied == 0 || self.foreground.contains(&Some(index))),
+                            parent,
+                            focus,
                             ids,
                             PROCESS_LIMIT,
-                            (h.tty != u32::MAX).then_some(h.tty.min(255) as u8),
-                            if h.session != 0 {
-                                ipc::BADGE_SESSION
-                            } else {
-                                0
-                            } | if h.daemon != 0 { ipc::BADGE_DAEMON } else { 0 },
+                            (tty != u32::MAX).then_some(tty.min(255) as u8),
+                            marks,
                         );
                         unmap_exec(copies);
                         r
                     });
                 self.free_exec(index);
                 match result {
-                    Ok(pid) => {
-                        if h.tied != 0
-                            && let Some(c) = self.find(pid)
-                        {
-                            self.procs[c].as_mut().unwrap().tied = true;
-                        }
-                        Response::ok(pid)
+                    Ok(pid) if exec => {
+                        self.exec_replace(index, pid);
+                        return None;
                     }
+                    Ok(pid) => Response::ok(pid),
                     Err(e) => {
                         if self.noisy.allow() {
                             log::warn!("spawn {name}: {e:?}");

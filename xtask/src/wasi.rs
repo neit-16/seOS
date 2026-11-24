@@ -1030,6 +1030,8 @@ pub fn apps() -> Result {
     let sql = format!("{run} --memory 32 --dir /root/sql:/ {dir}/sqlite3.wasm -list /k.db");
     // compiled, the 3,000,000 rows take about 4 s: killed after 1 s there.
     let wait = if run.contains("aot") { 1 } else { 4 };
+    // `/bin/wasm` execs `/bin/aot`, which then has the process (and its name).
+    let victim = if run.contains("aot") { "aot" } else { "wasm" };
     let out = ssh(&format!(
         "rm -r /root/sql; mkdir /root/sql; {sql} \"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); \
          WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<100000) \
@@ -1042,7 +1044,7 @@ pub fn apps() -> Result {
     // A transaction of 3,000,000 more rows, killed half-way: the journal it left rolls it back.
     let out = ssh(&format!(
         "{} \"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000000) \
-         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep {wait}; ls /root/sql; kill wasm; echo killed=$?",
+         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep {wait}; ls /root/sql; kill {victim}; echo killed=$?",
         sql.replacen("run ", "wasm ", 1)
     ))?;
     if !out.contains("k.db-journal") || !out.contains("killed=0") {

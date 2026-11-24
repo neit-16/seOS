@@ -102,16 +102,20 @@ fn fsbench() -> i64 {
         }
         drop(f);
         fs::sync()?;
-        let mut f = fs::File::open("/bench/big")?;
         let mut big = alloc::vec![0u8; 64 << 10];
         let start = libos::now();
         let mut total = 0;
-        loop {
-            let n = f.read(&mut big)?;
-            if n == 0 {
-                break;
+        // four passes, 32 MiB. One pass took about 4 ms, short enough that the
+        // host's state (QEMU reads from macOS's page cache) moved the result by 8 %.
+        for _ in 0..4 {
+            let mut f = fs::File::open("/bench/big")?;
+            loop {
+                let n = f.read(&mut big)?;
+                if n == 0 {
+                    break;
+                }
+                total += n;
             }
-            total += n;
         }
         let us = (libos::now() - start).as_micros().max(1) as usize;
         println!("METRIC fs_read_mbps={}", total / us);
@@ -503,16 +507,10 @@ fn netbench() -> i64 {
         Ok((total, (libos::now() - start).as_micros() as u64))
     };
     let mbps = |(bytes, us): (u64, u64)| bytes * 1_000_000 / us.max(1) / (1 << 20);
-    let plain = match run() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("netbench: {e:?}");
-            return 1;
-        }
-    };
-    println!("METRIC net_tcp_mbps={}", mbps(plain));
     // the same download with 50 more rules in front (none matching it); then the
-    // rules of /etc/firewall again. Root only (bench runs as root).
+    // rules of /etc/firewall again. Root only (bench runs as root). two
+    // downloads each way, alternating, the faster of each: one each made the slowdown 0 or 10 %
+    // with the same code, as the host's server varied.
     let text = libos::fs::read_to_string("/etc/firewall").unwrap_or_default();
     let mut many = alloc::string::String::new();
     for i in 0..50 {
@@ -522,17 +520,35 @@ fn netbench() -> i64 {
         ));
     }
     many.push_str(&text);
-    if libos::net::fw_load(&many).is_ok() {
-        let with = run();
-        let _ = libos::net::fw_load(&text);
-        if let Ok(with) = with {
-            let (a, b) = (mbps(plain), mbps(with));
-            println!("METRIC net_tcp_fw_mbps={b}");
-            println!(
-                "METRIC net_fw_slowdown_pct={}",
-                a.saturating_sub(b) * 100 / a.max(1)
-            );
+    let (mut plain, mut with) = ((0, 0), None::<u64>);
+    for _ in 0..2 {
+        match run() {
+            Ok(r) => {
+                if mbps(r) > mbps(plain) || plain.1 == 0 {
+                    plain = r;
+                }
+            }
+            Err(e) => {
+                eprintln!("netbench: {e:?}");
+                return 1;
+            }
         }
+        if libos::net::fw_load(&many).is_ok() {
+            let r = run();
+            let _ = libos::net::fw_load(&text);
+            if let Ok(r) = r {
+                with = Some(with.unwrap_or(0).max(mbps(r)));
+            }
+        }
+    }
+    println!("METRIC net_tcp_mbps={}", mbps(plain));
+    if let Some(b) = with {
+        let a = mbps(plain);
+        println!("METRIC net_tcp_fw_mbps={b}");
+        println!(
+            "METRIC net_fw_slowdown_pct={}",
+            a.saturating_sub(b) * 100 / a.max(1)
+        );
     }
     println!("netbench: {} bytes in {} ms: done", plain.0, plain.1 / 1000);
     0

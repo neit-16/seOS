@@ -2164,8 +2164,25 @@ fn aot_checks() -> Result {
             return Err(format!("aot: regression modules: no {want:?} in {out:?}"));
         }
     }
+    // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
+    // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
+    let out = ssh(&format!(
+        "{run} --fuel 0 {w}/crash.wasm loop & sleep 1; ps; kill aot; echo killed=$?; sleep 1; ps"
+    ))?;
+    let (during, after) = out.split_once("killed=").unwrap_or((&out, ""));
+    let named = |text: &str, name: &str| {
+        text.lines()
+            .any(|l| l.split_whitespace().any(|w| w == name))
+    };
+    if !named(during, "aot")
+        || named(during, "run")
+        || !after.starts_with('0')
+        || named(after, "aot")
+    {
+        return Err(format!("aot: exec: {out:?}"));
+    }
     println!(
-        "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest, regressions: ok"
+        "aot: hello, trap, probe, simd, files, escape, netprobe, crash (134/152), refusals, manifest, regressions, exec: ok"
     );
     wasi::suite()?;
     wasi::apps()

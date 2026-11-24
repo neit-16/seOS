@@ -151,7 +151,6 @@ pub struct Command {
     tty: u32,
     session: bool,
     daemon: bool,
-    tied: bool,
 }
 
 impl Command {
@@ -167,7 +166,6 @@ impl Command {
             tty: u32::MAX,
             session: false,
             daemon: false,
-            tied: false,
         }
     }
 
@@ -237,18 +235,26 @@ impl Command {
         self
     }
 
-    /// Ends it when this program ends, by exit or kill (`/bin/wasm` and `/bin/aot`).
-    pub fn tied(&mut self) -> &mut Command {
-        self.tied = true;
-        self
-    }
-
     pub fn focus(&mut self, focus: bool) -> &mut Command {
         self.focus = focus;
         self
     }
 
     pub fn spawn(&self) -> Result<Pid> {
+        self.start(false)
+    }
+
+    /// Replaces this program with the command, as Unix's `exec`: same PID, parent,
+    /// terminal and console; whoever waits for this program gets the new one's exit code. Returns
+    /// only on failure (this program then goes on).
+    pub fn exec(&self) -> Error {
+        match self.start(true) {
+            Err(e) => e,
+            Ok(_) => unreachable!("init ends a program that execs"),
+        }
+    }
+
+    fn start(&self, exec: bool) -> Result<Pid> {
         let env: Vec<(String, String)> = self.env.clone().unwrap_or_else(|| {
             vars()
                 .map(|(k, v)| (String::from(k), String::from(v)))
@@ -305,7 +311,7 @@ impl Command {
                 tty: self.tty,
                 session: self.session as u32,
                 daemon: self.daemon as u32,
-                tied: self.tied as u32,
+                exec: exec as u32,
             };
             // SAFETY: plain repr(C) data into the session page, unaligned write.
             unsafe { (shm.as_mut_ptr() as *mut abi::SpawnHeader).write_unaligned(header) };

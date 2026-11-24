@@ -189,20 +189,12 @@ pub(crate) fn main(
             eprintln!("run: {path}: /bin/aot runs compiled modules only; `run` runs the others");
             return 2;
         }
-        // The same command line: `/bin/aot` reads the manifest and options again. Tied: ending
-        // `run` (`kill run`, `svcd` restarting a daemon) ends the module too.
-        let code = libos::Command::new("/bin/aot")
-            .args(&argv[1..])
-            .tied()
-            .spawn()
-            .and_then(libos::wait);
-        return match code {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("run: /bin/aot: {e:?}");
-                1
-            }
-        };
+        // The same command line: `/bin/aot` reads the manifest and options again. It replaces
+        // this program (`exec`): same PID, so `kill`, `svcd` and the shell's wait see
+        // the module, and this program's memory is freed.
+        let e = libos::Command::new("/bin/aot").args(&argv[1..]).exec();
+        eprintln!("run: /bin/aot: {e:?}");
+        return 1;
     }
     // Without a manifest or `--env`, the caller's whole environment (as).
     let env = if !given && !has_manifest {

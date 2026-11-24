@@ -147,6 +147,8 @@ When the compiled module is refused, it does not run at all (never on `wasmi` in
 
 Only signed bytes ever become executable: `init` checks the signature before it maps the compiled code, and that memory can never be written again.
 
+A compiled module's process is named `aot` (`run` replaces itself with `/bin/aot`, keeping its PID): `kill aot` or `kill <pid>` stops it.
+
 Limits:
 - A module that uses `externref` (reference types beyond functions) does not compile for `aot`: Wasmtime here is built without garbage collection.
 - `/bin/wasm`'s limits on a module's shape (one memory, the number of functions for its memory, and others) do not apply: they bound the interpreter. Wasmtime has its own. So a module with two memories runs on `aot` only.
