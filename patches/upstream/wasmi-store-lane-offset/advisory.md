@@ -6,7 +6,7 @@ Channel: https://github.com/wasmi-labs/wasmi/security/advisories/new (SECURITY.m
 
 **Title:** Valid Wasm makes `v128.store8_lane`/`store16_lane` misdecode and hit `unreachable_unchecked` without the `memory64` feature
 
-**Affected:** `wasmi` 2.0.2 and `main` at 05d2de3, built with `simd` and **without** `memory64`. The default features include `memory64`, so default builds are not affected.
+**Affected:** `wasmi`/`wasmi_ir` 2.0.0-beta.4 (the first version whose encoder writes `Offset`; beta.3 encoded and decoded `u64`) to 2.0.2, and `main` at 05d2de3, built with `simd` and **without** `memory64`. The default features include `memory64`, so default builds are not affected.
 
 **Symptom.** Valid modules (they pass `wasm-tools validate`) that run `v128.store8_lane` or `v128.store16_lane` with the vector in a slot (a local or a parameter, not a constant) and either:
 - an offset of 65,536 or more on memory 0, or
