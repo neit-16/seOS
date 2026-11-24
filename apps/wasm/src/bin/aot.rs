@@ -19,6 +19,8 @@ extern crate alloc;
 mod files;
 #[path = "../p2.rs"]
 mod p2;
+#[path = "../p2_fs.rs"]
+mod p2_fs;
 #[path = "../wasi.rs"]
 mod wasi;
 

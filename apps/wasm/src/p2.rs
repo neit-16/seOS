@@ -23,6 +23,7 @@ bindgen!({
     imports: { default: trappable },
     trappable_error_type: {
         "wasi:io/streams.stream-error" => StreamError,
+        "wasi:filesystem/types.error-code" => crate::p2_fs::FsError,
     },
     with: {
         "wasi:io/error.error": IoError,
@@ -31,6 +32,8 @@ bindgen!({
         "wasi:io/streams.output-stream": Output,
         "wasi:cli/terminal-input.terminal-input": Terminal,
         "wasi:cli/terminal-output.terminal-output": Terminal,
+        "wasi:filesystem/types.descriptor": crate::p2_fs::Descriptor,
+        "wasi:filesystem/types.directory-entry-stream": crate::p2_fs::DirEntries,
     },
 });
 
@@ -46,19 +49,22 @@ pub struct State {
 }
 
 /// `wasi:io/error.error`: what went wrong, for `to-debug-string`.
-pub struct IoError(String);
+pub struct IoError(pub String, pub Option<wasi::filesystem::types::ErrorCode>);
 /// `wasi:io/poll.pollable`: ready now, or at an instant of the monotonic clock.
 pub enum Pollable {
     Ready,
     At(u64),
 }
-/// `wasi:io/streams.input-stream`.
+/// `wasi:io/streams.input-stream`: stdin, or a file descriptor (`p2_fs`) from `pos`.
 pub enum Input {
     Stdin,
+    File { fd: u32, pos: u64 },
 }
-/// `wasi:io/streams.output-stream`: stdout (1) or stderr (2).
+/// `wasi:io/streams.output-stream`: stdout (1) or stderr (2), or a file descriptor at `pos`, or
+/// at its end (`None`).
 pub enum Output {
     Stdio(usize),
+    File { fd: u32, pos: Option<u64> },
 }
 /// A terminal: stdin, stdout or stderr on the console or a pty.
 pub struct Terminal;
@@ -67,6 +73,8 @@ pub struct Terminal;
 pub enum StreamError {
     Closed,
     Failed(String),
+    /// A file's: Preview 1's errno, which `filesystem-error-code` tells.
+    File(i32),
     Trap(wasmtime::Error),
 }
 
@@ -247,8 +255,18 @@ impl wasi::io::streams::Host for State {
         match e {
             StreamError::Closed => Ok(wasi::io::streams::StreamError::Closed),
             StreamError::Failed(why) => Ok(wasi::io::streams::StreamError::LastOperationFailed(
-                self.table.push(IoError(why))?,
+                self.table.push(IoError(why, None))?,
             )),
+            StreamError::File(errno) => {
+                let code = match crate::p2_fs::code(errno) {
+                    crate::p2_fs::FsError::Code(c) => Some(c),
+                    crate::p2_fs::FsError::Trap(_) => None,
+                };
+                let e = IoError(alloc::format!("errno {errno}"), code);
+                Ok(wasi::io::streams::StreamError::LastOperationFailed(
+                    self.table.push(e)?,
+                ))
+            }
             StreamError::Trap(e) => Err(e),
         }
     }
@@ -267,6 +285,18 @@ impl State {
                 buf.truncate(n);
                 Ok(buf)
             }
+            &Input::File { fd, pos } => {
+                let data = self
+                    .file_read(fd, pos, len.min(CHUNK))
+                    .map_err(StreamError::File)?;
+                if data.is_empty() && len > 0 {
+                    return Err(StreamError::Closed);
+                }
+                if let Input::File { pos, .. } = self.table.get_mut(s)? {
+                    *pos += data.len() as u64;
+                }
+                Ok(data)
+            }
         }
     }
 
@@ -274,6 +304,12 @@ impl State {
         match self.table.get(s)? {
             Output::Stdio(n) => libos::stdio::write_fd(*n, data)
                 .map_err(|e| StreamError::Failed(alloc::format!("{e:?}")))?,
+            &Output::File { fd, pos } => {
+                self.file_write(fd, pos, data).map_err(StreamError::File)?;
+                if let Output::File { pos: Some(p), .. } = self.table.get_mut(s)? {
+                    *p += data.len() as u64;
+                }
+            }
         }
         Ok(())
     }

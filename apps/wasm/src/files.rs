@@ -31,29 +31,29 @@ use libos::{PollFd, Source};
 
 use crate::wasi::{EBADF, EFAULT, EINVAL, SUCCESS, WASI, Wasi, memory, refuel};
 
-const EACCES: i32 = 2;
-const EADDRINUSE: i32 = 3;
-const EAGAIN: i32 = 6;
-const ECONNREFUSED: i32 = 14;
-const ECONNRESET: i32 = 15;
-const EEXIST: i32 = 20;
-const EFBIG: i32 = 22;
-const EIO: i32 = 29;
-const EISDIR: i32 = 31;
-const EMFILE: i32 = 33;
-const ENAMETOOLONG: i32 = 37;
-const ENOENT: i32 = 44;
-const ENOMEM: i32 = 48;
-const ENOSPC: i32 = 51;
-const ENOTCONN: i32 = 53;
-const ENOTDIR: i32 = 54;
-const ENOTEMPTY: i32 = 55;
-const ENOTSOCK: i32 = 57;
-const ENOTSUP: i32 = 58;
-const ESPIPE: i32 = 70;
-const ETIMEDOUT: i32 = 73;
-const ENOTCAPABLE: i32 = 76;
-const ELOOP: i32 = 32;
+pub(crate) const EACCES: i32 = 2;
+pub(crate) const EADDRINUSE: i32 = 3;
+pub(crate) const EAGAIN: i32 = 6;
+pub(crate) const ECONNREFUSED: i32 = 14;
+pub(crate) const ECONNRESET: i32 = 15;
+pub(crate) const EEXIST: i32 = 20;
+pub(crate) const EFBIG: i32 = 22;
+pub(crate) const EIO: i32 = 29;
+pub(crate) const EISDIR: i32 = 31;
+pub(crate) const EMFILE: i32 = 33;
+pub(crate) const ENAMETOOLONG: i32 = 37;
+pub(crate) const ENOENT: i32 = 44;
+pub(crate) const ENOMEM: i32 = 48;
+pub(crate) const ENOSPC: i32 = 51;
+pub(crate) const ENOTCONN: i32 = 53;
+pub(crate) const ENOTDIR: i32 = 54;
+pub(crate) const ENOTEMPTY: i32 = 55;
+pub(crate) const ENOTSOCK: i32 = 57;
+pub(crate) const ENOTSUP: i32 = 58;
+pub(crate) const ESPIPE: i32 = 70;
+pub(crate) const ETIMEDOUT: i32 = 73;
+pub(crate) const ENOTCAPABLE: i32 = 76;
+pub(crate) const ELOOP: i32 = 32;
 
 /// `filetype` values.
 const UNKNOWN: u8 = 0;
@@ -65,10 +65,10 @@ const SYMBOLIC_LINK: u8 = 7;
 /// `lookupflags`: follow a symbolic link that is the path's last name.
 const LOOKUP_FOLLOW: u32 = 1;
 /// `oflags`.
-const O_CREAT: u32 = 1;
-const O_DIRECTORY: u32 = 2;
-const O_EXCL: u32 = 4;
-const O_TRUNC: u32 = 8;
+pub(crate) const O_CREAT: u32 = 1;
+pub(crate) const O_DIRECTORY: u32 = 2;
+pub(crate) const O_EXCL: u32 = 4;
+pub(crate) const O_TRUNC: u32 = 8;
 /// `fdflags`.
 const FD_APPEND: u16 = 1;
 const FD_DSYNC: u16 = 2;
@@ -196,7 +196,7 @@ pub const NAMES: &[&str] = &[
 /// seOS's own import module (`examples/wasm/src/lib.rs`).
 pub const SEOS: &str = "seos";
 
-enum Entry {
+pub(crate) enum Entry {
     /// stdin (0), stdout (1) or stderr (2), wherever the descriptor now is.
     Stdio(usize),
     /// A directory: the given one it lies in (index in `roots`) and its components below it;
@@ -216,28 +216,28 @@ enum Entry {
     Stream(TcpStream),
 }
 
-struct Desc {
-    entry: Entry,
+pub(crate) struct Desc {
+    pub(crate) entry: Entry,
     /// WASI `fdflags`.
-    flags: u16,
+    pub(crate) flags: u16,
 }
 
 pub struct Files {
     /// Each given directory: its path in the system, and the path the module sees.
-    roots: Vec<(String, String)>,
+    pub(crate) roots: Vec<(String, String)>,
     /// Indexed by descriptor.
-    fds: Vec<Option<Desc>>,
+    pub(crate) fds: Vec<Option<Desc>>,
     /// What the module was given; its `net` rules decide `listen` and `connect`.
     grants: sandbox::Grants,
 }
 
 /// A path below a directory descriptor: the given directory it is in, its components, its
 /// path in the system, and whether it ended with `/` (then it must be a directory).
-struct Resolved {
-    root: usize,
-    rel: Vec<String>,
-    host: String,
-    slash: bool,
+pub(crate) struct Resolved {
+    pub(crate) root: usize,
+    pub(crate) rel: Vec<String>,
+    pub(crate) host: String,
+    pub(crate) slash: bool,
 }
 
 impl Files {
@@ -255,7 +255,7 @@ impl Files {
         Files { roots, fds, grants }
     }
 
-    fn host(&self, root: usize, rel: &[String]) -> String {
+    pub(crate) fn host(&self, root: usize, rel: &[String]) -> String {
         let base = self.roots[root].0.trim_end_matches('/');
         match (base.is_empty(), rel.is_empty()) {
             (true, true) => String::from("/"),
@@ -268,11 +268,11 @@ impl Files {
         self.fds.get_mut(fd as usize)?.as_mut()
     }
 
-    fn get(&mut self, fd: u32) -> Option<&mut Entry> {
+    pub(crate) fn get(&mut self, fd: u32) -> Option<&mut Entry> {
         self.desc(fd).map(|d| &mut d.entry)
     }
 
-    fn add(&mut self, entry: Entry, flags: u16) -> Result<u32, i32> {
+    pub(crate) fn add(&mut self, entry: Entry, flags: u16) -> Result<u32, i32> {
         let desc = Some(Desc { entry, flags });
         if let Some(i) = self.fds.iter().position(Option::is_none) {
             self.fds[i] = desc;
@@ -288,7 +288,12 @@ impl Files {
     /// `path` below directory `dirfd`. `..` may not lead above `dirfd` itself (as cap-std):
     /// a directory descriptor is a capability for what is below it only. Symbolic links on the
     /// way are followed inside it (ADR-41), the last name only with `follow`.
-    fn resolve(&mut self, dirfd: u32, path: &str, follow: bool) -> Result<Resolved, i32> {
+    pub(crate) fn resolve(
+        &mut self,
+        dirfd: u32,
+        path: &str,
+        follow: bool,
+    ) -> Result<Resolved, i32> {
         let (root, base) = match self.get(dirfd) {
             Some(Entry::Dir { root, rel, .. }) => (*root, rel.clone()),
             Some(_) => return Err(ENOTDIR),
@@ -338,7 +343,7 @@ impl Files {
     }
 }
 
-fn errno(e: libos::Error) -> i32 {
+pub(crate) fn errno(e: libos::Error) -> i32 {
     use libos::Error::*;
     match e {
         NotFound => ENOENT,
@@ -454,7 +459,7 @@ fn now_wall(c: &mut Caller<'_, Wasi>) -> (u64, u32) {
 
 /// The times `fstflags` asks for: `ATIM` and `ATIM_NOW` together are wrong, as are unknown
 /// bits.
-type Times = (Option<(u64, u32)>, Option<(u64, u32)>);
+pub(crate) type Times = (Option<(u64, u32)>, Option<(u64, u32)>);
 fn times(c: &mut Caller<'_, Wasi>, atim: u64, mtim: u64, flags: u32) -> Result<Times, i32> {
     if flags & !(ATIM | ATIM_NOW | MTIM | MTIM_NOW) != 0
         || flags & (ATIM | ATIM_NOW) == ATIM | ATIM_NOW
@@ -478,7 +483,7 @@ fn times(c: &mut Caller<'_, Wasi>, atim: u64, mtim: u64, flags: u32) -> Result<T
 
 /// The times of what is at `host`: a symbolic link itself when it is one (ADR-41; the caller
 /// followed it already if asked to).
-fn set_times_path(host: &str, (atime, mtime): Times) -> i32 {
+pub(crate) fn set_times_path(host: &str, (atime, mtime): Times) -> i32 {
     if atime.is_none() && mtime.is_none() {
         return libos::fs::metadata(host).map_or_else(errno, |_| SUCCESS);
     }
@@ -899,56 +904,11 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
             }) else {
                 return EINVAL;
             };
-            let meta = libos::fs::metadata(&r.host);
-            let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
-            let exists = meta.is_ok();
-            let entry = if is_dir {
-                if oflags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
-                    return EEXIST;
-                }
-                if oflags & O_TRUNC != 0 || rights & right::FD_WRITE != 0 {
-                    return EISDIR;
-                }
-                Entry::Dir {
-                    root: r.root,
-                    rel: r.rel,
-                    preopen: false,
-                }
-            } else if oflags & O_DIRECTORY != 0 || r.slash {
-                return if exists { ENOTDIR } else { ENOENT };
-            } else {
-                use abi::fs::open;
-                let read = rights & right::FD_READ != 0;
-                let write = rights & right::FD_WRITE != 0;
-                let creating = oflags & O_CREAT != 0 && (!exists || oflags & O_EXCL != 0);
-                let mut flags = 0;
-                // `fs` creates and empties through a handle open for writing only.
-                if write || creating || oflags & O_TRUNC != 0 {
-                    flags |= open::WRITE;
-                }
-                if oflags & O_CREAT != 0 && flags & open::WRITE != 0 {
-                    flags |= open::CREATE;
-                }
-                if oflags & O_TRUNC != 0 {
-                    flags |= open::TRUNCATE;
-                }
-                if oflags & O_EXCL != 0 {
-                    flags |= open::EXCLUSIVE;
-                }
-                if fdflags & FD_APPEND != 0 {
-                    flags |= open::APPEND;
-                }
-                match File::open_flags(&r.host, flags) {
-                    Ok(file) => Entry::File {
-                        file,
-                        pos: 0,
-                        read,
-                        write,
-                    },
-                    Err(e) => return errno(e),
-                }
-            };
-            give(&mut c, entry, fdflags, out)
+            let (read, write) = (rights & right::FD_READ != 0, rights & right::FD_WRITE != 0);
+            match open(r, oflags, read, write, fdflags & FD_APPEND != 0) {
+                Ok(entry) => give(&mut c, entry, fdflags, out),
+                Err(e) => e,
+            }
         },
     )?;
     l.func_wrap(
@@ -1177,8 +1137,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
         |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
             &mut c, fd, at, len, false,
         ) {
-            Ok(r) if r.rel.is_empty() => EEXIST,
-            Ok(r) => libos::fs::create_dir(&r.host).map_or_else(errno, |()| SUCCESS),
+            Ok(r) => create_dir(&r).map_or_else(|e| e, |()| SUCCESS),
             Err(e) => e,
         },
     )?;
@@ -1188,9 +1147,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
         |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
             &mut c, fd, at, len, false,
         ) {
-            // The given directory itself is not the module's to remove.
-            Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
-            Ok(r) => libos::fs::remove_dir(&r.host).map_or_else(errno, |()| SUCCESS),
+            Ok(r) => remove_dir(&r).map_or_else(|e| e, |()| SUCCESS),
             Err(e) => e,
         },
     )?;
@@ -1200,13 +1157,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
         |mut c: Caller<'_, Wasi>, fd: u32, at: u32, len: u32| match path_at(
             &mut c, fd, at, len, false,
         ) {
-            Ok(r) if r.rel.is_empty() => ENOTCAPABLE,
-            Ok(r) => match libos::fs::metadata(&r.host) {
-                Ok(m) if m.is_dir() => EISDIR,
-                Ok(_) if r.slash => ENOTDIR,
-                Ok(_) => libos::fs::remove_file(&r.host).map_or_else(errno, |()| SUCCESS),
-                Err(e) => errno(e),
-            },
+            Ok(r) => unlink(&r).map_or_else(|e| e, |()| SUCCESS),
             Err(e) => e,
         },
     )?;
@@ -1228,15 +1179,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
                 (Ok(f), Ok(t)) => (f, t),
                 (Err(e), _) | (_, Err(e)) => return e,
             };
-            if from.rel.is_empty() || to.rel.is_empty() {
-                return ENOTCAPABLE;
-            }
-            match libos::fs::metadata(&from.host) {
-                Ok(m) if !m.is_dir() && (from.slash || to.slash) => return ENOTDIR,
-                Ok(_) => {}
-                Err(e) => return errno(e),
-            }
-            libos::fs::rename(&from.host, &to.host).map_or_else(errno, |()| SUCCESS)
+            rename(&from, &to).map_or_else(|e| e, |()| SUCCESS)
         },
     )?;
     // ADR-41: links. A hard link names the file (or symbolic link) itself: following one
@@ -1262,15 +1205,7 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
                 (Ok(f), Ok(t)) => (f, t),
                 (Err(e), _) | (_, Err(e)) => return e,
             };
-            if let Err(e) = new_name(&to) {
-                return e;
-            }
-            match libos::fs::metadata(&from.host) {
-                Ok(m) if from.slash && !m.is_dir() => return ENOTDIR,
-                Ok(_) => {}
-                Err(e) => return errno(e),
-            }
-            libos::fs::hard_link(&from.host, &to.host).map_or_else(errno, |()| SUCCESS)
+            link(&from, &to).map_or_else(|e| e, |()| SUCCESS)
         },
     )?;
     l.func_wrap(
@@ -1281,25 +1216,14 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
                 Ok(t) => t,
                 Err(e) => return e,
             };
-            // Never followed out of a directory given (`sandbox::follow`), and refused now if
-            // absolute, as wasmtime refuses it: it would name nothing a module holds.
-            if target.contains('\0') {
-                return EINVAL;
-            }
-            if target.is_empty() {
-                return ENOENT;
-            }
-            if target.starts_with('/') {
-                return ENOTCAPABLE;
-            }
-            let r = match path_at(&mut c, fd, at, len, false) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            if let Err(e) = new_name(&r) {
+            // The target is checked first, as.
+            if let Err(e) = symlink_target(&target) {
                 return e;
             }
-            libos::fs::symlink(&target, &r.host).map_or_else(errno, |()| SUCCESS)
+            match path_at(&mut c, fd, at, len, false) {
+                Ok(r) => symlink(&target, &r).map_or_else(|e| e, |()| SUCCESS),
+                Err(e) => e,
+            }
         },
     )?;
     l.func_wrap(
@@ -1334,9 +1258,131 @@ pub fn define(l: &mut Linker<Wasi>) -> Result<(), crate::engine::LinkError> {
     define_sockets(l)
 }
 
+/// What `path_open` (and Preview 2's `open-at`) opens at `r`: a directory, or a file for reading
+/// and/or writing; `oflags` as WASI's (`O_CREAT`...), `append` for `FD_APPEND`.
+pub(crate) fn open(
+    r: Resolved,
+    oflags: u32,
+    read: bool,
+    write: bool,
+    append: bool,
+) -> Result<Entry, i32> {
+    let meta = libos::fs::metadata(&r.host);
+    let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
+    let exists = meta.is_ok();
+    if is_dir {
+        if oflags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+            return Err(EEXIST);
+        }
+        if oflags & O_TRUNC != 0 || write {
+            return Err(EISDIR);
+        }
+        return Ok(Entry::Dir {
+            root: r.root,
+            rel: r.rel,
+            preopen: false,
+        });
+    }
+    if oflags & O_DIRECTORY != 0 || r.slash {
+        return Err(if exists { ENOTDIR } else { ENOENT });
+    }
+    use abi::fs::open;
+    let creating = oflags & O_CREAT != 0 && (!exists || oflags & O_EXCL != 0);
+    let mut flags = 0;
+    // `fs` creates and empties through a handle open for writing only.
+    if write || creating || oflags & O_TRUNC != 0 {
+        flags |= open::WRITE;
+    }
+    if oflags & O_CREAT != 0 && flags & open::WRITE != 0 {
+        flags |= open::CREATE;
+    }
+    if oflags & O_TRUNC != 0 {
+        flags |= open::TRUNCATE;
+    }
+    if oflags & O_EXCL != 0 {
+        flags |= open::EXCLUSIVE;
+    }
+    if append {
+        flags |= open::APPEND;
+    }
+    let file = File::open_flags(&r.host, flags).map_err(errno)?;
+    Ok(Entry::File {
+        file,
+        pos: 0,
+        read,
+        write,
+    })
+}
+
+pub(crate) fn create_dir(r: &Resolved) -> Result<(), i32> {
+    if r.rel.is_empty() {
+        return Err(EEXIST);
+    }
+    libos::fs::create_dir(&r.host).map_err(errno)
+}
+
+pub(crate) fn remove_dir(r: &Resolved) -> Result<(), i32> {
+    // The given directory itself is not the module's to remove.
+    if r.rel.is_empty() {
+        return Err(ENOTCAPABLE);
+    }
+    libos::fs::remove_dir(&r.host).map_err(errno)
+}
+
+pub(crate) fn unlink(r: &Resolved) -> Result<(), i32> {
+    if r.rel.is_empty() {
+        return Err(ENOTCAPABLE);
+    }
+    match libos::fs::metadata(&r.host).map_err(errno)? {
+        m if m.is_dir() => Err(EISDIR),
+        _ if r.slash => Err(ENOTDIR),
+        _ => libos::fs::remove_file(&r.host).map_err(errno),
+    }
+}
+
+pub(crate) fn rename(from: &Resolved, to: &Resolved) -> Result<(), i32> {
+    if from.rel.is_empty() || to.rel.is_empty() {
+        return Err(ENOTCAPABLE);
+    }
+    match libos::fs::metadata(&from.host).map_err(errno)? {
+        m if !m.is_dir() && (from.slash || to.slash) => Err(ENOTDIR),
+        _ => libos::fs::rename(&from.host, &to.host).map_err(errno),
+    }
+}
+
+pub(crate) fn link(from: &Resolved, to: &Resolved) -> Result<(), i32> {
+    new_name(to)?;
+    match libos::fs::metadata(&from.host).map_err(errno)? {
+        m if from.slash && !m.is_dir() => Err(ENOTDIR),
+        _ => libos::fs::hard_link(&from.host, &to.host).map_err(errno),
+    }
+}
+
+/// A symbolic link at `r` to `target`. Never followed out of a directory given
+/// (`sandbox::follow`), and refused now if absolute, as wasmtime refuses it: it would name
+/// nothing a module holds.
+pub(crate) fn symlink(target: &str, r: &Resolved) -> Result<(), i32> {
+    symlink_target(target)?;
+    new_name(r)?;
+    libos::fs::symlink(target, &r.host).map_err(errno)
+}
+
+pub(crate) fn symlink_target(target: &str) -> Result<(), i32> {
+    if target.contains('\0') {
+        return Err(EINVAL);
+    }
+    if target.is_empty() {
+        return Err(ENOENT);
+    }
+    if target.starts_with('/') {
+        return Err(ENOTCAPABLE);
+    }
+    Ok(())
+}
+
 /// Whether a link (symbolic or hard) may be made at `r`: not the directory given itself, and a
 /// name ending in `/` names a directory, which a link cannot be (as Linux answers).
-fn new_name(r: &Resolved) -> Result<(), i32> {
+pub(crate) fn new_name(r: &Resolved) -> Result<(), i32> {
     if r.rel.is_empty() {
         return Err(EEXIST);
     }

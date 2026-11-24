@@ -2169,12 +2169,37 @@ fn aot_checks() -> Result {
     // ADR-43: a WASI Preview 2 component; `run` sends it to /bin/aot by itself.
     // Its `exit(3)` ends with 1: WASI 0.2's `exit` takes ok or error (`exit-with-code` is still
     // unstable), as on Wasmtime elsewhere.
-    let out = ssh(&format!("run {w}/p2/hello.wasm a b; echo code=$?"))?;
-    for want in ["hello from wasm", "arg 2: b", "code=1"] {
-        if !out.contains(want) {
-            return Err(format!("aot: component: no {want:?} in {out:?}"));
+    let p = format!("{w}/p2");
+    let components: [(String, &[&str]); 5] = [
+        (
+            format!("run {p}/hello.wasm a b; echo code=$?"),
+            &["hello from wasm", "arg 2: b", "code=1"],
+        ),
+        (
+            format!("run --env HOME=/h {p}/probe2.wasm"),
+            &["wall clock: ok", "sleep: ok", "env HOME: /h", "to stderr"],
+        ),
+        // wasi:filesystem, in memory and on ext2; every way out of the box blocked.
+        (
+            format!("rm -r /tmp/pbox; mkdir /tmp/pbox; run --dir /tmp/pbox:/ {p}/files.wasm"),
+            &["files: all ok"],
+        ),
+        (
+            format!("rm -r /root/pbox; mkdir /root/pbox; run --dir /root/pbox:/ {p}/files.wasm"),
+            &["files: all ok"],
+        ),
+        (
+            format!("run --dir {w}/box:/ {p}/escape2.wasm"),
+            &["inside: ok", "hard link in: ok", "escape2: all blocked"],
+        ),
+    ];
+    for (cmd, wants) in components {
+        let out = ssh(&cmd)?;
+        if let Some(missing) = wants.iter().find(|w| !out.contains(*w)) {
+            return Err(format!("aot: component: {cmd}: no {missing:?} in {out:?}"));
         }
     }
+    println!("aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2: ok");
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
     // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
     let out = ssh(&format!(
@@ -5674,25 +5699,22 @@ fn install_programs(tree: &Path) -> Result {
         fs::copy(&built, modules.join(format!("{m}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
-    // ADR-43: the same hello as a WASI Preview 2 component (wasm32-wasip2).
-    sh(cargo()
-        .args([
-            "build",
-            "-q",
-            "--release",
-            "--target",
-            "wasm32-wasip2",
-            "--bin",
-            "hello",
-            "--manifest-path",
-        ])
+    // ADR-43: WASI Preview 2 components (wasm32-wasip2) in /usr/share/wasm/p2.
+    const P2: [&str; 4] = ["hello", "files", "escape2", "probe2"];
+    let mut build = cargo();
+    build.args(["build", "-q", "--release", "--target", "wasm32-wasip2"]);
+    for m in P2 {
+        build.args(["--bin", m]);
+    }
+    sh(build
+        .arg("--manifest-path")
         .arg(root().join("tests/wasm/Cargo.toml")))?;
     fs::create_dir_all(modules.join("p2")).map_err(|e| e.to_string())?;
-    fs::copy(
-        root().join("tests/wasm/target/wasm32-wasip2/release/hello.wasm"),
-        modules.join("p2/hello.wasm"),
-    )
-    .map_err(|e| format!("p2/hello.wasm: {e}"))?;
+    for m in P2 {
+        let built = root().join(format!("tests/wasm/target/wasm32-wasip2/release/{m}.wasm"));
+        fs::copy(&built, modules.join(format!("p2/{m}.wasm")))
+            .map_err(|e| format!("{}: {e}", built.display()))?;
+    }
     // beat's manifest (a daemon in the tests); escape's box, with a symbolic link
     // out of it to /etc (fs follows none).
     fs::write(
