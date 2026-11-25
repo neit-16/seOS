@@ -670,12 +670,43 @@ fn host_port(authority: &str, default: u16) -> Option<(String, u16)> {
 type FieldList = Vec<(String, Vec<u8>)>;
 
 /// An HTTP/1.1 connection being read: what came after the header section is kept.
-struct Conn {
-    s: TcpStream,
+struct Conn<S: Io> {
+    s: S,
     buf: Vec<u8>,
 }
 
-impl Conn {
+/// A connection read and written by `Conn`: plain TCP, or TLS (`https://`).
+trait Io {
+    /// Up to `buf.len()` bytes; 0 at the end (the peer closed); `Err` if it failed.
+    fn get(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
+    fn put(&mut self, data: &[u8]) -> Result<(), ()>;
+}
+
+impl Io for TcpStream {
+    fn get(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        match self.read(buf) {
+            Err(libos::Error::Closed) => Ok(0),
+            r => r.map_err(drop),
+        }
+    }
+    fn put(&mut self, data: &[u8]) -> Result<(), ()> {
+        self.write_all(data).map_err(drop)
+    }
+}
+
+impl Io for tls::TlsStream {
+    fn get(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        match self.read(buf) {
+            Err(tls::Error::Closed | tls::Error::Net(libos::Error::Closed)) => Ok(0),
+            r => r.map_err(drop),
+        }
+    }
+    fn put(&mut self, data: &[u8]) -> Result<(), ()> {
+        self.write_all(data).map_err(drop)
+    }
+}
+
+impl<S: Io> Conn<S> {
     /// The start line and the header fields (names lowercase).
     fn head(&mut self) -> Result<(String, FieldList), ErrorCode> {
         let end = loop {
@@ -686,7 +717,7 @@ impl Conn {
                 return Err(ErrorCode::HttpResponseHeaderSectionSize(None));
             }
             let mut chunk = [0u8; 4096];
-            match self.s.read(&mut chunk) {
+            match self.s.get(&mut chunk) {
                 Ok(0) => return Err(ErrorCode::HttpResponseIncomplete),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
                 Err(_) => return Err(ErrorCode::ConnectionTerminated),
@@ -706,13 +737,12 @@ impl Conn {
 
     fn more(&mut self) -> Result<bool, ErrorCode> {
         let mut chunk = [0u8; 16 << 10];
-        match self.s.read(&mut chunk) {
+        match self.s.get(&mut chunk) {
             Ok(0) => Ok(false),
             Ok(n) => {
                 self.buf.extend_from_slice(&chunk[..n]);
                 Ok(true)
             }
-            Err(libos::Error::Closed) => Ok(false),
             Err(_) => Err(ErrorCode::ConnectionTerminated),
         }
     }
@@ -781,17 +811,18 @@ impl Conn {
 impl State {
     /// Sends `req` and reads the answer (`future-incoming-response.get`).
     fn send(&mut self, req: OutRequest, timeout: Option<u64>) -> Result<InResponse, ErrorCode> {
-        match &req.scheme {
-            None | Some(Scheme::Http) => {}
-            // shortcut: no TLS here yet; add it with `crates/tls` when a component needs it.
-            Some(_) => {
-                return Err(ErrorCode::InternalError(Some(
-                    "only http:// is offered".into(),
-                )));
+        let https = match &req.scheme {
+            None | Some(Scheme::Http) => false,
+            Some(Scheme::Https) => true,
+            Some(Scheme::Other(s)) => {
+                return Err(ErrorCode::InternalError(Some(alloc::format!(
+                    "{s}: only http and https are offered"
+                ))));
             }
-        }
+        };
         let authority = req.authority.clone().unwrap_or_default();
-        let (host, port) = host_port(&authority, 80).ok_or(ErrorCode::HttpRequestUriInvalid)?;
+        let (host, port) = host_port(&authority, if https { 443 } else { 80 })
+            .ok_or(ErrorCode::HttpRequestUriInvalid)?;
         if !self
             .wasi
             .files
@@ -800,13 +831,6 @@ impl State {
         {
             return Err(ErrorCode::HttpRequestDenied);
         }
-        let wait = timeout.map(core::time::Duration::from_nanos);
-        let s = TcpStream::connect_host(&host, port, wait).map_err(|e| match e {
-            libos::Error::Refused => ErrorCode::ConnectionRefused,
-            libos::Error::TimedOut => ErrorCode::ConnectionTimeout,
-            libos::Error::NotFound => ErrorCode::DestinationNotFound,
-            _ => ErrorCode::DestinationUnavailable,
-        })?;
         let body = core::mem::take(&mut self.http.bodies[req.body]);
         let mut head = alloc::format!(
             "{} {} HTTP/1.1\r\nhost: {authority}\r\n",
@@ -822,21 +846,26 @@ impl State {
             head.push_str(&alloc::format!("content-length: {}\r\n", body.len()));
         }
         head.push_str("connection: close\r\n\r\n");
-        let mut conn = Conn { s, buf: Vec::new() };
-        conn.s
-            .write_all(head.as_bytes())
-            .and_then(|()| conn.s.write_all(&body))
-            .map_err(|_| ErrorCode::ConnectionTerminated)?;
-        let (start, fields) = conn.head()?;
-        let status: u16 = start
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or(ErrorCode::HttpProtocolError)?;
-        let data = if matches!(req.method, Method::Head) || status == 204 || status == 304 {
-            Vec::new()
+        let bodyless = matches!(req.method, Method::Head);
+        let wait = timeout.map(core::time::Duration::from_nanos);
+        let net = |e: libos::Error| match e {
+            libos::Error::Refused => ErrorCode::ConnectionRefused,
+            libos::Error::TimedOut => ErrorCode::ConnectionTimeout,
+            libos::Error::NotFound => ErrorCode::DestinationNotFound,
+            _ => ErrorCode::DestinationUnavailable,
+        };
+        let (status, fields, data) = if https {
+            let s = tls::TlsStream::connect(&host, port, &extra_roots(), wait).map_err(
+                |e| match e {
+                    tls::Error::Net(e) => net(e),
+                    e if e.is_certificate() => ErrorCode::TlsCertificateError,
+                    _ => ErrorCode::TlsProtocolError,
+                },
+            )?;
+            exchange(Conn { s, buf: Vec::new() }, &head, &body, bodyless)?
         } else {
-            conn.body(&fields, true)?
+            let s = TcpStream::connect_host(&host, port, wait).map_err(net)?;
+            exchange(Conn { s, buf: Vec::new() }, &head, &body, bodyless)?
         };
         let headers = self.new_fields(fields);
         let body = self.new_body(data);
@@ -845,6 +874,45 @@ impl State {
             headers,
             body: Some(body),
         })
+    }
+}
+
+/// Sends a request's `head` and `body` on `conn` and reads the answer: its status, header
+/// fields and body (none for `bodyless`, a HEAD).
+fn exchange<S: Io>(
+    mut conn: Conn<S>,
+    head: &str,
+    body: &[u8],
+    bodyless: bool,
+) -> Result<(u16, FieldList, Vec<u8>), ErrorCode> {
+    conn.s
+        .put(head.as_bytes())
+        .and_then(|()| conn.s.put(body))
+        .map_err(|()| ErrorCode::ConnectionTerminated)?;
+    let (start, fields) = conn.head()?;
+    let status: u16 = start
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or(ErrorCode::HttpProtocolError)?;
+    let data = if bodyless || status == 204 || status == 304 {
+        Vec::new()
+    } else {
+        conn.body(&fields, true)?
+    };
+    Ok((status, fields, data))
+}
+
+/// Certificate authorities trusted beside Mozilla's roots for `https://`: those of
+/// `/etc/ssl/ca.pem`, when root owns it and nobody else may write it (as `/etc/aot-keys`).
+fn extra_roots() -> Vec<tls::Certificate> {
+    const CA: &str = "/etc/ssl/ca.pem";
+    match libos::fs::metadata(CA) {
+        Ok(m) if m.uid == 0 && m.perm & 0o022 == 0 => libos::fs::read(CA)
+            .ok()
+            .and_then(|pem| tls::certificates(&pem).ok())
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -877,7 +945,10 @@ pub fn read_request(
     (r, conn.s)
 }
 
-fn read_into(state: &mut State, conn: &mut Conn) -> Result<Resource<InRequest>, Option<u16>> {
+fn read_into(
+    state: &mut State,
+    conn: &mut Conn<TcpStream>,
+) -> Result<Resource<InRequest>, Option<u16>> {
     let (start, fields) = conn.head().map_err(|_| None)?;
     let mut words = start.split_whitespace();
     let (Some(method), Some(target), Some(version)) = (words.next(), words.next(), words.next())

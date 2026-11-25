@@ -1,5 +1,10 @@
 # Changelog
 
+## earlier (in progress)
+
+- Components' outgoing `wasi:http` requests may use `https://` (`crates/tls`: Mozilla's roots, plus `/etc/ssl/ca.pem` when root owns it). An untrusted certificate is `TLS-certificate-error`. `/bin/aot` is about 2 MiB.
+- `bench`: `tls_connect_us` is the fastest of three handshakes a boot (one varied from 1.8 to 23 ms with the same code). `budget.json` is now the earlier sizes.
+
 ## WASI Preview 2 components
 
 - Components built for WASI 0.2 (`wasm32-wasip2`) run on `/bin/aot` (ADR-43): `wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`, `wasi:filesystem`, `wasi:sockets` (TCP, UDP, name lookup) and `wasi:http`. `run app.wasm` sees a component and hands it to `/bin/aot`; `cargo xtask aot` compiles and signs components as modules.

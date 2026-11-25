@@ -53,7 +53,7 @@ The edge ecosystem builds components for WASI 0.2 (`wasm32-wasip2`): `wasi:http`
 - **Outgoing:**
   - HTTP/1.1, to hosts a `connect tcp` rule allows, by the name the component gives.
   - The request goes out when the component asks for the response, so its body is complete by then.
-  - `http://` only for now (no TLS).
+  - `http://`, and `https://` through `crates/tls`: Mozilla's roots, plus the authorities in `/etc/ssl/ca.pem` when root owns it and nobody else may write it. A refused certificate is `TLS-certificate-error`.
 - Headers and bodies live in the store; a body holds at most 64 MiB.
 
 ### `exec` in `init` (the maintainer's choice)
@@ -66,9 +66,8 @@ The edge ecosystem builds components for WASI 0.2 (`wasm32-wasip2`): `wasi:http`
 
 - Components built with `wasm32-wasip2` (Rust) or the `wasi` crate run unchanged, as long as their imports are in the world. A missing interface fails to link, with Wasmtime naming it.
 - The official `wasi-testsuite` has no Preview 2 set. Its Rust tests built for `wasm32-wasip2` (`tests/wasi-testsuite-p2`) pass 46 of 46 as components.
-- `/bin/aot` grows from 527 KiB to about 1.3 MiB. The maintainer raised the budgets: `/bin/aot` to 4 MiB, `/bin` to 8 MiB.
+- `/bin/aot` grows from 527 KiB to about 1.3 MiB, and to about 2 MiB with TLS. The maintainer raised the budgets: `/bin/aot` to 4 MiB, `/bin` to 8 MiB.
 - What is not offered yet:
-  - `https://` for outgoing requests;
   - `wasi:http` request bodies streamed rather than read whole;
   - `poll` on stdin together with sockets (stdin is reported ready);
   - WASI 0.3 (async).

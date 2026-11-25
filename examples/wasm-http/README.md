@@ -9,6 +9,7 @@ ADR-43). It is on the seOS disk in `/usr/share/wasm/examples`.
 | `GET /` | A greeting |
 | `GET /echo...` | The method, path and headers it was sent |
 | `GET /proxy/HOST:PORT` | Fetches `http://HOST:PORT/` through `wasi:http/outgoing-handler` and says what came back. A `connect tcp HOST:PORT` rule must allow it |
+| `GET /proxy-https/HOST:PORT` | The same over `https://`: the certificate must be from a trusted authority (Mozilla's roots, or `/etc/ssl/ca.pem`) |
 
 ## Building and running
 

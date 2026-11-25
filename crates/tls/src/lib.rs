@@ -91,6 +91,14 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// whether the server's certificate was refused (not trusted, expired, for
+    /// another name...), as opposed to a failed connection or protocol.
+    pub fn is_certificate(&self) -> bool {
+        matches!(self, Error::Tls(rustls::Error::InvalidCertificate(_)))
+    }
+}
+
 pub type Result<T> = core::result::Result<T, Error>;
 pub type Certificate = CertificateDer<'static>;
 

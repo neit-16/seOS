@@ -2240,6 +2240,21 @@ fn aot_checks() -> Result {
             ],
         ),
     ];
+    // `https://` from a component: the host's test CA trusted through
+    // /etc/ssl/ca.pem (root's), a certificate it signed accepted, a self-signed one refused.
+    let https = format!(
+        "fetch -o /etc/ssl/ca.pem http://10.0.2.2:18081/ca.pem; run --net 'listen tcp 8083' \
+         --net 'connect tcp 10.0.2.2:18443' --net 'connect tcp 10.0.2.2:18445' {w}/examples/hello_http.wasm & \
+         sleep 2; fetch http://localhost:8083/proxy-https/10.0.2.2:18443; \
+         fetch http://localhost:8083/proxy-https/10.0.2.2:18445; kill aot; rm /etc/ssl/ca.pem"
+    );
+    let components = components.into_iter().chain([(
+        https,
+        &[
+            "proxy: 10.0.2.2:18443 answered",
+            "proxy: 10.0.2.2:18445: ErrorCode::TlsCertificateError",
+        ][..],
+    )]);
     for (cmd, wants) in components {
         let out = ssh(&cmd)?;
         if let Some(missing) = wants.iter().find(|w| !out.contains(*w)) {
@@ -2247,7 +2262,7 @@ fn aot_checks() -> Result {
         }
     }
     println!(
-        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), crash (134/152), hello_http (served, proxy, refused): ok"
+        "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), crash (134/152), hello_http (served, proxy, refused, https): ok"
     );
     // stdin from a pipe or a file reaches the module across `exec` (the tokens of the
     // streams outlive the program replaced until the new one has them: `init::EXEC_DONE`).

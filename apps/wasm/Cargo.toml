@@ -12,3 +12,5 @@ abi.workspace = true
 # ADR-43: WASI Preview 2 components.
 wasmtime = { workspace = true, features = ["runtime", "component-model"] }
 aotfile.workspace = true
+# `https://` for components' outgoing wasi:http requests (/bin/aot only).
+tls.workspace = true

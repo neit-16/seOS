@@ -826,6 +826,8 @@ pub fn quick() -> Result {
         Ok(line) => format!("{}; echo @@done\r", line.replace(" ;; ", "\r")),
         Err(_) => String::from("echo @@done\r"),
     };
+    // the host's TLS servers, for components' `https://` requests.
+    super::tls_server()?;
     let r = build(Platform::Qemu, false, false).and_then(|loader| {
         disk_image(&qemu_disk(), None)?;
         boot(

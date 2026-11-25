@@ -2,7 +2,8 @@
 //! - `GET /`: a greeting;
 //! - `GET /echo...`: the method, path and headers it was sent;
 //! - `GET /proxy/HOST:PORT`: fetches `http://HOST:PORT/` through `wasi:http/outgoing-handler`
-//!   (a `net` rule `connect tcp HOST:PORT` must allow it) and says what came back.
+//!   (a `net` rule `connect tcp HOST:PORT` must allow it) and says what came back;
+//!   `/proxy-https/HOST:PORT` the same over `https://`.
 use wasi::exports::http::incoming_handler::Guest;
 use wasi::http::outgoing_handler;
 use wasi::http::types::{
@@ -19,9 +20,10 @@ impl Guest for HelloHttp {
         let path = request.path_with_query().unwrap_or_default();
         let (status, text) = match (request.method(), path.as_str()) {
             (Method::Get, "/") => (200, String::from("Hello from a WASI 0.2 component on seOS\n")),
-            (Method::Get, p) if p.starts_with("/proxy/") => {
-                let to = &p["/proxy/".len()..];
-                match fetch(to, "/") {
+            (Method::Get, p) if p.starts_with("/proxy/") || p.starts_with("/proxy-https/") => {
+                let https = p.starts_with("/proxy-https/");
+                let to = p.split_once('/').map_or("", |x| x.1).split_once('/').map_or("", |x| x.1);
+                match fetch(if https { Scheme::Https } else { Scheme::Http }, to, "/") {
                     Ok((status, n)) => (200, format!("proxy: {to} answered {status} with {n} bytes\n")),
                     Err(e) => (502, format!("proxy: {to}: {e}\n")),
                 }
@@ -48,9 +50,9 @@ impl Guest for HelloHttp {
 }
 
 /// GET `path` from `authority`: the status and the body's length.
-fn fetch(authority: &str, path: &str) -> Result<(u16, usize), String> {
+fn fetch(scheme: Scheme, authority: &str, path: &str) -> Result<(u16, usize), String> {
     let req = OutgoingRequest::new(Fields::new());
-    req.set_scheme(Some(&Scheme::Http)).unwrap();
+    req.set_scheme(Some(&scheme)).unwrap();
     req.set_authority(Some(authority)).unwrap();
     req.set_path_with_query(Some(path)).unwrap();
     let future = outgoing_handler::handle(req, None).map_err(|e| format!("{e:?}"))?;

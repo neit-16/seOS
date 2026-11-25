@@ -2456,6 +2456,7 @@ dependencies = [
  "aotfile",
  "libos",
  "sandbox",
+ "tls",
  "wasmi",
  "wasmtime",
 ]

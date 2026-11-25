@@ -171,7 +171,7 @@ $ scp -P 2222 target/wasm32-wasip2/release/app.wasm target/wasm32-wasip2/release
 | `wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random` | All of them. `exit` ends with 0 or 1 (`exit-with-code` is still unstable in WASI 0.2) |
 | `wasi:filesystem` | The directories given (`--dir`, `dirs`), as for a module: nothing above them is reachable |
 | `wasi:sockets` | TCP, UDP and name lookup, as the `net` rules allow (below) |
-| `wasi:http` | Served (`incoming-handler`) and outgoing requests (`outgoing-handler`, `http://` only) |
+| `wasi:http` | Served (`incoming-handler`) and outgoing requests (`outgoing-handler`, `http://` and `https://`) |
 
 The rules, limits and exit codes are a module's: `--memory`, `--fuel`, 134 for a trap, 152 for the CPU limit.
 
@@ -189,6 +189,8 @@ The rules, limits and exit codes are a module's: `--memory`, `--fuel`, 134 for a
 
 Then open http://localhost:8080 on the Mac. A request that traps is answered 500 and the server goes on. Outgoing requests go only where a `connect tcp` rule allows; others fail with `HTTP-request-denied`. The example's source is `examples/wasm-http`.
 
+`https://` requests check the server's certificate against Mozilla's roots and the system clock, as `fetch` does. To trust your own certificate authority too, put it in `/etc/ssl/ca.pem` (PEM, owned by root and writable by root only; otherwise it is ignored). A certificate that is not trusted fails the request with `TLS-certificate-error`.
+
 **From `seos.listen`/`seos.connect` to `wasi:sockets`.** Preview 1 has no socket calls, so seOS's modules used the `seos` import module. Built for `wasm32-wasip2`, the standard library's sockets work directly and the `seos` helper is not needed:
 
 | Preview 1 module (`wasm32-wasip1`) | Component (`wasm32-wasip2`) |
@@ -203,7 +205,6 @@ The manifest stays the same (`net = ["listen tcp 8000", "connect tcp example.com
 **The official tests.** The `wasi-testsuite` has no Preview 2 set of its own. Its Rust tests, built for `wasm32-wasip2`, pass 46 of 46 as components on seOS (`cargo xtask wasi-test`).
 
 Not offered yet:
-- `https://` for outgoing requests;
 - request bodies streamed (a body is read whole, at most 64 MiB);
 - waiting on stdin and a socket in one `poll`;
 - WASI 0.3.
