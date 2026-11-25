@@ -5276,6 +5276,10 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("> "),
                 Step::Send("fetch -o /tmp/ca.pem http://10.0.2.2:18081/ca.pem\r"),
                 Step::Expect("> "),
+                // three handshakes, the fastest kept (`fetch_metrics`): one varied
+                // from 1.8 to 23 ms with the same code, as the Mac's TLS server was busy.
+                Step::Send("fetch -v --cacert /tmp/ca.pem -o /tmp/t https://10.0.2.2:18443/bytes/10; fetch -v --cacert /tmp/ca.pem -o /tmp/t https://10.0.2.2:18443/bytes/10\r"),
+                Step::Expect("> "),
                 Step::Send("fetch -v --cacert /tmp/ca.pem -o /root/b https://10.0.2.2:18443/bytes/20000000\r"),
                 Step::Expect("fetch: body in "),
                 Step::Expect("> "),
@@ -5380,8 +5384,8 @@ fn bench(runs: usize, save: bool) -> Result {
     }
 }
 
-/// `fetch -v`'s lines as metrics: `tls_connect_us` (TCP connect and TLS handshake) and
-/// `https_mbps`.
+/// `fetch -v`'s lines as metrics: `tls_connect_us` (TCP connect and TLS handshake: the fastest
+/// of the session's) and `https_mbps` (the last HTTPS body: the large one).
 fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
     let number = |l: &str, after: &str| -> Option<u64> {
         let rest = &l[l.find(after)? + after.len()..];
@@ -5391,6 +5395,7 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
             .ok()
     };
     let mut m = Vec::new();
+    let (mut tls, mut https) = (None::<u64>, None);
     // Whose body the next "body in" line is: the HTTPS server's, or web.wasm's.
     let mut body = "https_mbps";
     for l in out.lines() {
@@ -5399,10 +5404,16 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
         }
         if l.contains("fetch: connected to 10.0.2.2:18443") {
             body = "https_mbps";
-            m.extend(number(l, " in ").map(|v| ("tls_connect_us".to_string(), v)));
+            if let Some(v) = number(l, " in ") {
+                tls = Some(tls.map_or(v, |t: u64| t.min(v)));
+            }
         }
         if l.starts_with("fetch: body in ") {
-            m.extend(number(l, ", ").map(|v| (body.to_string(), v)));
+            match number(l, ", ") {
+                Some(v) if body == "https_mbps" => https = Some(v),
+                Some(v) => m.push((body.to_string(), v)),
+                None => {}
+            }
         }
         // `time run hello.wasm`, the only `time` in the session.
         if let Some(ms) = l
@@ -5414,6 +5425,8 @@ fn fetch_metrics(out: &str) -> Vec<(String, u64)> {
             m.push(("wasm_start_us".to_string(), (ms * 1000.0) as u64));
         }
     }
+    m.extend(tls.map(|v| ("tls_connect_us".to_string(), v)));
+    m.extend(https.map(|v| ("https_mbps".to_string(), v)));
     m
 }
 
@@ -6864,6 +6877,24 @@ fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_metrics_keeps_the_fastest_handshake() {
+        let out = "fetch: connected to 10.0.2.2:18443 (10.0.2.2:18443) in 14807 us\n\
+                   fetch: body in 90 us, 0 MB/s\n\
+                   fetch: connected to 10.0.2.2:18443 (10.0.2.2:18443) in 1789 us\n\
+                   fetch: body in 80 us, 0 MB/s\n\
+                   fetch: connected to 10.0.2.2:18443 (10.0.2.2:18443) in 2139 us\n\
+                   fetch: body in 330000 us, 60 MB/s\n\
+                   fetch: connected to localhost:80 (127.0.0.1:80) in 300 us\n\
+                   fetch: body in 25000 us, 320 MB/s\n";
+        let m = fetch_metrics(out);
+        let get = |k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+        assert_eq!(get("tls_connect_us"), Some(1789));
+        assert_eq!(get("https_mbps"), Some(60));
+        assert_eq!(get("wasm_http_mbps"), Some(320));
+        assert_eq!(m.iter().filter(|(n, _)| n == "https_mbps").count(), 1);
+    }
 
     #[test]
     fn reads_cpu_lines() {
