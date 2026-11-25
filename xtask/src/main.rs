@@ -5362,13 +5362,6 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
-                // ADR-44: TCP with a packet-filter plugin (`count`), on each engine.
-                Step::Send("cp /usr/share/wasm/netfilter/count.wasm /tmp/nf-count.wasm; netbench --plugin wasmi /tmp/nf-count.wasm\r"),
-                Step::Expect("netbench: plugin wasmi"),
-                Step::Expect("> "),
-                Step::Send("netbench --plugin aot /usr/share/wasm/netfilter/count.wasm\r"),
-                Step::Expect("netbench: plugin aot"),
-                Step::Expect("> "),
                 Step::Send("nettest\r"),
                 Step::Expect("nettest: "),
                 Step::Expect("> "),
@@ -5383,6 +5376,15 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("> "),
                 Step::Send("time run /usr/share/wasm/hello.wasm\r"),
                 Step::Expect("real "),
+                Step::Expect("> "),
+                // ADR-44: TCP with a packet-filter plugin (`count`), on each engine. After
+                // `time run`: the plugin's host loads /bin/wasm, which a cold start
+                // must not find in the cache.
+                Step::Send("cp /usr/share/wasm/netfilter/count.wasm /tmp/nf-count.wasm; netbench --plugin wasmi /tmp/nf-count.wasm\r"),
+                Step::Expect("netbench: plugin wasmi"),
+                Step::Expect("> "),
+                Step::Send("netbench --plugin aot /usr/share/wasm/netfilter/count.wasm\r"),
+                Step::Expect("netbench: plugin aot"),
                 Step::Expect("> "),
                 // the CPU benchmarks, native then as a module (same source).
                 Step::Send("cpubench\r"),

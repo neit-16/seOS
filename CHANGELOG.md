@@ -1,5 +1,10 @@
 # Changelog
 
+## earlier (in progress)
+
+- `bench`: the plugin benchmark runs after `time run hello.wasm`, which it had warmed (`wasm_start_us` is a cold start again); `poll_wake_us` is the median of ten wakes a boot.
+- The plugin SDK (`examples/wasm-netfilter/netfilter`) reads ports after IPv6 extension headers; host tests.
+
 ## packet-filter plugins in WebAssembly
 
 - Packet-filter plugins in WebAssembly (ADR-44): `fw plugin load [--fail closed] plugin.wasm [config]`, `fw plugin unload`, `fw plugin list`. A plugin sees each frame's first 128 bytes, in and out, and passes, drops or marks it; it runs in its own process on `wasmi`, or on `aot` when a signed `.aot` is beside it. A plugin that crashes, loops or takes over 100 ms costs its default (pass, or drop with `--fail closed`); the network goes on. Examples: `block` (CIDR lists), `ratelimit`, `count` (`examples/wasm-netfilter`, `/usr/share/wasm/netfilter`).

@@ -1111,12 +1111,18 @@ fn nettest() -> i64 {
             "timeout length",
             libos::now() - t >= Duration::from_millis(50),
         );
-        let t = libos::now();
-        c.write_all(b"x")?;
-        let n = poll(&mut fds, Some(Duration::from_secs(2)))?;
-        println!("METRIC poll_wake_us={}", (libos::now() - t).as_micros());
-        good &= check("poll wakes", n == 1 && fds[0].ready & READ != 0);
-        good &= check("read after poll", s.read(&mut buf)? == 1);
+        // ten wakes, the median: one varied with how the host ran the VM.
+        let mut wakes = alloc::vec::Vec::new();
+        for _ in 0..10 {
+            let t = libos::now();
+            c.write_all(b"x")?;
+            let n = poll(&mut fds, Some(Duration::from_secs(2)))?;
+            wakes.push((libos::now() - t).as_micros());
+            good &= check("poll wakes", n == 1 && fds[0].ready & READ != 0);
+            good &= check("read after poll", s.read(&mut buf)? == 1);
+        }
+        wakes.sort_unstable();
+        println!("METRIC poll_wake_us={}", wakes[wakes.len() / 2]);
 
         // A pipe and a socket in one poll: only the pipe is ready.
         let (mut r, mut w) = libos::fs::pipe()?;

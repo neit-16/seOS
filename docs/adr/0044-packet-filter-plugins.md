@@ -74,4 +74,4 @@ fw plugin list                                         # frames seen, passed, dr
   - more than one plugin at a time;
   - plugins that change frames;
   - frames beyond their first 128 bytes;
-  - IPv4 options and IPv6 extension headers, which the SDK does not skip.
+  - IPv6 extension headers beyond the first 128 bytes. The SDK reads the transport ports after IPv4 options (from the header length) and,, after IPv6 extension headers (hop-by-hop, routing, fragment, destination options).

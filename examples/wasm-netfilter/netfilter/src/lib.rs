@@ -12,7 +12,7 @@
 //!
 //! `export!` makes what the host calls: `buffer` (64 KiB the host writes into), `init` (the
 //! config) and `filter` (a batch). Build for `wasm32-wasip1` as a `cdylib`; no WASI is imported.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 pub const IN: u8 = 0;
 pub const OUT: u8 = 1;
@@ -98,10 +98,18 @@ pub fn packet(r: &Record) -> Packet<'_> {
         }
         0x86dd => {
             p.v6 = true;
-            p.proto = h[20];
             p.src.copy_from_slice(&h[22..38]);
             p.dst.copy_from_slice(&h[38..54]);
-            54
+            // Extension headers (hop-by-hop 0, routing 43, fragment 44, destination 60) come
+            // before the transport's: walk them, as far as the 128 bytes go.
+            let (mut next, mut at) = (h[20], 54);
+            while matches!(next, 0 | 43 | 44 | 60) && at + 8 <= HEAD {
+                let len = if next == 44 { 8 } else { (h[at + 1] as usize + 1) * 8 };
+                next = h[at];
+                at += len;
+            }
+            p.proto = next;
+            at
         }
         _ => return p,
     };
@@ -143,6 +151,7 @@ pub fn in_net(a: &Addr, (net, bits): &(Addr, u8)) -> bool {
 ///
 /// # Safety
 /// `a` and `b` are valid for `n` bytes.
+#[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
     let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
@@ -160,12 +169,14 @@ pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi
 
 /// # Safety
 /// As `memcmp`.
+#[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
     // SAFETY: the caller's.
     unsafe { memcmp(a, b, n) }
 }
 
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "seos")]
 unsafe extern "C" {
     #[link_name = "log"]
@@ -174,8 +185,13 @@ unsafe extern "C" {
 
 /// A line to the plugin's log (`/var/log/fw-plugin.log`).
 pub fn log(line: &str) {
+    #[cfg(target_arch = "wasm32")]
     // SAFETY: the host reads `len` bytes at `ptr`, which are valid for the call.
-    unsafe { seos_log(line.as_ptr(), line.len()) }
+    unsafe {
+        seos_log(line.as_ptr(), line.len())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = line;
 }
 
 /// A line made in a stack buffer (no allocator): `write!` into it, then `log` its text.
@@ -255,4 +271,55 @@ macro_rules! export {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(frame: &[u8]) -> Record {
+        let mut r = Record { dir: IN, verdict: PASS, len: frame.len() as u16, _pad: 0, head: [0; HEAD] };
+        r.head[..frame.len()].copy_from_slice(frame);
+        r
+    }
+
+    #[test]
+    fn ipv4_with_options() {
+        let mut f = [0u8; 64];
+        f[12..14].copy_from_slice(&[0x08, 0x00]);
+        f[14] = 0x46; // version 4, IHL 6: 4 bytes of options
+        f[23] = 6;
+        f[26..30].copy_from_slice(&[10, 0, 2, 2]);
+        f[30..34].copy_from_slice(&[10, 0, 2, 15]);
+        f[38..42].copy_from_slice(&[0x1f, 0x90, 0x00, 0x50]); // 8080 -> 80
+        let r = record(&f);
+        let p = packet(&r);
+        assert_eq!((p.proto, p.sport, p.dport), (6, 8080, 80));
+        assert!(in_net(p.remote(), &cidr("10.0.2.0/24").unwrap()));
+    }
+
+    #[test]
+    fn ipv6_extension_headers() {
+        // Hop-by-hop (8 bytes), then UDP 5353 -> 53.
+        let mut f = [0u8; 80];
+        f[12..14].copy_from_slice(&[0x86, 0xdd]);
+        f[20] = 0;
+        f[38] = 0xfe;
+        f[54] = 17; // the hop-by-hop header's next header: UDP
+        f[55] = 0;
+        f[62..66].copy_from_slice(&[0x14, 0xe9, 0x00, 0x35]);
+        let r = record(&f);
+        let p = packet(&r);
+        assert_eq!((p.proto, p.sport, p.dport), (17, 5353, 53));
+        assert!(in_net(&p.dst, &cidr("fe00::/8").unwrap()));
+        // A fragment header (8 bytes), then TCP 443 -> 50000.
+        let mut f = [0u8; 80];
+        f[12..14].copy_from_slice(&[0x86, 0xdd]);
+        f[20] = 44;
+        f[54] = 6;
+        f[62..66].copy_from_slice(&[0x01, 0xbb, 0xc3, 0x50]);
+        let r = record(&f);
+        let p = packet(&r);
+        assert_eq!((p.proto, p.sport, p.dport), (6, 443, 50000));
+    }
 }
