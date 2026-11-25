@@ -508,3 +508,33 @@ pub fn fw_list() -> Result<alloc::string::String> {
     let n = control(abi::net::FW_LIST, 0, 0)? as usize;
     Ok(alloc::string::String::from_utf8_lossy(&shm()[..n.min(shm().len())]).into_owned())
 }
+
+/// ADR-44, root: a packet-filter plugin's host. Hands back the verdicts written in
+/// `filter_page()` for batch `seq` (`judged` records; the first call: none) and waits for the
+/// next batch; the number of its records. `fail_closed` and `pid` are taken at the first call.
+/// `Closed`: the plugin was detached (`fw plugin unload`).
+pub fn filter_wait(seq: u32, judged: usize, fail_closed: bool, pid: u64) -> Result<usize> {
+    let offset = (seq as u64) << 32 | judged as u64;
+    control(
+        abi::net::FILTER_WAIT,
+        offset,
+        pid << 32 | fail_closed as u64,
+    )
+    .map(|n| n as usize)
+}
+
+/// The page `filter_wait`'s batches are in (`abi::net::filter`), and the verdicts go back in.
+pub fn filter_page() -> &'static mut [u8] {
+    shm()
+}
+
+/// Root (`fw plugin unload`): the plugin attached goes.
+pub fn filter_detach() -> Result<()> {
+    control(abi::net::FILTER_DETACH, 0, 0).map(drop)
+}
+
+/// Root (`fw plugin list`): the attached plugin's state, as text.
+pub fn filter_status() -> Result<alloc::string::String> {
+    let n = control(abi::net::FILTER_STATUS, 0, 0)? as usize;
+    Ok(alloc::string::String::from_utf8_lossy(&shm()[..n.min(shm().len())]).into_owned())
+}

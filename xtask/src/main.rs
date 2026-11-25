@@ -157,6 +157,8 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("net_fw_slowdown_pct", 5),
     // TCP connect and TLS handshake to the test host; an HTTPS download.
     ("tls_connect_us", 100_000),
+    // TCP at most 30 % slower with a simple packet-filter plugin (compiled).
+    ("net_plugin_slowdown_aot_pct", 30),
     ("https_mbps", 20),
     // it: a packet to `poll` returning; TCP through loopback.
     ("poll_wake_us", 100),
@@ -1869,6 +1871,8 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Do(&wasi::apps),
         // ADR-42: the same modules, compiled and signed, on /bin/aot.
         Step::Do(&aot_pass),
+        // ADR-44: packet-filter plugins.
+        Step::Do(&netfilter_pass),
         // files in a directory given; every way out of one blocked; a manifest
         // decides alone.
         Step::Send("mkdir /tmp/wbox; run --dir /tmp/wbox:/ /usr/share/wasm/files.wasm\r"),
@@ -2070,6 +2074,78 @@ fn aot_pass() -> Result {
     let r = aot_checks();
     AOT.store(false, Ordering::Relaxed);
     r
+}
+
+/// ADR-44: packet-filter plugins, on `wasmi` (a copy with no `.aot` beside it) and
+/// on `aot`: `block` drops what goes to QEMU's DNS address while SSH (through 10.0.2.2) goes
+/// on, and lets it through again once unloaded; a plugin that traps, or never answers, costs
+/// nothing but its default (frames pass) and goes.
+fn netfilter_pass() -> Result {
+    let ssh = |cmd: &str| -> Result<String> {
+        let (_, out) = ssh_run(&["root@127.0.0.1", cmd], &[], None)?;
+        Ok(out.replace("\r\n", "\n"))
+    };
+    let nf = "/usr/share/wasm/netfilter";
+    let ok = |out: &str, wants: &[&str]| -> Result {
+        match wants.iter().find(|w| !out.contains(*w)) {
+            Some(w) => Err(format!("netfilter: no {w:?} in {out:?}")),
+            None => Ok(()),
+        }
+    };
+    for (engine, plugin) in [
+        ("wasm", "/tmp/nf-block.wasm".to_string()),
+        ("aot", format!("{nf}/block.wasm")),
+    ] {
+        let out = ssh(&format!(
+            "cp {nf}/block.wasm /tmp/nf-block.wasm; echo before; ping -c 1 10.0.2.3 | grep received; \
+             fw plugin load {plugin} {nf}/test-blocked.txt; echo during; ping -c 2 10.0.2.3 | grep received; \
+             echo gateway; ping -c 1 10.0.2.2 | grep received; fw plugin list; fw plugin unload; sleep 1; \
+             echo after; ping -c 1 10.0.2.3 | grep received; fw plugin list"
+        ))?;
+        ok(
+            &out,
+            &[
+                "before\n1 sent, 1 received",
+                "attached (pid",
+                &format!(", {engine})"),
+                "during\n2 sent, 0 received",
+                "gateway\n1 sent, 1 received",
+                "after\n1 sent, 1 received",
+                "no plugin is loaded",
+            ],
+        )
+        .map_err(|e| format!("{e} ({engine})"))?;
+        if !out.contains(" dropped") || out.contains(" 0 dropped") {
+            return Err(format!(
+                "netfilter ({engine}): block counted no drop: {out:?}"
+            ));
+        }
+    }
+    // Failures: the network goes on, the plugin goes.
+    for mode in ["trap", "loop"] {
+        let out = ssh(&format!(
+            "fw plugin load {nf}/faulty.wasm {nf}/{mode}.txt; echo ping; ping -c 3 10.0.2.3 | grep received; \
+             sleep 2; fw plugin list; echo gateway; ping -c 1 10.0.2.2 | grep received"
+        ))?;
+        ok(
+            &out,
+            &[
+                "attached (pid",
+                "ping\n3 sent,",
+                "no plugin is loaded",
+                "gateway\n1 sent, 1 received",
+            ],
+        )
+        .map_err(|e| format!("{e} (faulty {mode})"))?;
+        // Its frames got the default: they passed.
+        if out.contains("3 sent, 0 received") {
+            return Err(format!("netfilter: faulty {mode}: nothing passed: {out:?}"));
+        }
+    }
+    println!(
+        "netfilter: block on wasmi and aot (dropped, then let through once unloaded); a plugin that traps or loops: the network went on, the plugin went"
+    );
+    Ok(())
 }
 
 fn aot_checks() -> Result {
@@ -5286,6 +5362,13 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
                 Step::Expect("> "),
+                // ADR-44: TCP with a packet-filter plugin (`count`), on each engine.
+                Step::Send("cp /usr/share/wasm/netfilter/count.wasm /tmp/nf-count.wasm; netbench --plugin wasmi /tmp/nf-count.wasm\r"),
+                Step::Expect("netbench: plugin wasmi"),
+                Step::Expect("> "),
+                Step::Send("netbench --plugin aot /usr/share/wasm/netfilter/count.wasm\r"),
+                Step::Expect("netbench: plugin aot"),
+                Step::Expect("> "),
                 Step::Send("nettest\r"),
                 Step::Expect("nettest: "),
                 Step::Expect("> "),
@@ -5883,12 +5966,44 @@ fn install_programs(tree: &Path) -> Result {
     for f in ["web.toml", "counter.toml", "www/index.html"] {
         fs::copy(examples.join(f), shown.join(f)).map_err(|e| format!("{f}: {e}"))?;
     }
+    // ADR-44: the packet-filter plugins (examples/wasm-netfilter), and the configs
+    // the tests load them with.
+    let plugins = root().join("examples/wasm-netfilter");
+    sh(cargo()
+        .args([
+            "build",
+            "-q",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+        ])
+        .arg(plugins.join("Cargo.toml")))?;
+    let nf = modules.join("netfilter");
+    fs::create_dir_all(&nf).map_err(|e| e.to_string())?;
+    for m in ["block", "ratelimit", "count", "faulty"] {
+        let built = plugins.join(format!("target/wasm32-wasip1/release/{m}.wasm"));
+        fs::copy(&built, nf.join(format!("{m}.wasm")))
+            .map_err(|e| format!("{}: {e}", built.display()))?;
+    }
+    for (name, text) in [
+        (
+            "test-blocked.txt",
+            "# The tests' list: QEMU's DNS address.\n10.0.2.3/32\n",
+        ),
+        ("trap.txt", "trap\n"),
+        ("loop.txt", "loop\n"),
+        ("rate.txt", "100\n"),
+    ] {
+        fs::write(nf.join(name), text).map_err(|e| e.to_string())?;
+    }
     // ADR-42: test disks carry each module compiled for /bin/aot, signed with the
     // development key `/etc/aot-keys` names (release disks: neither).
     if !reproducible() {
         let key = aotc::dev_key()?;
         aotc::sign_dir(&modules, &key)?;
         aotc::sign_dir(&modules.join("p2"), &key)?;
+        aotc::sign_dir(&nf, &key)?;
         aotc::sign_dir(&shown, &key)?;
         fs::write(
             tree.join("etc/aot-keys"),

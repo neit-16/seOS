@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+mod filter;
 mod nic;
 mod ntp;
 mod resolver;
@@ -327,6 +328,8 @@ enum Wait {
     },
     /// `capture`: frames to hand over (deferred while none are there).
     CaptureRead,
+    /// a packet-filter plugin waiting for its next batch (`filter.rs`).
+    Filter,
     Ping {
         addr: IpAddress,
         seq: u16,
@@ -1305,6 +1308,56 @@ impl Net {
                 shm[..n].copy_from_slice(&text.as_bytes()[..n]);
                 now(Reply::Now(Response::ok(n as u64)))
             }
+            abi::net::FILTER_WAIT | abi::net::FILTER_DETACH | abi::net::FILTER_STATUS if !root => {
+                Err(Status::NotPermitted)
+            }
+            abi::net::FILTER_WAIT => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                let client = client_of(badge);
+                // Detached while it was busy with a batch: it learns it now.
+                if nic.filter_gone.get() == Some(client) {
+                    return Err(Status::Closed);
+                }
+                {
+                    let mut f = nic.filter.borrow_mut();
+                    match f.as_ref() {
+                        None => {
+                            *f = Some(filter::Filter::new(client, req.len >> 32, req.len & 1 != 0));
+                            libos::eprintln!(
+                                "net: fw plugin attached (pid {}, on failure: {})",
+                                req.len >> 32,
+                                if req.len & 1 != 0 { "drop" } else { "pass" }
+                            );
+                        }
+                        Some(f) if f.client != client => return Err(Status::Exists),
+                        Some(_) => {}
+                    }
+                }
+                nic.filter_verdicts(shm, (req.offset >> 32) as u32, req.offset as u32 as usize);
+                Ok(self.defer(ctx, badge, Wait::Filter, None))
+            }
+            abi::net::FILTER_DETACH => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                let Some(client) = nic.filter.borrow().as_ref().map(|f| f.client) else {
+                    return Err(Status::NotFound);
+                };
+                nic.filter_detach("unloaded");
+                nic.filter_gone.set(Some(client));
+                // Its waiting call learns it (`progress`: `Closed`).
+                now(Reply::Now(Response::ok(0)))
+            }
+            abi::net::FILTER_STATUS => {
+                let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
+                let text = nic
+                    .filter
+                    .borrow()
+                    .as_ref()
+                    .map(filter::Filter::status)
+                    .ok_or(Status::NotFound)?;
+                let n = text.len().min(shm.len());
+                shm[..n].copy_from_slice(&text.as_bytes()[..n]);
+                now(Reply::Now(Response::ok(n as u64)))
+            }
             abi::net::CAPTURE | abi::net::CAPTURE_READ if !root => Err(Status::NotPermitted),
             abi::net::CAPTURE => {
                 let nic = self.nic.as_ref().ok_or(Status::NotFound)?;
@@ -1630,6 +1683,14 @@ impl Net {
                 let (_, kind, from, at) = self.traces.remove(i);
                 write_addr(shm, 0, IpEndpoint::new(from, 0));
                 Some(Response::ok(kind << 48 | (at - sent.unwrap())))
+            }
+            Wait::Filter => {
+                let nic = self.nic.as_ref()?;
+                // Detached (`fw plugin unload`), or another plugin took its place: it ends.
+                if nic.filter.borrow().as_ref().map(|f| f.client) != Some(client_of(badge)) {
+                    return Some(Response::err(Status::Closed));
+                }
+                nic.filter_batch(shm).map(|n| Response::ok(n as u64))
             }
             Wait::CaptureRead => {
                 let nic = self.nic.as_ref()?;
@@ -2415,6 +2476,15 @@ impl Net {
             *e = w.swap(0, Ordering::AcqRel);
         }
         let gone = |client: u64| ended[(client / 64) as usize % 4] & (1 << (client % 64)) != 0;
+        // a packet-filter plugin that ended (a trap, the CPU limit, `kill`).
+        if let Some(nic) = self.nic.as_ref() {
+            if nic.filter.borrow().as_ref().is_some_and(|f| gone(f.client)) {
+                nic.filter_detach("its process ended");
+            }
+            if nic.filter_gone.get().is_some_and(gone) {
+                nic.filter_gone.set(None);
+            }
+        }
         for h in 0..self.socks.len() {
             if self.socks[h].as_ref().is_some_and(|s| gone(s.client)) {
                 self.close(h);
@@ -2475,6 +2545,9 @@ impl Net {
         self.sntp();
         self.echo_replies(ctx);
         let at = now_us();
+        if let Some(nic) = self.nic.as_ref() {
+            nic.filter_timeout(at);
+        }
         let mut pending = core::mem::take(&mut self.pending);
         pending.retain_mut(|p| {
             let done = self.progress(p.badge, &mut p.wait).or_else(|| {
@@ -2659,7 +2732,9 @@ impl Net {
             .as_ref()
             .is_some_and(|n| n.has_looped())
             .then_some(at + 1);
-        let next = [stack, looped, links]
+        // a plugin's batch past its deadline gets the default.
+        let filter = self.nic.as_ref().and_then(|n| n.filter_deadline());
+        let next = [stack, looped, links, filter]
             .into_iter()
             .chain(self.pending.iter().map(|p| p.deadline))
             .chain(self.pending.iter().map(|p| match &p.wait {

@@ -857,6 +857,7 @@ pub fn quick() -> Result {
                 Step::Do(&apps_soft),
                 // ADR-42: the same on /bin/aot.
                 Step::Do(&super::aot_pass),
+                Step::Do(&super::netfilter_pass),
                 // What init said meanwhile (a module killed over SSH shows only here).
                 Step::Send("echo @@console\r"),
                 Step::Expect("@@console"),

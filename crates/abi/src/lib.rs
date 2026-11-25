@@ -654,6 +654,57 @@ pub mod net {
     /// Root: the rules as text (defaults, then one rule a line with its hits, then how many
     /// packets and calls were blocked) at offset 0; reply: its length.
     pub const FW_LIST: u64 = 30;
+    /// ADR-44, root: a packet-filter plugin's host (`/bin/wasm --netfilter`). The
+    /// first call attaches it (`len`: bit 0 set for `--fail closed`, the caller's PID from bit
+    /// 32), each call then hands back the verdicts of the batch it got: `offset` = the batch's
+    /// `seq` << 32 | how many records it judged (in place, `filter::Record::verdict`). Reply
+    /// when frames wait: a batch at session offset 0 (`filter::Header`, then the records);
+    /// `Closed` once detached. `Exists`: another plugin is attached.
+    pub const FILTER_WAIT: u64 = 40;
+    /// Root (`fw plugin unload`): the plugin goes; what it held gets its default.
+    pub const FILTER_DETACH: u64 = 41;
+    /// Root (`fw plugin list`): the plugin's state as text at offset 0; reply: its length;
+    /// `NotFound` if none is attached.
+    pub const FILTER_STATUS: u64 = 42;
+
+    /// ADR-44: the batches `net` hands a packet-filter plugin.
+    pub mod filter {
+        /// Bytes of each frame a plugin sees: Ethernet, IP and TCP/UDP headers.
+        pub const HEAD: usize = 128;
+        /// A batch: `Header`, then up to `MAX` `Record`s.
+        pub const MAX: usize = (super::super::SHM_NET_SIZE - core::mem::size_of::<Header>())
+            / core::mem::size_of::<Record>();
+        /// `Record::dir`.
+        pub const IN: u8 = 0;
+        pub const OUT: u8 = 1;
+        /// `Record::verdict`.
+        pub const PASS: u8 = 0;
+        pub const DROP: u8 = 1;
+        /// Passed, and logged by `net`.
+        pub const MARK: u8 = 2;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct Header {
+            pub count: u32,
+            /// Which batch: handed back with the verdicts (a late answer is ignored).
+            pub seq: u32,
+            /// The monotonic clock when the batch was made, in µs.
+            pub now_us: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        pub struct Record {
+            pub dir: u8,
+            /// The plugin's answer; `PASS` until it writes one.
+            pub verdict: u8,
+            /// The frame's whole length (`head` holds at most `HEAD` of it).
+            pub len: u16,
+            pub _pad: u32,
+            pub head: [u8; HEAD],
+        }
+    }
 
     pub mod trace {
         /// A router on the way (ICMP time exceeded).

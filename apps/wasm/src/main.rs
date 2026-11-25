@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod files;
+mod netfilter;
 mod wasi;
 
 use sandbox::module as limits;
@@ -34,7 +35,7 @@ libos::entry!(main);
 
 /// `wasmi`'s types, as `wasi.rs` and `files.rs` use them.
 mod engine {
-    pub use wasmi::{Caller, Linker, Memory, StoreLimits, StoreLimitsBuilder};
+    pub use wasmi::{Caller, Instance, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder};
     pub type LinkError = wasmi::errors::LinkerError;
     pub type Error = wasmi::Error;
 
@@ -56,7 +57,38 @@ fn main(args: libos::Args) -> i64 {
         let num = |i: usize, d: u64| argv.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
         return fuzz(num(2, 60), num(3, 1));
     }
+    if argv.get(1) == Some(&"--netfilter") {
+        return run_netfilter(&argv[2..]);
+    }
     wasi::main(args, sandbox::Engine::Wasmi, run)
+}
+
+/// ADR-44: `wasm --netfilter ...`: a packet-filter plugin on `wasmi`.
+fn run_netfilter(argv: &[&str]) -> i64 {
+    let o = match netfilter::options(argv) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let _ = libos::nice(wasi::NICE);
+    let r = (|| {
+        let bytes = libos::fs::read(&o.path).map_err(|e| alloc::format!("{e:?}"))?;
+        limits::check(&bytes, limits::max_functions(16))?;
+        let engine = engine();
+        let module =
+            Module::new(&engine, &bytes[..]).map_err(|e| alloc::format!("bad module: {e}"))?;
+        let mut store = Store::new(&engine, netfilter::state(&o.path));
+        store.limiter(|s| &mut s.limits);
+        let mut linker = Linker::<Wasi>::new(&engine);
+        netfilter::define(&mut linker).map_err(|e| alloc::format!("{e}"))?;
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| alloc::format!("{e}"))?;
+        netfilter::serve(&mut store, &instance, &o, &mut |f| f())
+    })();
+    netfilter::exit(&o.path, r)
 }
 
 /// Loads, links and starts the module; its exit code, or what went wrong (`trap: ...` when

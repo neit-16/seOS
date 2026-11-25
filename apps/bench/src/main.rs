@@ -21,6 +21,10 @@ fn main(args: libos::Args) -> i64 {
             args.get(2).and_then(|m| m.parse().ok()).unwrap_or(10),
         ),
         "pipebench" => pipebench(),
+        // `netbench --plugin NAME plugin.wasm`: TCP with a packet-filter plugin.
+        "netbench" if args.get(1) == Some("--plugin") => {
+            netplugin(args.get(2).unwrap_or("plugin"), args.get(3).unwrap_or(""))
+        }
         "netbench" => netbench(),
         "netcrash" => netcrash(),
         "nettest" => nettest(),
@@ -477,9 +481,69 @@ fn sectest(mode: Option<&str>) -> i64 {
 /// it speed budgets: round trip to the NAT gateway (10 pings, median) and TCP download
 /// from the test host (`xtask` serves `GET /bytes/<n>` on port 18081, which the NAT's
 /// 10.0.2.2 reaches).
-fn netbench() -> i64 {
+/// A 32 MiB download from the test host (`xtask`'s `GET /bytes/<n>` on 10.0.2.2:18081): the
+/// bytes and the µs it took.
+fn tcp_download() -> libos::Result<(u64, u64)> {
     use core::net::{Ipv4Addr, SocketAddrV4};
     use libos::net::TcpStream;
+    const BYTES: u64 = 32 << 20;
+    let start = libos::now();
+    let mut s = TcpStream::connect(
+        SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 18081).into(),
+        None,
+    )?;
+    let request = alloc::format!("GET /bytes/{BYTES} HTTP/1.1\r\nHost: host\r\n\r\n");
+    s.write_all(request.as_bytes())?;
+    let mut buf = alloc::vec![0u8; abi::SHM_NET_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+    }
+    Ok((total, (libos::now() - start).as_micros() as u64))
+}
+
+/// ADR-44: the TCP download without a plugin, then with `plugin` loaded
+/// (`fw plugin load`), the faster of two each: `net_tcp_plugin_<name>_mbps` and how much
+/// slower, `net_plugin_slowdown_<name>_pct` (the plan: at most 30 %).
+fn netplugin(name: &str, plugin: &str) -> i64 {
+    let mbps = |(bytes, us): (u64, u64)| bytes * 1_000_000 / us.max(1) / (1 << 20);
+    let best = || (0..2).filter_map(|_| tcp_download().ok()).map(mbps).max();
+    let fw = |args: &[&str]| {
+        libos::Command::new("fw")
+            .args(args)
+            .focus(false)
+            .spawn()
+            .and_then(libos::wait)
+    };
+    let Some(plain) = best() else {
+        eprintln!("netbench: no download");
+        return 1;
+    };
+    if fw(&["plugin", "load", plugin]) != Ok(0) {
+        eprintln!("netbench: {plugin} did not load");
+        return 1;
+    }
+    let with = best();
+    let _ = fw(&["plugin", "unload"]);
+    let Some(with) = with else {
+        eprintln!("netbench: no download with {plugin}");
+        return 1;
+    };
+    println!("METRIC net_tcp_plugin_{name}_mbps={with}");
+    println!(
+        "METRIC net_plugin_slowdown_{name}_pct={}",
+        plain.saturating_sub(with) * 100 / plain.max(1)
+    );
+    println!("netbench: plugin {name}: {plain} MB/s without, {with} MB/s with: done");
+    0
+}
+
+fn netbench() -> i64 {
+    use core::net::Ipv4Addr;
     let gateway = Ipv4Addr::new(10, 0, 2, 2);
     let mut rtts: alloc::vec::Vec<u64> = (1..=10)
         .filter_map(|seq| libos::sys::ping(gateway.into(), seq).ok())
@@ -489,23 +553,7 @@ fn netbench() -> i64 {
     if let Some(&median) = rtts.get(rtts.len() / 2) {
         println!("METRIC ping_gateway_us={median}");
     }
-    let run = || -> libos::Result<(u64, u64)> {
-        const BYTES: u64 = 32 << 20;
-        let start = libos::now();
-        let mut s = TcpStream::connect(SocketAddrV4::new(gateway, 18081).into(), None)?;
-        let request = alloc::format!("GET /bytes/{BYTES} HTTP/1.1\r\nHost: host\r\n\r\n");
-        s.write_all(request.as_bytes())?;
-        let mut buf = alloc::vec![0u8; abi::SHM_NET_SIZE];
-        let mut total = 0u64;
-        loop {
-            let n = s.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-        }
-        Ok((total, (libos::now() - start).as_micros() as u64))
-    };
+    let run = tcp_download;
     let mbps = |(bytes, us): (u64, u64)| bytes * 1_000_000 / us.max(1) / (1 << 20);
     // the same download with 50 more rules in front (none matching it); then the
     // rules of /etc/firewall again. Root only (bench runs as root). two

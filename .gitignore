@@ -9,3 +9,4 @@
 /graphify-out
 /examples/wasm-http/target
 /tests/wasi-testsuite-p2/target
+/examples/wasm-netfilter/target

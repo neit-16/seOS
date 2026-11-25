@@ -116,6 +116,13 @@ pub struct Nic {
     pub capture: RefCell<Option<Capture>>,
     /// The packet filter.
     pub fw: RefCell<Fw>,
+    /// ADR-44: the packet-filter plugin, while one is attached (`filter.rs`), and
+    /// the frames in it let through, for the stack.
+    pub filter: RefCell<Option<crate::filter::Filter>>,
+    pub passed_in: RefCell<VecDeque<Vec<u8>>>,
+    /// The client of a plugin detached (`fw plugin unload`) whose process has not ended yet: its
+    /// next `FILTER_WAIT` is told `Closed` instead of attaching it again.
+    pub filter_gone: Cell<Option<u64>>,
 }
 
 /// The packet filter's state: the rules, the UDP flows sent out, the rate-limited log.
@@ -326,6 +333,9 @@ impl Nic {
             neighbours: RefCell::new(Vec::new()),
             capture: RefCell::new(None),
             fw: RefCell::new(Fw::default()),
+            filter: RefCell::new(None),
+            passed_in: RefCell::new(VecDeque::new()),
+            filter_gone: Cell::new(None),
         }
     }
 
@@ -370,6 +380,30 @@ impl Nic {
                 .flows
                 .sent(p.sport, p.dst, p.dport, now);
         }
+    }
+
+    /// a frame a plugin let out, to its card (as `Tx::consume` sends one). A full
+    /// ring drops it, as a full card queue would; TCP sends it again.
+    pub fn put_out(&self, frame: &mut [u8]) {
+        let k = self.link_for(frame);
+        if k > 0 {
+            self.out_to_link(k, frame);
+        }
+        let link = &self.links[k];
+        let p = link.port.page();
+        if !room(p) {
+            p.tx_full.store(1, Release);
+            return;
+        }
+        let head = p.tx_head.load(Relaxed);
+        let n = frame.len().min(SLOT);
+        link.port.slot(TX, head)[..n].copy_from_slice(&frame[..n]);
+        self.sent(frame);
+        p.tx_len[(head % SLOTS) as usize].store(n as u16, Relaxed);
+        p.tx_head.store(head.wrapping_add(1), Release);
+        link.port.ring();
+        self.tx.set(self.tx.get() + 1);
+        link.tx.set(link.tx.get() + 1);
     }
 
     fn captured(&self, frame: &[u8]) {
@@ -485,7 +519,7 @@ impl Nic {
 
     /// Looped frames are waiting: the stack must run again (no interrupt will come).
     pub fn has_looped(&self) -> bool {
-        !self.looped.borrow().is_empty()
+        !self.looped.borrow().is_empty() || !self.passed_in.borrow().is_empty()
     }
 
     /// This frame stays on this machine.
@@ -595,6 +629,10 @@ impl Device for Nic {
         if let Some(frame) = self.looped.get_mut().pop_front() {
             return Some((Rx::Looped(frame), Tx { nic: self }));
         }
+        // frames the plugin let in (it saw them after the `fw` rules).
+        if let Some(frame) = self.passed_in.get_mut().pop_front() {
+            return Some((Rx::Looped(frame), Tx { nic: self }));
+        }
         let n = self.links.len();
         for step in 0..n {
             let k = (self.next_rx.get() + step) % n;
@@ -615,6 +653,13 @@ impl Device for Nic {
                     self.blocked(frame)
                 } {
                     // Dropped, as if never received; its slot goes back to nic.
+                    p.rx_tail.store(tail.wrapping_add(1), Release);
+                    continue;
+                }
+                // a plugin decides first; the frame waits for it (copied), and its
+                // slot goes back to nic.
+                if self.filtering() {
+                    self.filter_hold(abi::net::filter::IN, frame);
                     p.rx_tail.store(tail.wrapping_add(1), Release);
                     continue;
                 }
@@ -723,6 +768,12 @@ impl TxToken for Tx<'_> {
             if looped.len() < LOOPED {
                 looped.push_back(frame.to_vec());
             }
+            return r;
+        }
+        // a plugin decides first; the frame waits for it (copied: `put_out` sends it).
+        if nic.filtering() {
+            nic.captured(frame);
+            nic.filter_hold(abi::net::filter::OUT, frame);
             return r;
         }
         let k = nic.link_for(frame);

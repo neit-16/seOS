@@ -17,6 +17,8 @@ extern crate alloc;
 
 #[path = "../files.rs"]
 mod files;
+#[path = "../netfilter.rs"]
+mod netfilter;
 #[path = "../p2.rs"]
 mod p2;
 #[path = "../p2_fs.rs"]
@@ -45,7 +47,7 @@ libos::entry!(main);
 
 /// Wasmtime's types, as `wasi.rs` and `files.rs` use them.
 mod engine {
-    pub use wasmtime::{Caller, Linker, Memory, StoreLimits, StoreLimitsBuilder};
+    pub use wasmtime::{Caller, Instance, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder};
     pub type LinkError = wasmtime::Error;
     pub type Error = wasmtime::Error;
 
@@ -72,7 +74,49 @@ mod engine {
 }
 
 fn main(args: libos::Args) -> i64 {
+    let argv: alloc::vec::Vec<&str> = args.iter().collect();
+    if argv.get(1) == Some(&"--netfilter") {
+        return run_netfilter(&argv[2..]);
+    }
     wasi::main(args, sandbox::Engine::Aot, run)
+}
+
+/// ADR-44: `aot --netfilter ...`: a packet-filter plugin compiled and signed
+/// (`plugin.aot` beside `plugin.wasm`), on Wasmtime.
+fn run_netfilter(argv: &[&str]) -> i64 {
+    let o = match netfilter::options(argv) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let _ = libos::nice(wasi::NICE);
+    let r = (|| {
+        let code = load(&o.path)?;
+        let engine = Engine::new(&config()).map_err(|e| alloc::format!("{e}"))?;
+        // SAFETY: as in `run`: sealed after its signature was checked.
+        let module = unsafe { Module::deserialize_raw(&engine, NonNull::from(code)) }
+            .map_err(|e| alloc::format!("{}: {e}", aot_path(&o.path)))?;
+        let mut store = Store::new(&engine, netfilter::state(&o.path));
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(u64::MAX)
+            .map_err(|e| alloc::format!("{e}"))?;
+        let mut linker = Linker::<Wasi>::new(&engine);
+        netfilter::define(&mut linker).map_err(|e| alloc::format!("{e}"))?;
+        let mut stack = libos::Scratch::new(STACK).map_err(|e| alloc::format!("stack: {e:?}"))?;
+        let mut made = None;
+        on_stack(stack.bytes(), || {
+            made = Some(linker.instantiate(&mut store, &module))
+        });
+        let instance = made.unwrap().map_err(|e| alloc::format!("{e}"))?;
+        store.data_mut().memory = instance.get_memory(&mut store, "memory");
+        netfilter::serve(&mut store, &instance, &o, &mut |f| {
+            on_stack(stack.bytes(), f)
+        })
+    })();
+    netfilter::exit(&o.path, r)
 }
 
 /// Wasmtime's settings: those `xtask` compiled with (xtask/src/aotc.rs, `config`), or it

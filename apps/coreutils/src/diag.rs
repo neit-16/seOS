@@ -639,7 +639,7 @@ fn udp_server(port: u16) -> i64 {
     }
 }
 
-const FW_USAGE: &str = "fw list | fw reload | fw allow|deny in|out tcp|udp|icmp|any [port N] [from|to addr[/prefix]] [uid N]";
+const FW_USAGE: &str = "fw list | fw reload | fw allow|deny in|out tcp|udp|icmp|any [port N] [from|to addr[/prefix]] [uid N] | fw plugin load [--fail closed] plugin.wasm [config] | fw plugin unload | fw plugin list";
 const FW_FILE: &str = "/etc/firewall";
 
 /// `fw` (root): the packet filter's rules in force (`list`), `/etc/firewall` loaded
@@ -655,6 +655,27 @@ fn fw(args: &[&str]) -> i64 {
             Err(e) => fail("fw", "list", e),
         },
         ["reload"] => fw_reload(),
+        // ADR-44: a packet-filter plugin.
+        ["plugin", "load", rest @ ..] if !rest.is_empty() => fw_plugin_load(rest),
+        ["plugin", "unload"] => match libos::net::filter_detach() {
+            Ok(()) => 0,
+            Err(Error::NotFound) => {
+                eprintln!("fw: no plugin is loaded");
+                1
+            }
+            Err(e) => fail("fw", "plugin unload", e),
+        },
+        ["plugin", "list"] => match libos::net::filter_status() {
+            Ok(text) => {
+                libos::print!("{text}");
+                0
+            }
+            Err(Error::NotFound) => {
+                println!("no plugin is loaded");
+                0
+            }
+            Err(e) => fail("fw", "plugin list", e),
+        },
         [action @ ("allow" | "deny"), rule @ ..] if !rule.is_empty() => {
             let rule = match firewall::parse_rule(*action == "allow", &rule.join(" ")) {
                 Ok(r) => r,
@@ -675,6 +696,60 @@ fn fw(args: &[&str]) -> i64 {
         }
         _ => usage(FW_USAGE),
     }
+}
+
+/// Where a plugin's host writes what it says (`seos.log`, its errors).
+const PLUGIN_LOG: &str = "/var/log/fw-plugin.log";
+
+/// `fw plugin load [--fail closed] plugin.wasm [config]`: starts the plugin's host, on `/bin/aot`
+/// when a signed `plugin.aot` is beside it (ADR-42), else on `/bin/wasm`, and waits until it is
+/// attached to `net` (or says why not, from its log).
+fn fw_plugin_load(args: &[&str]) -> i64 {
+    let path = match args {
+        ["--fail", "open" | "closed", path, ..] | [path, ..] => *path,
+        _ => return usage(FW_USAGE),
+    };
+    let aot = path
+        .strip_suffix(".wasm")
+        .is_some_and(|stem| fs::metadata(&format!("{stem}.aot")).is_ok());
+    let host = if aot { "/bin/aot" } else { "/bin/wasm" };
+    let log = match fs::File::create(PLUGIN_LOG) {
+        Ok(f) => f,
+        Err(e) => return fail("fw", PLUGIN_LOG, e),
+    };
+    let pid = match libos::Command::new(host)
+        .arg("--netfilter")
+        .args(args)
+        .stdout(libos::Stdio::Handle(log.handle()))
+        .stderr(libos::Stdio::Handle(log.handle()))
+        .focus(false)
+        .spawn()
+    {
+        Ok(pid) => pid,
+        Err(e) => return fail("fw", host, e),
+    };
+    drop(log);
+    for _ in 0..50 {
+        if libos::net::filter_status().is_ok_and(|s| s.starts_with(&format!("plugin: pid {pid},")))
+        {
+            println!("fw: plugin {path} attached (pid {pid}, {})", &host[5..]);
+            return 0;
+        }
+        let mut procs = [abi::ProcInfo::default(); 64];
+        let n = libos::sys::ps(&mut procs).unwrap_or(0);
+        if !procs[..n].iter().any(|p| p.pid == pid) {
+            break;
+        }
+        let _ = libos::sleep(Duration::from_millis(100));
+    }
+    eprintln!("fw: plugin {path} did not attach; its log ({PLUGIN_LOG}):");
+    eprintln!(
+        "{}",
+        fs::read_to_string(PLUGIN_LOG)
+            .unwrap_or_default()
+            .trim_end()
+    );
+    1
 }
 
 fn fw_reload() -> i64 {
