@@ -150,9 +150,63 @@ Only signed bytes ever become executable: `init` checks the signature before it 
 A compiled module's process is named `aot` (`run` replaces itself with `/bin/aot`, keeping its PID): `kill aot` or `kill <pid>` stops it.
 
 Limits:
-- A module that uses `externref` (reference types beyond functions) does not compile for `aot`: Wasmtime here is built without garbage collection.
+- A module that uses `externref` (reference types beyond functions) does not compile for `aot`: Wasmtime here is built without garbage collection (deferred by the maintainer).
 - `/bin/wasm`'s limits on a module's shape (one memory, the number of functions for its memory, and others) do not apply: they bound the interpreter. Wasmtime has its own. So a module with two memories runs on `aot` only.
 - Fuel is counted per WebAssembly instruction on both engines, but the two engines do not count exactly alike: a `--fuel` limit stops a loop on both, not after the same instruction.
+
+## Components: WASI Preview 2 (ADR-43)
+
+A component is a program built for WASI 0.2 (`wasm32-wasip2` in Rust), the form edge platforms use for `wasi:http` handlers and `wasi:sockets` programs. seOS runs it on `/bin/aot`, so it must be compiled and signed like a module (`cargo xtask aot`); `run` sees it is a component and hands it over by itself.
+
+```
+$ rustup target add wasm32-wasip2
+$ cargo build --release --target wasm32-wasip2
+$ cargo xtask aot target/wasm32-wasip2/release/app.wasm
+$ scp -P 2222 target/wasm32-wasip2/release/app.wasm target/wasm32-wasip2/release/app.aot root@127.0.0.1:/root/
+/root> run --dir /root/data:/ app.wasm
+```
+
+| Interface | On seOS |
+|---|---|
+| `wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random` | All of them. `exit` ends with 0 or 1 (`exit-with-code` is still unstable in WASI 0.2) |
+| `wasi:filesystem` | The directories given (`--dir`, `dirs`), as for a module: nothing above them is reachable |
+| `wasi:sockets` | TCP, UDP and name lookup, as the `net` rules allow (below) |
+| `wasi:http` | Served (`incoming-handler`) and outgoing requests (`outgoing-handler`, `http://` only) |
+
+The rules, limits and exit codes are a module's: `--memory`, `--fuel`, 134 for a trap, 152 for the CPU limit.
+
+**Network rules for components.** A component connects to addresses, while a rule may name a host:
+- Looking up a name is allowed when a `connect` rule names it (or `*`).
+- The addresses the lookup gave can then be reached as that name.
+- UDP needs its own rules (`listen udp PORT`, `connect udp HOST:PORT`, see Network).
+
+**An HTTP component** exports `wasi:http/incoming-handler` (a library, `crate-type = ["cdylib"]`, with the `wasi` crate). `run` serves it on the port of its one `listen tcp PORT` rule, each request in a new instance with its own limits:
+
+```
+/root> run --net 'listen tcp 80' /usr/share/wasm/examples/hello_http.wasm &
+/usr/share/wasm/examples/hello_http.wasm: serving wasi:http on port 80
+```
+
+Then open http://localhost:8080 on the Mac. A request that traps is answered 500 and the server goes on. Outgoing requests go only where a `connect tcp` rule allows; others fail with `HTTP-request-denied`. The example's source is `examples/wasm-http`.
+
+**From `seos.listen`/`seos.connect` to `wasi:sockets`.** Preview 1 has no socket calls, so seOS's modules used the `seos` import module. Built for `wasm32-wasip2`, the standard library's sockets work directly and the `seos` helper is not needed:
+
+| Preview 1 module (`wasm32-wasip1`) | Component (`wasm32-wasip2`) |
+|---|---|
+| `seos::listen(8000)?` | `std::net::TcpListener::bind("0.0.0.0:8000")?` |
+| `seos::connect("example.com", 80)?` | `std::net::TcpStream::connect(("example.com", 80))?` |
+| no UDP | `std::net::UdpSocket::bind("0.0.0.0:0")?`, with a `connect udp` rule |
+| an HTTP server written by hand | `wasi:http/incoming-handler` (`examples/wasm-http`) |
+
+The manifest stays the same (`net = ["listen tcp 8000", "connect tcp example.com:80"]`). Then compile and sign the component (`cargo xtask aot`), since components run on `/bin/aot` only.
+
+**The official tests.** The `wasi-testsuite` has no Preview 2 set of its own. Its Rust tests, built for `wasm32-wasip2`, pass 46 of 46 as components on seOS (`cargo xtask wasi-test`).
+
+Not offered yet:
+- `https://` for outgoing requests;
+- request bodies streamed (a body is read whole, at most 64 MiB);
+- waiting on stdin and a socket in one `poll`;
+- WASI 0.3.
 
 ## Running a module as a daemon
 

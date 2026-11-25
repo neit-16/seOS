@@ -66,3 +66,5 @@ let mut s = seos::connect("example.com", 80)?; // a std::net::TcpStream
 ```
 
 To use it, copy `src/lib.rs` into your project, or add this crate as a path dependency.
+
+Now a program built for `wasm32-wasip2` (a WASI 0.2 component) needs none of this: the standard library's `TcpListener`, `TcpStream` and `UdpSocket` work through `wasi:sockets`, with the same `net` rules. See `docs/user-guide/wasm.md` (Components) and `../wasm-http` for an HTTP component.

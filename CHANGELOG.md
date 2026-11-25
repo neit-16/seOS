@@ -1,9 +1,17 @@
 # Changelog
 
-## earlier (in progress)
+## WASI Preview 2 components
 
-- `init` has `exec` (`Command::exec`, `SpawnHeader::exec`): a program replaces the caller, keeping its PID, parent, children, terminal, console, user and daemon mark. `run` uses it to hand a module to `/bin/aot`, which saves about 1.3 MB per compiled module; the process is then named `aot`. `Command::tied` is gone.
-- `bench`: `fs_read_mbps` reads the 8 MiB file four times (one read took 4 ms, and the host's state moved it by 8 %); the firewall's slowdown is measured from two downloads each way, the faster of each.
+- Components built for WASI 0.2 (`wasm32-wasip2`) run on `/bin/aot` (ADR-43): `wasi:cli`, `wasi:io`, `wasi:clocks`, `wasi:random`, `wasi:filesystem`, `wasi:sockets` (TCP, UDP, name lookup) and `wasi:http`. `run app.wasm` sees a component and hands it to `/bin/aot`; `cargo xtask aot` compiles and signs components as modules.
+- A component exporting `wasi:http/incoming-handler` is served on the port of its `listen tcp` rule, each request in a new instance with its own limits. Outgoing requests (`http://`) go where `connect tcp` rules allow. Example: `examples/wasm-http` (`/usr/share/wasm/examples/hello_http.wasm`).
+- Files and sockets of a component are Preview 1's own: the same directories given, path checks and `net` rules. New rules for UDP: `listen udp PORT`, `connect udp HOST:PORT`. A name may be looked up when a `connect` rule names it.
+- The official `wasi-testsuite`'s Rust tests, built as components: 46 of 46 pass (`tests/wasi-testsuite-p2`).
+- `init` has `exec` (`Command::exec`): `run` replaces itself with `/bin/aot` for a compiled module (about 1.3 MB less per module); the process is then named `aot`. `Command::tied` is gone.
+- `demo-edge` serves an HTTP component to the Mac.
+- `bench`: `fs_read_mbps` reads the 8 MiB file four times (one read took 4 ms; the host's state moved it by 8 %, the file's blocks being identical); the firewall's slowdown is the faster of two downloads each way.
+- Budgets: `/bin/aot` 4 MiB (was 1), `/bin` 8 MiB (was 5).
+- Fixed: a component's file opened with a sync flag lost it (found by `wasi-testsuite`'s `path_filestat`).
+- Fixed: with `exec`, a module's stdin from a pipe or a file hung (`fs` forgot the stdin token when the program replaced ended); found by `demo-edge`.
 
 ## a second engine, for signed modules compiled ahead of time
 

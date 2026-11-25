@@ -2219,13 +2219,15 @@ fn aot_checks() -> Result {
             &["oob=134", "stack=134", "alloc=134", "clock=152", "loop=152"],
         ),
         // wasi:http: served on its `listen tcp` port, one store per request; outgoing requests
-        // where a rule allows (counter.wasm on 8081), refused elsewhere.
+        // where a rule allows (counter.wasm on 8081), refused elsewhere. The count goes after:
+        // the console demo expects counter.wasm's first hit.
         (
             format!(
                 "run {w}/examples/counter.wasm & run --net 'listen tcp 8082' --net 'connect tcp localhost:8081' \
                  {w}/examples/hello_http.wasm & sleep 2; fetch http://localhost:8082/; \
                  fetch -H 'X-Test: yes' http://localhost:8082/echo?x=1; fetch http://localhost:8082/proxy/localhost:8081; \
-                 fetch http://localhost:8082/proxy/localhost:22; fetch http://localhost:8082/nope; kill aot; kill run"
+                 fetch http://localhost:8082/proxy/localhost:22; fetch http://localhost:8082/nope; kill aot; kill run; \
+                 rm /var/lib/counter/hits"
             ),
             &[
                 "Hello from a WASI 0.2 component on seOS",
