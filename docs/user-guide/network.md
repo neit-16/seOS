@@ -131,6 +131,32 @@ The first matching rule decides.
 | `fw allow …`, `fw deny …` | Adds a rule at the end of `/etc/firewall` and loads it, e.g. `fw allow in tcp port 81` |
 | `fw reload` | Loads `/etc/firewall` again after editing it. A mistake is reported with its line, and the rules in force stay |
 
+### Filter plugins (ADR-44)
+
+A plugin is a packet filter written in Rust or C and compiled to WebAssembly, loaded while the system runs. It sees every frame in (after the rules above) and out: its direction, length and first 128 bytes. It answers each one with pass, drop, or mark (pass and log).
+
+| Command (root) | Does |
+|---|---|
+| `fw plugin load plugin.wasm [config]` | Starts the plugin and attaches it to `net`. It runs compiled (`/bin/aot`) when a signed `plugin.aot` is beside it, else interpreted. Its log: `/var/log/fw-plugin.log` |
+| `fw plugin load --fail closed …` | The same, but if the plugin fails, the frames waiting for it are dropped rather than passed |
+| `fw plugin unload` | Detaches it; the frames it held pass |
+| `fw plugin list` | Its PID and counts: frames seen, passed, dropped, marked, and given the default |
+
+`/usr/share/wasm/netfilter` holds the examples (source in `examples/wasm-netfilter`):
+
+| Plugin | Config | Does |
+|---|---|---|
+| `block.wasm` | One network a line (`203.0.113.0/24`, `2001:db8::/32`) | Drops frames to and from those networks (a country's list blocks a country) |
+| `ratelimit.wasm` | N (default 100) | At most N frames a second in from each address; the rest are dropped |
+| `count.wasm` | none, or `mark tcp PORT` | Logs counts every 10 s of traffic; marks the TCP frames of that port |
+
+```
+/root> fw plugin load /usr/share/wasm/netfilter/block.wasm /etc/fw/blocked.txt
+fw: plugin /usr/share/wasm/netfilter/block.wasm attached (pid 1041, aot)
+```
+
+If a plugin crashes, loops, or takes more than 100 ms over a batch, the frames it held pass (or, with `--fail closed`, are dropped). `net` logs it, and the network goes on; a plugin that ended is detached. Only one plugin is attached at a time. TCP measured about 6 % slower with `count` loaded.
+
 ## HTTPS errors
 
 | `fetch` says | Means |

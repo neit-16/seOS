@@ -1,7 +1,9 @@
 # Changelog
 
-## earlier (in progress)
+## packet-filter plugins in WebAssembly
 
+- Packet-filter plugins in WebAssembly (ADR-44): `fw plugin load [--fail closed] plugin.wasm [config]`, `fw plugin unload`, `fw plugin list`. A plugin sees each frame's first 128 bytes, in and out, and passes, drops or marks it; it runs in its own process on `wasmi`, or on `aot` when a signed `.aot` is beside it. A plugin that crashes, loops or takes over 100 ms costs its default (pass, or drop with `--fail closed`); the network goes on. Examples: `block` (CIDR lists), `ratelimit`, `count` (`examples/wasm-netfilter`, `/usr/share/wasm/netfilter`).
+- `bench`: `net_tcp_plugin_{wasmi,aot}_mbps` and `net_plugin_slowdown_*_pct` (budget 30 % for `aot`): about 6 % slower with `count`.
 - Components' outgoing `wasi:http` requests may use `https://` (`crates/tls`: Mozilla's roots, plus `/etc/ssl/ca.pem` when root owns it). An untrusted certificate is `TLS-certificate-error`. `/bin/aot` is about 2 MiB.
 - `bench`: `tls_connect_us` is the fastest of three handshakes a boot (one varied from 1.8 to 23 ms with the same code). `budget.json` is now the earlier sizes.
 
