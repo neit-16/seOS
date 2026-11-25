@@ -238,24 +238,7 @@ fn screen_mode() {
     }
 }
 
-/// the daemons' supervisor, once: at boot (login starts again after each logout, and
-/// `svcd` keeps running).
-fn start_daemons() {
-    let mut procs = [abi::ProcInfo::default(); 64];
-    let n = libos::sys::ps(&mut procs).unwrap_or(0);
-    let running = procs[..n]
-        .iter()
-        .any(|p| p.name.starts_with(b"svcd\0") || &p.name[..] == b"svcd");
-    if running || libos::fs::metadata("/sbin/svcd").is_err() {
-        return;
-    }
-    if let Err(e) = Command::new("/sbin/svcd").focus(false).cwd("/").spawn() {
-        eprintln!("cannot start svcd: {e:?}");
-    }
-}
-
 fn login(metrics: bool) -> i64 {
-    start_daemons();
     let mut failures = 0;
     let mut first = true;
     // With a screen, the login screen asks; the serial console still sees the same

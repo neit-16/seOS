@@ -405,6 +405,13 @@ pub struct Processes {
     devices_started: bool,
     /// The leader's image (`/bin/login`), from `fs` (`LEADER_IMAGE`); kept to start it again.
     leader_image: Option<Vec<u8>>,
+    /// ADR-46: the service manager: its image (`SVCMGR_IMAGE`, kept to start it
+    /// again), its process while it runs, when to start it again after it ended, and the
+    /// processes it left (its children), which the next one takes over.
+    svcmgr_image: Option<Vec<u8>>,
+    svcmgr: Option<usize>,
+    svcmgr_due: Option<u64>,
+    svcmgr_orphans: Vec<usize>,
     /// Send cap to `ui`'s notification (`NOTIFY_LOG`).
     ui_signal: Option<Slot>,
     /// Send cap to `ui`'s notification with `NOTIFY_USB_START`.
@@ -471,6 +478,10 @@ impl Processes {
             manual: false,
             devices_started: false,
             leader_image: None,
+            svcmgr_image: None,
+            svcmgr: None,
+            svcmgr_due: None,
+            svcmgr_orphans: Vec::new(),
             ui_signal: None,
             ui_usb_start: None,
             devices_ready: false,
@@ -524,7 +535,25 @@ impl Processes {
             p.leader = true;
         }
         self.service_started(crate::services::Which::Login, index);
+        self.first_svcmgr();
         Ok(pid)
+    }
+
+    /// The first `svcmgr`, once its image is here and `login` runs: after the boot (and a test
+    /// build's process tests, whose leak counts its daemons would upset), as `svcd` was.
+    fn first_svcmgr(&mut self) {
+        let login = self
+            .services
+            .iter()
+            .any(|s| s.which == crate::services::Which::Login && s.index.is_some());
+        if login
+            && self.svcmgr_image.is_some()
+            && self.svcmgr.is_none()
+            && self.svcmgr_due.is_none()
+            && let Err(e) = self.start_svcmgr()
+        {
+            log::error!("cannot start svcmgr: {e:?}");
+        }
     }
 
     /// Programs alive (system servers not counted).
@@ -1379,16 +1408,27 @@ impl Processes {
             .map_or(SERVER_LIMIT, |s| (s.memory_kib as u64) << 10)
     }
 
+    /// A system service runs (again) as process `index`: `svcmgr` is its parent, so its
+    /// `WAIT` learns when it ends (ADR-46).
     fn service_started(&mut self, which: crate::services::Which, index: usize) {
         if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
             s.index = Some(index);
-            s.due = None;
+            s.stopped = false;
+            s.restarting = false;
+        }
+        if which != crate::services::Which::Svcmgr
+            && let Some(p) = self.procs[index].as_mut()
+        {
+            p.parent = self.svcmgr;
         }
     }
 
-    /// A system service ended: tell the clients it owed a reply, then start it again now, after
-    /// a backoff (`devices` signals `init` then), or never (`services::crashed`).
+    /// A system service ended. ADR-46: whether and when it starts again is
+    /// `svcmgr`'s to say (`SVC_SET`); `init` keeps only what cannot wait for it: `devices` (the
+    /// timer `svcmgr` sleeps on) at once, `svcmgr` itself a second later, and the console's
+    /// login while there is no `svcmgr` to ask.
     fn service_ended(&mut self, which: crate::services::Which, code: i64) {
+        use crate::services::Which;
         let Some(i) = self.services.iter().position(|s| s.which == which) else {
             return;
         };
@@ -1396,40 +1436,24 @@ impl Processes {
         if self.manual {
             return; // svc restart starts it again itself
         }
-        if which == crate::services::Which::Login && code != abi::init::KILLED {
-            // A session ended (logout): the next login prompt, not a crash.
-            if let Err(e) = self.start_leader(self.leader_args) {
-                log::error!("cannot start login again: {e:?}");
-            }
-            return;
-        }
-        let now = crate::counter();
-        let hz = crate::counter_hz();
-        let s = &mut self.services[i];
-        match crate::services::crashed(s, now, hz) {
-            None => log::error!(
-                "{} ended with {code}; not restarted ({} policy or too many crashes)",
-                s.name,
-                if s.restart {
-                    "crash"
+        match which {
+            Which::Devices => self.restart_service(which),
+            Which::Svcmgr => {
+                log::warn!("svcmgr ended with {code}; starting it again in 1 s");
+                if self.devices.is_none() {
+                    self.restart_service(which);
                 } else {
-                    "restart = never"
+                    self.svcmgr_due = Some(crate::counter() + crate::counter_hz());
+                    self.set_timer();
                 }
+            }
+            Which::Login if self.svcmgr.is_none() => self.restart_service(which),
+            _ if self.svcmgr.is_none() => log::warn!(
+                "{} ended with {code}; svcmgr is not running, it decides when it is back",
+                self.services[i].name
             ),
-            // devices is the timer: it starts again at once.
-            Some(0) => self.restart_service(which),
-            Some(_) if which == crate::services::Which::Devices || self.devices.is_none() => {
-                self.restart_service(which)
-            }
-            Some(delay) => {
-                log::warn!(
-                    "{} ended with {code}; starting it again in {} ms",
-                    s.name,
-                    delay * 1000 / hz
-                );
-                s.due = Some(now + delay);
-                self.set_timer();
-            }
+            // Its parent, svcmgr, learns it from its WAIT.
+            _ => {}
         }
     }
 
@@ -1447,10 +1471,13 @@ impl Processes {
             }),
             Which::Login => self.start_leader(self.leader_args).map(drop),
             Which::Nic(i) => self.start_nic(i as usize),
+            Which::Svcmgr => self.start_svcmgr(),
             Which::Net => {
-                // Its image is on the disk: fs sends it (NET_IMAGE), which starts it.
+                // Its image is on the disk: fs sends it (NET_IMAGE), which starts it. Until then
+                // `svc list` (and svcmgr) see it starting, not down.
                 if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
                     s.restarts_pending = true;
+                    s.restarting = true;
                 }
                 self.want_net();
                 return;
@@ -1466,16 +1493,50 @@ impl Processes {
         }
     }
 
-    /// Asks `devices` to signal `init` at the earliest pending restart.
-    fn set_timer(&mut self) {
-        let lines = self.pci_lines.iter().filter_map(|l| l.held_until);
-        let Some(deadline) = self
+    /// Starts the service manager from its image (`fs` sent it, `SVCMGR_IMAGE`); it takes over
+    /// the system services, and what the previous one left (its daemons).
+    fn start_svcmgr(&mut self) -> Result<(), SpawnError> {
+        let Some(image) = self.svcmgr_image.take() else {
+            return Err(SpawnError::NoSuchProgram);
+        };
+        let limit = self
             .services
             .iter()
-            .filter_map(|s| s.due)
-            .chain(lines)
-            .min()
-        else {
+            .find(|s| s.which == crate::services::Which::Svcmgr)
+            .map_or(SERVER_LIMIT, |s| (s.memory_kib as u64) << 10);
+        let started = self.spawn_child(
+            &image,
+            "svcmgr",
+            &["svcmgr"],
+            None,
+            Priority::Focus as u8,
+            None,
+            false,
+            (0, 0, 0),
+            limit,
+            Some(0),
+            ipc::BADGE_DAEMON,
+        );
+        self.svcmgr_image = Some(image);
+        let index = self.find(started?).expect("just started");
+        self.svcmgr = Some(index);
+        self.svcmgr_due = None;
+        let services: Vec<usize> = self.services.iter().filter_map(|s| s.index).collect();
+        let orphans = core::mem::take(&mut self.svcmgr_orphans);
+        for i in services.into_iter().chain(orphans) {
+            if let Some(p) = self.procs[i].as_mut() {
+                p.parent = Some(index);
+            }
+        }
+        self.service_started(crate::services::Which::Svcmgr, index);
+        Ok(())
+    }
+
+    /// Asks `devices` to signal `init` at the earliest deadline: `svcmgr`'s start, a shared
+    /// line held back.
+    fn set_timer(&mut self) {
+        let lines = self.pci_lines.iter().filter_map(|l| l.held_until);
+        let Some(deadline) = self.svcmgr_due.into_iter().chain(lines).min() else {
             return;
         };
         if let Some(signal) = self.dev_signal.filter(|_| self.devices.is_some()) {
@@ -1484,7 +1545,7 @@ impl Processes {
         }
     }
 
-    /// `init`'s notification fired (`devices` at `init_deadline`): start what is due.
+    /// `init`'s notification fired (`devices` at `init_deadline`): what is due.
     fn timer_fired(&mut self) {
         let now = crate::counter();
         // Storming lines held back long enough: acknowledged now (fire again if still up).
@@ -1496,17 +1557,9 @@ impl Processes {
                 }
             }
         }
-        let due: Vec<crate::services::Which> = self
-            .services
-            .iter()
-            .filter(|s| s.due.is_some_and(|d| d <= now))
-            .map(|s| s.which)
-            .collect();
-        for which in due {
-            if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
-                s.due = None;
-            }
-            self.restart_service(which);
+        if self.svcmgr_due.is_some_and(|t| t <= now) {
+            self.svcmgr_due = None;
+            self.restart_service(crate::services::Which::Svcmgr);
         }
         self.set_timer();
     }
@@ -2058,6 +2111,7 @@ impl Processes {
     /// Frees process `index`, wakes whoever waits for it, and keeps its exit code otherwise.
     fn end(&mut self, index: usize, code: i64) {
         let p = self.procs[index].take().expect("live process");
+        self.svcmgr_orphans.retain(|&i| i != index);
         // Its devices stop before its memory is freed: no more DMA into frames that go to
         // others next (a NIC keeps receiving), and no interrupt nobody will clear.
         for &bdf in &p.pci {
@@ -2127,7 +2181,10 @@ impl Processes {
         }
         let tty = p.tty as usize;
         if self.foreground[tty] == Some(index) {
-            let back = p.parent.filter(|&i| self.procs[i].is_some());
+            // Never to svcmgr (the parent of login, ADR-46): it reads no console.
+            let back = p
+                .parent
+                .filter(|&i| self.procs[i].is_some() && Some(i) != self.svcmgr);
             self.set_foreground(tty, back);
         }
         if self.focused == Some(index) {
@@ -2136,6 +2193,19 @@ impl Processes {
         use crate::services::Which;
         let which = match p.kind {
             Kind::Program if p.leader => Some(Which::Login),
+            Kind::Program if Some(index) == self.svcmgr => {
+                // what it ran waits for the next one, which takes it over.
+                self.svcmgr = None;
+                for (i, c) in self.procs.iter_mut().enumerate() {
+                    if let Some(c) = c.as_mut()
+                        && c.parent == Some(index)
+                    {
+                        c.parent = None;
+                        self.svcmgr_orphans.push(i);
+                    }
+                }
+                Some(Which::Svcmgr)
+            }
             Kind::Program => None,
             Kind::Ui => Some(Which::Ui),
             Kind::Devices => Some(Which::Devices),
@@ -2518,10 +2588,10 @@ impl Processes {
                             .map_or(0, |p| p.pid);
                         abi::ServiceInfo {
                             name,
-                            state: match (s.index, s.due, s.stopped) {
+                            state: match (s.index, s.restarting, s.stopped) {
                                 (Some(_), _, _) => 0,
-                                (None, Some(_), _) => 1,
-                                (None, None, true) => 2,
+                                (None, true, _) => 1,
+                                (None, false, true) => 2,
                                 _ => 3,
                             },
                             restarts: s.restarts,
@@ -2547,12 +2617,17 @@ impl Processes {
                     let (which, running) = (s.which, s.index);
                     log::info!("svc: restarting {} (asked by pid {})", s.name, p.pid);
                     if let Some(i) = running {
+                        // Not a crash: svcmgr, its parent, is not told (ADR-46).
+                        if let Some(p) = self.procs[i].as_mut() {
+                            p.parent = None;
+                        }
                         self.manual = true;
                         self.end(i, abi::init::KILLED);
                         self.manual = false;
                     }
                     if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
                         s.stopped = false;
+                        s.restarting = false;
                     }
                     self.restart_service(which);
                     // None if the caller was the service itself.
@@ -2561,6 +2636,47 @@ impl Processes {
                 }
                 None => Response::err(Status::NotFound),
             },
+            // ADR-46: svcmgr's decisions on a system service (its index in the
+            // table): start it now, or mark it as starting again later or stopped (`svc list`).
+            abi::init::SVC_SET if Some(index) == self.svcmgr => {
+                match self
+                    .services
+                    .get(req.offset as usize)
+                    .map(|s| (s.which, s.index))
+                {
+                    None => Response::err(Status::NotFound),
+                    Some((_, Some(_))) if req.len == abi::init::SVC_START => Response::ok(0),
+                    Some((which, _)) => {
+                        let s = &mut self.services[req.offset as usize];
+                        match req.len {
+                            abi::init::SVC_START => {
+                                (s.restarting, s.stopped) = (false, false);
+                                self.restart_service(which);
+                            }
+                            abi::init::SVC_LATER => s.restarting = true,
+                            _ => (s.restarting, s.stopped) = (false, true),
+                        }
+                        Response::ok(0)
+                    }
+                }
+            }
+            abi::init::SVCMGR_IMAGE if Some(index) == self.fs => {
+                let image = self.with_exec(index, req.offset as usize, |image| {
+                    is_svcmgr(image).then(|| image.to_vec())
+                });
+                match image {
+                    Ok(Some(image)) => {
+                        self.svcmgr_image = Some(image);
+                        self.first_svcmgr();
+                        Response::ok(0)
+                    }
+                    Ok(None) => {
+                        log::error!("/sbin/svcmgr is not the svcmgr built with this system");
+                        Response::err(Status::NotPermitted)
+                    }
+                    Err(e) => Response::err(e.status()),
+                }
+            }
             abi::init::SERVICES if Some(index) == self.fs => {
                 let len = (req.len as usize).min(PAGE);
                 // SAFETY: fs's session page, which init maps for every process.
@@ -3592,6 +3708,11 @@ fn is_login(image: &[u8]) -> bool {
 /// Whether `image` is the `/sbin/net` built with this system.
 fn is_net(image: &[u8]) -> bool {
     matches_digest(image, env!("NET_LEN"), env!("NET_SHA256"))
+}
+
+/// Whether `image` is the `/sbin/svcmgr` built with this system.
+fn is_svcmgr(image: &[u8]) -> bool {
+    matches_digest(image, env!("SVCMGR_LEN"), env!("SVCMGR_SHA256"))
 }
 
 fn matches_digest(image: &[u8], len: &str, sha256_hex: &str) -> bool {

@@ -32,6 +32,14 @@ pub fn restart_service(index: usize) -> Result<()> {
         .map(drop)
 }
 
+/// ADR-46, `svcmgr` only: its decision on system service `index` (of
+/// [`services`]): `abi::init::SVC_START`, `SVC_LATER` or `SVC_STOPPED`.
+pub fn set_service(index: usize, action: u64) -> Result<()> {
+    init()
+        .call(ipc::Op::Control, abi::init::SVC_SET, index as u64, action)
+        .map(drop)
+}
+
 /// Root only: sets the wall clock to `secs` since the Unix epoch (`date -s`).
 pub fn set_wall_clock(secs: u64) -> Result<()> {
     devices()

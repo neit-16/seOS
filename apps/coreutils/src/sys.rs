@@ -156,7 +156,7 @@ fn ps() -> i64 {
     0
 }
 
-/// the daemons of `/etc/services` (`svcd`'s), each with its process if it runs.
+/// the daemons of `/etc/services` (`svcmgr`'s), each with its process if it runs.
 fn daemons() {
     let text = libos::fs::read_to_string("/etc/services").unwrap_or_default();
     let mut procs = [abi::ProcInfo::default(); 64];

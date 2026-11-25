@@ -211,7 +211,7 @@ Not offered yet:
 
 ## Running a module as a daemon
 
-Add a block to `/etc/services`; `svcd` starts it at the next boot, writes its output to `/var/log/<name>.log`, and starts it again when it ends (a trap too):
+Add a block to `/etc/services`; `svcmgr` starts it at the next boot, writes its output to `/var/log/<name>.log`, and starts it again when it ends (a trap too):
 
 ```
 [daemon beat]

@@ -64,7 +64,7 @@ mac$ curl --cacert httpd.pem https://localhost:8443/
 /root> fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/
 ```
 
-Delete both files and restart `httpd` (`kill httpd`: `svcd` starts it again) to make a new certificate, for example after renaming the machine.
+Delete both files and restart `httpd` (`kill httpd`: `svcmgr` starts it again) to make a new certificate, for example after renaming the machine.
 
 ## SSH
 

@@ -286,6 +286,16 @@ pub mod init {
     /// a program started by `exec` (`SpawnHeader::exec`) took its standard streams
     /// (redeemed their tokens): the program it replaces can go. libos sends it before `main`.
     pub const EXEC_DONE: u64 = 32;
+    /// ADR-46, `svcmgr` only: its decision on a system service, `offset` = its index
+    /// in `SVC_LIST`'s order, `len` = `SVC_START` (now), `SVC_LATER` (it will start it after a
+    /// delay) or `SVC_STOPPED` (not again). `init` reports them in `SVC_LIST`.
+    pub const SVC_SET: u64 = 33;
+    pub const SVC_START: u64 = 0;
+    pub const SVC_LATER: u64 = 1;
+    pub const SVC_STOPPED: u64 = 2;
+    /// `fs` only: `/sbin/svcmgr`'s image in its `EXEC` buffer (`offset` = length), as for
+    /// `LEADER_IMAGE`; `init` starts the service manager from it.
+    pub const SVCMGR_IMAGE: u64 = 34;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.

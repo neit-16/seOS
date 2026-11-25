@@ -1,10 +1,12 @@
 # System services and the system log
 
-seOS runs five system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files), `net` (the network card and TCP/IP, started from `/sbin/net` once the disk is mounted) and `login` (the login screen). `init` starts them in that order and starts them again when they end. After `net` starts again, programs' open connections report `connection closed`.
+seOS runs these system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files), `net` (the network card and TCP/IP, started from `/sbin/net` once the disk is mounted), `login` (the login screen) and `svcmgr` (the service manager). `init` starts them in that order. When one ends, `svcmgr` decides whether and when it starts again (ADR-46), and `init` starts it. After `net` starts again, programs' open connections report `connection closed`.
+
+`svcmgr` is supervised by `init`: if it ends, `init` starts it again a second later, and the new one takes over the services and the daemons, which keep running meanwhile.
 
 ## If a service crashes
 
-It starts again at once. If it crashes again, the next start waits 100 ms, then 400 ms, then 1.6 s. The 5th crash within one minute stops it for good (until the next boot), and the log says so. Programs that were waiting for the service get an error (`Closed`) instead of hanging; their open files and console keep working with the new instance. Leaving a session (`exit`) is not a crash: the login screen comes back at once.
+It starts again at once. If it crashes again, the next start waits 100 ms, then 400 ms, then 1.6 s. The 5th crash within one minute stops it for good (until the next boot), and `svcmgr` says so on the console. `devices` is the exception: it is the clock the waits are measured with, so `init` starts it again at once. Programs that were waiting for the service get an error (`Closed`) instead of hanging; their open files and console keep working with the new instance. Leaving a session (`exit`) is not a crash: the login screen comes back at once.
 
 ## `svc`
 
@@ -39,7 +41,7 @@ Any other key, an unknown service or a bad value makes the whole file ignored, w
 
 ## Daemons
 
-Programs that run in the background from boot, like the HTTPS server, are *daemons*. `svcd` (started by the login screen at boot, as root) runs the `[daemon name]` blocks of `/etc/services`:
+Programs that run in the background from boot, like the HTTPS server, are *daemons*. `svcmgr` (started by `init` once the disk is mounted, as root; ADR-46) runs the `[daemon name]` blocks of `/etc/services`:
 
 ```
 [daemon httpd]
@@ -49,7 +51,7 @@ user = root          # a user from /etc/names
 restart = always     # always | never
 ```
 
-Two daemons are configured: `httpd --tls` (port 8443) and `sshd` (port 22). A daemon's output goes to `/var/log/<name>.log`. When it ends, `svcd` starts it again with the same delays as for a service (at once, 100 ms, 400 ms, 1.6 s, 3.2 s). The 5th end within a minute stops it, and `svcd` prints why on the console. `svc list` shows each daemon as `daemon` with its process (or `stopped`). `kill httpd` ends it, and `svcd` starts it again. Changes to `/etc/services` apply at the next boot.
+Two daemons are configured: `httpd --tls` (port 8443) and `sshd` (port 22). A daemon's output goes to `/var/log/<name>.log`. When it ends, `svcmgr` starts it again with the same delays as for a service (at once, 100 ms, 400 ms, 1.6 s, 3.2 s). The 5th end within a minute stops it, and `svcmgr` prints why on the console. `svc list` shows each daemon as `daemon` with its process (or `stopped`). `kill httpd` ends it, and `svcmgr` starts it again. Changes to `/etc/services` apply at the next boot.
 
 Daemons are ordinary programs: their memory counts as a program's, not a service's.
 

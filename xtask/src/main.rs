@@ -218,6 +218,9 @@ const BUDGETS: &[(&str, u64)] = &[
     ("sshd_ready_us", 1_000_000),
     // no limit on lines (0: measured and reported only); 32 dependencies.
     ("rust_loc", 0),
+    // reported each time; root_task_loc at most 2,500.
+    ("root_task_loc", 0),
+    ("tcb_loc", 0),
     ("deps", 32),
     // M1: the system's size on the disk.
     ("system_disk_bytes", 16 << 20),
@@ -673,6 +676,8 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
         .env("NET_LEN", digest("net").1.to_string())
+        .env("SVCMGR_SHA256", digest("svcmgr").0)
+        .env("SVCMGR_LEN", digest("svcmgr").1.to_string())
         .args([
             subcommand,
             "-Zunstable-options",
@@ -740,7 +745,7 @@ fn cargo_app(subcommand: &str) -> Command {
             "-p",
             "httpd",
             "-p",
-            "svcd",
+            "svcmgr",
             "-p",
             "sshd",
             "-p",
@@ -1985,7 +1990,7 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Send("sleep 1; free | grep KiB > /root/free-after; echo free-saved\r"),
         Step::Expect("free-saved"),
         Step::Expect("> "),
-        // A WebAssembly daemon for svcd from the next boot (the reboot below).
+        // A WebAssembly daemon for svcmgr from the next boot (the reboot below).
         Step::Send(
             "mkdir /var/lib/beat; echo '[daemon beat]' >> /etc/services; echo 'binary = /bin/wasm' >> /etc/services; echo 'args = /usr/share/wasm/beat.wasm' >> /etc/services; echo 'user = root' >> /etc/services; echo beat-set\r",
         ),
@@ -2527,8 +2532,19 @@ fn firewall_steps() -> Vec<Step<'static>> {
         Step::Expect(" bytes"),
         Step::Do(&https_from_host),
         Step::Send("kill httpd\r"),
-        Step::Expect("svcd: httpd ended (killed)"),
-        Step::Expect("svcd: started httpd"),
+        Step::Expect("svcmgr: httpd ended (killed)"),
+        Step::Expect("svcmgr: started httpd"),
+        // ADR-46: the service manager ends; init starts it again, and the new one
+        // takes over the daemons (still running) and supervises them.
+        Step::Send("kill svcmgr\r"),
+        Step::Expect("svcmgr ended"),
+        Step::Expect("svcmgr: took over httpd"),
+        Step::Send("svc list\r"),
+        Step::Expect("svcmgr     running"),
+        Step::Expect("httpd      daemon"),
+        Step::Send("kill httpd\r"),
+        Step::Expect("svcmgr: httpd ended (killed)"),
+        Step::Expect("svcmgr: started httpd"),
         Step::Send(
             "sleep 1; fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/ | grep Hello\r",
         ),
@@ -4187,13 +4203,13 @@ fn demo_steps<'a>(
         Step::Expect("xin chao"),
         Step::Send("cat /tmp/t.txt\r"),
         Step::Expect("no such file or directory"),
-        // svcd runs the WebAssembly daemon set before the reboot; when it traps,
-        // svcd starts it again and it counts on.
+        // svcmgr runs the WebAssembly daemon set before the reboot; when it traps,
+        // svcmgr starts it again and it counts on.
         Step::Send("sleep 3; cat /var/lib/beat/count\r"),
         Step::Expect("beats "),
         Step::Expect("> "),
         Step::Send("echo x > /var/lib/beat/crash\r"),
-        Step::Expect("svcd: beat ended"),
+        Step::Expect("svcmgr: beat ended"),
         Step::Expect("starting it again"),
         Step::Send("sleep 3; cat /var/lib/beat/count; svc list | grep beat\r"),
         Step::Expect("beats "),
@@ -5128,6 +5144,8 @@ fn budget(save: bool) -> Result {
                 )),
         ),
         ("rust_loc", rust_loc(&root())?),
+        ("root_task_loc", root_task_loc(&root())),
+        ("tcb_loc", tcb_loc(&root())),
         ("deps", deps(&root())?),
     ];
     let (ram, ready) = headless_metrics()?;
@@ -5228,6 +5246,73 @@ fn dir_size(dir: &Path) -> Result<u64> {
 }
 
 /// Non-blank, non-comment lines of our own Rust code (xtask excluded).
+/// Lines of code in `text`: not blank, not comments; with `skip_selftest`, without the items
+/// under `#[cfg(feature = "selftest")]` (test builds only).
+fn code_lines(text: &str, skip_selftest: bool) -> u64 {
+    let mut n = 0;
+    let mut lines = text.lines().map(str::trim);
+    while let Some(l) = lines.next() {
+        if skip_selftest && l.starts_with("#[cfg(feature = \"selftest\")]") {
+            // The item after it: to its closing brace (or its `;`).
+            let mut depth = 0i64;
+            for l in lines.by_ref() {
+                depth += l.matches('{').count() as i64 - l.matches('}').count() as i64;
+                if depth <= 0 && (l.ends_with('}') || l.ends_with(';') || l.ends_with("},")) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if !l.is_empty() && !l.starts_with("//") {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// the root task's code in a normal build (`init` without its self-tests).
+fn root_task_loc(root: &Path) -> u64 {
+    fs::read_dir(root.join("servers/init/src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "rs")
+                && !p
+                    .file_name()
+                    .is_some_and(|n| n == "selftest.rs" || n == "proctest.rs")
+        })
+        .map(|p| code_lines(&fs::read_to_string(&p).unwrap_or_default(), true))
+        .sum()
+}
+
+/// the trusted computing base's code: the kernel as built (the pruned C file the
+/// build compiles), the root task, and the device drivers (`drivers/`).
+fn tcb_loc(root: &Path) -> u64 {
+    let kernel = fs::read_to_string(root.join("target/qemu/boot/kernel/kernel_all_pp_prune.c"))
+        .map_or(0, |t| code_lines(&t, false));
+    let mut drivers = 0;
+    for entry in fs::read_dir(root.join("drivers"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for f in fs::read_dir(entry.path().join("src"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if f.path().extension().is_some_and(|e| e == "rs") {
+                drivers += code_lines(&fs::read_to_string(f.path()).unwrap_or_default(), false);
+            }
+        }
+    }
+    let root_task = root_task_loc(root);
+    println!("tcb: kernel {kernel}, root task {root_task}, drivers {drivers} lines");
+    kernel + root_task + drivers
+}
+
 fn rust_loc(root: &Path) -> Result<u64> {
     fn walk(dir: &Path, total: &mut u64) {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -5725,11 +5810,11 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
           allow = in udp port 5353    # mDNS (<hostname>.local)\n\
           allow = in icmp             # ping\n",
     )?;
-    // the daemons svcd runs at boot.
+    // the daemons svcmgr runs at boot.
     write(
         "etc/services",
         b"# Changes to the system services (restart, memory; see services.md) and the daemons\n\
-          # that svcd starts at boot and again when they end.\n\
+          # that svcmgr starts at boot and again when they end.\n\
           \n\
           [daemon httpd]\n\
           binary = /bin/httpd\n\
@@ -6027,7 +6112,7 @@ fn install_programs(tree: &Path) -> Result {
     copy("login", "bin/login")?;
     fs::create_dir_all(tree.join("sbin")).map_err(|e| e.to_string())?;
     copy("net", "sbin/net")?;
-    copy("svcd", "sbin/svcd")?;
+    copy("svcmgr", "sbin/svcmgr")?;
     let commands = fs::read_to_string(root().join("apps/coreutils/commands.txt"))
         .map_err(|e| e.to_string())?;
     let core = commands
@@ -6143,7 +6228,7 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
                 // The network service's image: init starts it, nobody else needs it.
                 "/sbin/net" => 0o100700,
                 // The daemons' supervisor: login starts it as root.
-                "/sbin/svcd" => 0o100700,
+                "/sbin/svcmgr" => 0o100700,
                 "/root" => 0o40700,
                 "/tmp" => 0o41777,
                 _ if is_dir => 0o40755,
@@ -7520,7 +7605,7 @@ fn fuzz_one(server: &str, secs: u64, seed: u64, trace: Option<&str>) -> Result {
 
 /// sshd under fire from the host for `secs`: random bytes, a good banner then garbage,
 /// a good banner and a mangled KEXINIT; a real login every 30 s must work, and sshd must never
-/// end (svcd would say so on the console).
+/// end (svcmgr would say so on the console).
 fn fuzz_ssh(secs: u64) -> Result {
     let loader = build(Platform::Qemu, true, true)?;
     disk_image(&qemu_disk(), None)?;
@@ -7612,7 +7697,7 @@ fn fuzz_ssh(secs: u64) -> Result {
     );
     SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
     let out = result?;
-    if out.contains("svcd: sshd ended") {
+    if out.contains("svcmgr: sshd ended") {
         return Err("fuzz-ssh: FAIL (sshd ended during the fuzz)".into());
     }
     println!("FUZZ sshd: PASS");

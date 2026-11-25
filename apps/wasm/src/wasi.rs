@@ -191,7 +191,7 @@ pub(crate) fn main(
             return 2;
         }
         // The same command line: `/bin/aot` reads the manifest and options again. It replaces
-        // this program (`exec`): same PID, so `kill`, `svcd` and the shell's wait see
+        // this program (`exec`): same PID, so `kill`, `svcmgr` and the shell's wait see
         // the module, and this program's memory is freed.
         let e = libos::Command::new("/bin/aot").args(&argv[1..]).exec();
         eprintln!("run: /bin/aot: {e:?}");

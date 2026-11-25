@@ -1407,6 +1407,8 @@ fn refresh_seed(fs: &mut Fs) {
 /// screen from it (programs live on the disk, it; `init` never calls `fs`).
 fn send_shell(fs: &mut Fs) {
     send_image(fs, "/bin/login", abi::init::LEADER_IMAGE);
+    // ADR-46: the service manager, which init starts and supervises.
+    send_image(fs, "/sbin/svcmgr", abi::init::SVCMGR_IMAGE);
 }
 
 /// Reads the program at `path` into an `EXEC` buffer and hands it to `init` with `code`

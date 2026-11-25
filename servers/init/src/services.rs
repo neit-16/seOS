@@ -1,17 +1,12 @@
-//! The service manager, part of `init` (ADR-3): which system services exist, their
-//! restart policy and memory budget (`services.conf`, built in; `/etc/services` may change the
-//! policy later), and crash bookkeeping: a crashed service starts again after a growing delay;
-//! 5 crashes within a minute stop it.
+//! The system services `init` starts: which exist, in which order, with which caps
+//! and memory budget (`services.conf`, built in; `/etc/services` may change `memory` later).
+//! ADR-46: the restart policy (backoff, 5 crashes in a minute) is `svcmgr`'s; `init`
+//! starts a service again when `svcmgr` asks (`SVC_SET`), and `svcmgr` itself after a second.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 const CONFIG: &str = include_str!("../services.conf");
-/// Crashes within `WINDOW_S` seconds that stop a service.
-const MAX_CRASHES: usize = 5;
-const WINDOW_S: u64 = 60;
-/// Delay before a restart, by the number of recent crashes (1st crash: at once).
-const BACKOFF_MS: [u64; MAX_CRASHES] = [0, 100, 400, 1600, 3200];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Which {
@@ -22,6 +17,8 @@ pub enum Which {
     Login,
     /// Card `i`'s driver (ADR-35); `[nic]` in the configuration sets them all.
     Nic(u8),
+    /// ADR-46: the service manager, `/sbin/svcmgr`.
+    Svcmgr,
 }
 
 /// The caps `init`'s code gives each service; the configuration must say the same.
@@ -70,25 +67,23 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             // a virtio-mmio card's registers and interrupt instead of PCI's.
             "virtio-mmio",
         ],
-        Which::Login => &["console", "devices", "fs", "net", "set-user"],
+        Which::Login | Which::Svcmgr => &["console", "devices", "fs", "net", "set-user"],
     }
 }
 
 pub struct Service {
     pub name: &'static str,
     pub which: Which,
-    pub restart: bool,
     pub memory_kib: u32,
     /// Its process index while it runs.
     pub index: Option<usize>,
-    /// Counter ticks of its recent crashes.
-    crashes: Vec<u64>,
     pub restarts: u32,
     /// Asked to start again, waiting for its image (`net`).
     pub restarts_pending: bool,
+    /// What `svcmgr` said of it while it is down (`SVC_SET`), for `svc list`: stopped for good,
+    /// or starting again after a delay.
     pub stopped: bool,
-    /// Counter tick at which it should start again.
-    pub due: Option<u64>,
+    pub restarting: bool,
     /// It has something to run on: a `nic` only for a card that was found (`svc list` shows
     /// only these).
     pub present: bool,
@@ -101,6 +96,9 @@ pub fn table() -> Vec<Service> {
         ("fs", Which::Fs),
         ("net", Which::Net),
         ("login", Which::Login),
+        // Before the cards: `svc list` leaves out cards not found, and its positions must be
+        // the table's (`SVC_RESTART`, `SVC_SET`).
+        ("svcmgr", Which::Svcmgr),
         ("nic0", Which::Nic(0)),
         ("nic1", Which::Nic(1)),
         ("nic2", Which::Nic(2)),
@@ -110,14 +108,12 @@ pub fn table() -> Vec<Service> {
     .map(|(name, which)| Service {
         name,
         which,
-        restart: true,
         memory_kib: 2048,
         index: None,
-        crashes: Vec::new(),
         restarts: 0,
         restarts_pending: false,
         stopped: false,
-        due: None,
+        restarting: false,
         present: !matches!(which, Which::Nic(_)),
     })
     .collect();
@@ -141,7 +137,7 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
         }
         let err = |what: &str| alloc::format!("line {}: {what}", n + 1);
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            // `[daemon <name>]`: `svcd`'s, not a system service; skipped here.
+            // `[daemon <name>]`: `svcmgr`'s, not a system service; skipped here.
             if name.starts_with("daemon ") && !built_in {
                 current.clear();
                 daemon = true;
@@ -171,11 +167,10 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
         }
         for &i in &current {
             match key {
+                // `svcmgr`'s policy: checked here, applied there.
                 "restart" => {
-                    list[i].restart = match value {
-                        "always" => true,
-                        "never" => false,
-                        _ => return Err(err("restart is always or never")),
+                    if !matches!(value, "always" | "never") {
+                        return Err(err("restart is always or never"));
                     }
                 }
                 "memory" => {
@@ -223,23 +218,8 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
     Ok(())
 }
 
-/// What to do after a crash at counter tick `now` (`hz` ticks a second): `Some(delay ticks)` to
-/// start it again, `None` if it must stay stopped.
-pub fn crashed(s: &mut Service, now: u64, hz: u64) -> Option<u64> {
-    if !s.restart {
-        s.stopped = true;
-        return None;
-    }
-    s.crashes.retain(|&t| now.saturating_sub(t) < WINDOW_S * hz);
-    s.crashes.push(now);
-    if s.crashes.len() >= MAX_CRASHES {
-        s.stopped = true;
-        return None;
-    }
-    Some(BACKOFF_MS[s.crashes.len() - 1] * hz / 1000)
-}
-
-/// Self-check of the policy and the parser (test builds, before the servers start).
+/// Self-check of the parser (test builds, before the servers start). The restart policy's
+/// tests are `svcmgr`'s.
 #[cfg(feature = "selftest")]
 pub fn check() {
     let mut list = table();
@@ -247,19 +227,12 @@ pub fn check() {
         list[2].memory_kib, 8192,
         "built-in services.conf not applied"
     );
-    let fs = &mut list[2];
-    let hz = 1000;
-    let delays: Vec<Option<u64>> = (0..5).map(|i| crashed(fs, 10_000 + i, hz)).collect();
-    assert_eq!(delays, [Some(0), Some(100), Some(400), Some(1600), None]);
-    assert!(fs.stopped);
-    // Crashes more than a minute apart never stop it.
-    let login = &mut list[4];
-    assert!((0..10).all(|i| crashed(login, i * 61_000, hz) == Some(0)));
     assert!(apply(&mut list, "[fs]\nmemory = 4096\nrestart = never\n", false).is_ok());
-    assert!(list[2].memory_kib == 4096 && !list[2].restart);
+    assert!(list[2].memory_kib == 4096);
+    assert!(apply(&mut list, "[fs]\nrestart = sometimes\n", false).is_err());
     assert!(apply(&mut list, "[fs]\ncaps = console\n", false).is_err());
     assert!(apply(&mut list, "[nope]\nrestart = always\n", false).is_err());
-    // Daemons' blocks are svcd's: skipped, and the system services' after them still apply.
+    // Daemons' blocks are svcmgr's: skipped, and the system services' after them still apply.
     assert!(
         apply(
             &mut list,

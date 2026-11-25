@@ -1,4 +1,4 @@
-//! `sshd` (ADR-33): the SSH server, a daemon under `svcd` (`/etc/services`), as root.
+//! `sshd` (ADR-33): the SSH server, a daemon under `svcmgr` (`/etc/services`), as root.
 //! The protocol is `sunset`'s; its cryptography is RustCrypto. One process
 //! serves every connection from one `poll` loop; each session gets a pseudo-terminal from `ui`
 //! and a shell (or `shell -c command`) running as the user who logged in.
@@ -58,7 +58,7 @@ fn main(args: libos::Args) -> i64 {
         return keygen(&argv[1..]);
     }
     if libos::ids().uid != 0 {
-        libos::eprintln!("sshd: runs as root (svcd starts it at boot)");
+        libos::eprintln!("sshd: runs as root (svcmgr starts it at boot)");
         return 1;
     }
     let key = match host_key() {
@@ -124,7 +124,7 @@ fn main(args: libos::Args) -> i64 {
                 }
                 Ok((_, peer)) => println!("sshd: {peer}: too many connections"),
                 Err(Error::WouldBlock) => break,
-                // The listening socket is gone (`net` started again): svcd starts sshd again.
+                // The listening socket is gone (`net` started again): svcmgr starts sshd again.
                 Err(e) => {
                     libos::eprintln!("sshd: accept: {e:?}; ending");
                     return 1;
