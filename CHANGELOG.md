@@ -1,7 +1,10 @@
 # Changelog
 
-## earlier (in progress)
+## the spike, and `svcmgr`
 
+- `svcmgr` (ADR-46) replaces `svcd`: the restart policy of the system services and the daemons. `init` keeps the mechanism (`init::SVC_SET`, `init::SVCMGR_IMAGE`), starts `svcmgr` after `login` and again a second after it ends; the new one takes over the services and daemons, which keep running.
+- the spike (ADR-45): proven aarch64 configurations are EL2-only and not `qemu-arm-virt`; MCS on AArch64 not yet proven; no SMMUv3 in seL4; no EL2 under HVF on M1; MCS can replace patch 5; Kani.
+- `budget`: `root_task_loc` and `tcb_loc`, reported.
 - `bench`: the plugin benchmark runs after `time run hello.wasm`, which it had warmed (`wasm_start_us` is a cold start again); `poll_wake_us` is the median of ten wakes a boot.
 - The plugin SDK (`examples/wasm-netfilter/netfilter`) reads ports after IPv6 extension headers; host tests.
 
