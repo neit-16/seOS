@@ -106,6 +106,7 @@ pub fn absolute(path: &str) -> String {
 pub(crate) fn start(bytes: &'static [u8]) -> Args {
     let [_, env, settings] = sections(bytes);
     *ENV.get() = env;
+    let mut replaces = false;
     for s in strings(settings) {
         let Some((key, value)) = s.split_once('=') else {
             continue;
@@ -118,6 +119,10 @@ pub(crate) fn start(bytes: &'static [u8]) -> Args {
             "stdin" => 0,
             "stdout" => 1,
             "stderr" => 2,
+            "exec" => {
+                replaces = true;
+                continue;
+            }
             _ => continue,
         };
         if let Some(token) = value.strip_prefix("fs:").and_then(|t| t.parse().ok())
@@ -125,6 +130,10 @@ pub(crate) fn start(bytes: &'static [u8]) -> Args {
         {
             set_fd(n, Fd::Fs(h));
         }
+    }
+    // Started by `exec`: the program replaced kept the tokens alive until now.
+    if replaces {
+        let _ = init().control(abi::init::EXEC_DONE, 0);
     }
     Args { bytes }
 }
@@ -270,6 +279,9 @@ impl Command {
         let result = (|| {
             let mut settings = Vec::new();
             settings.push(format!("cwd={}", self.cwd.as_deref().unwrap_or(cwd())));
+            if exec {
+                settings.push(String::from("exec=1"));
+            }
             for (n, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
                 let handle = match (self.stdio[n], fd(n)) {
                     (Stdio::Console, _) | (Stdio::Inherit, Fd::Console) => None,

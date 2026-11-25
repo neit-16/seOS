@@ -2247,6 +2247,15 @@ fn aot_checks() -> Result {
     println!(
         "aot: components (WASI 0.2): hello, probe2, files (memory, ext2), escape2, netprobe2 (none, TCP, UDP), crash (134/152), hello_http (served, proxy, refused): ok"
     );
+    // stdin from a pipe or a file reaches the module across `exec` (the tokens of the
+    // streams outlive the program replaced until the new one has them: `init::EXEC_DONE`).
+    let out = ssh(&format!(
+        "echo one two three | {run} {w}/examples/wc.wasm; echo pipe=$?; \
+         {run} {w}/examples/wc.wasm < {w}/examples/web.toml; echo file=$?"
+    ))?;
+    if !out.contains("1       3      14") || !out.contains("pipe=0") || !out.contains("file=0") {
+        return Err(format!("aot: stdin across exec: {out:?}"));
+    }
     // `run` execs /bin/aot. While the module runs there is one process, `aot`, in
     // `run`'s place (no `run` waiting with its memory); `kill aot` ends it.
     let out = ssh(&format!(
@@ -4624,6 +4633,15 @@ fn demo_edge() -> Result {
                 Step::Send("run --engine aot --net 'listen tcp 80' /root/web.wasm &\r"),
                 Step::Expect("web: serving on port 80"),
                 Step::Do(&edge_run_aot),
+                // ADR-43: a WASI 0.2 HTTP component on port 80, reached from the Mac
+                // (the host's 8080) as a browser would.
+                Step::Send("kill aot\r"),
+                Step::Expect("> "),
+                Step::Send(
+                    "run --net 'listen tcp 80' /usr/share/wasm/examples/hello_http.wasm &\r",
+                ),
+                Step::Expect("serving wasi:http on port 80"),
+                Step::Do(&edge_http),
                 Step::Send("shutdown\r"),
                 Step::Expect("Powering off."),
                 Step::Off,
@@ -4668,6 +4686,26 @@ fn edge_run_aot() -> Result {
     let r = edge_run();
     AOT.store(false, Ordering::Relaxed);
     r
+}
+
+/// the HTTP component answers the Mac, as a browser would ask it.
+fn edge_http() -> Result {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect("127.0.0.1:8080")
+        .map_err(|e| format!("port 8080 (hello_http): {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(20)))
+        .map_err(|e| e.to_string())?;
+    write!(s, "GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n").map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    s.read_to_string(&mut answer)
+        .map_err(|e| format!("hello_http: {e}"))?;
+    if !answer.starts_with("HTTP/1.1 200")
+        || !answer.contains("Hello from a WASI 0.2 component on seOS")
+    {
+        return Err(format!("hello_http answered {answer:?}"));
+    }
+    println!("demo-edge: a WASI 0.2 HTTP component answered the Mac on port 8080");
+    Ok(())
 }
 
 /// `demo-edge`: the modules run beside the web server; `crash.wasm` fails and ends alone.

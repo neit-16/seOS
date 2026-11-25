@@ -194,6 +194,9 @@ struct Process {
     code_frames: Vec<(Slot, bool)>,
     /// `CODE_SEAL` checked the region's signature: it is read-only and executable for good.
     code_sealed: bool,
+    /// replaced by `exec` with this process, which has its PID; this one ends when
+    /// that one has its standard streams (`EXEC_DONE`) or ends.
+    replaced_by: Option<usize>,
     /// Programs: its surface memory and `ui`'s mappings of it (`SURFACE`). `ui`: its
     /// framebuffer (`FRAMEBUFFER`). Freed when replaced.
     display: Vec<Slot>,
@@ -2021,6 +2024,7 @@ impl Processes {
             scratch_frames: Vec::new(),
             code_frames: Vec::new(),
             code_sealed: false,
+            replaced_by: None,
             display: Vec::new(),
             uid: ids.0,
             gid: ids.1,
@@ -2169,22 +2173,37 @@ impl Processes {
         if let Some(which) = which {
             self.service_ended(which, code);
         }
+        // a program started by `exec` ended before saying it had its streams.
+        self.exec_done(index);
     }
 
     /// earlier, `exec`: the new program (`pid`, just started) takes process `index`'s PID and
-    /// children, then `index` ends unseen: no exit code, nobody woken, no console handed back.
+    /// children. `index` waits, never replied to, until the new one has redeemed the tokens of
+    /// its standard streams (`fs` forgets the tokens of a process that ended): then it ends
+    /// unseen (`exec_done`): no exit code, nobody woken, no console handed back.
     fn exec_replace(&mut self, index: usize, pid: Pid) {
         let new = self.find(pid).expect("just started");
         let old = self.procs[index].as_mut().unwrap();
         let own = core::mem::replace(&mut old.pid, 0);
         old.parent = None;
+        old.replaced_by = Some(new);
         self.procs[new].as_mut().unwrap().pid = own;
         for c in self.procs.iter_mut().flatten() {
             if c.parent == Some(index) {
                 c.parent = Some(new);
             }
         }
-        self.end(index, 0);
+    }
+
+    /// `EXEC_DONE` from `new` (or `new` ended): the process it replaced goes.
+    fn exec_done(&mut self, new: usize) {
+        if let Some(old) = (0..self.procs.len()).find(|&i| {
+            self.procs[i]
+                .as_ref()
+                .is_some_and(|p| p.replaced_by == Some(new))
+        }) {
+            self.end(old, 0);
+        }
     }
 
     /// Gives terminal `tty`'s input to process `index`: written to the page shared with `ui`,
@@ -2600,6 +2619,10 @@ impl Processes {
             abi::init::EXIT => {
                 self.end(index, req.offset as i64);
                 return None;
+            }
+            abi::init::EXEC_DONE => {
+                self.exec_done(index);
+                Response::ok(0)
             }
             abi::init::GROW => match self.grow(index, req.offset as usize) {
                 0 => Response::err(Status::NoMemory),
@@ -3436,7 +3459,10 @@ impl Processes {
         let max = PAGE / core::mem::size_of::<abi::ProcInfo>();
         let mut n = 0;
         for (i, p) in self.procs.iter().enumerate() {
-            let Some(p) = p else { continue };
+            // one replaced by `exec`, about to go (`exec_done`), is not shown.
+            let Some(p) = p.as_ref().filter(|p| p.replaced_by.is_none()) else {
+                continue;
+            };
             if n == max {
                 break;
             }

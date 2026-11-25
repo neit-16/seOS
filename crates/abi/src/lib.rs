@@ -224,8 +224,8 @@ pub struct SpawnHeader {
     pub daemon: u32,
     /// 1: the program replaces the caller, as Unix's `exec`. It takes the caller's
     /// PID, parent, children, terminal, console, user and daemon mark; the caller ends without an
-    /// exit code of its own, and `SPAWN` does not reply to it. Not for servers or the shell
-    /// `init` restarts.
+    /// exit code of its own once the new program has its standard streams (`init::EXEC_DONE`),
+    /// and `SPAWN` does not reply to it. Not for servers or the shell `init` restarts.
     pub exec: u32,
 }
 
@@ -283,6 +283,9 @@ pub mod init {
     pub const CODE_SEAL: u64 = 30;
     /// From `fs` only: `/etc/aot-keys` (`len` bytes) in its session page.
     pub const AOT_KEYS: u64 = 31;
+    /// a program started by `exec` (`SpawnHeader::exec`) took its standard streams
+    /// (redeemed their tokens): the program it replaces can go. libos sends it before `main`.
+    pub const EXEC_DONE: u64 = 32;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
