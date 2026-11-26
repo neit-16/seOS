@@ -1684,5 +1684,5 @@ fn main(args: libos::Args) -> i64 {
             fs.tmp.limit() >> 10
         );
     }
-    server::run_owing(&mut fs, Some(&page().waiting))
+    server::run(&mut fs)
 }

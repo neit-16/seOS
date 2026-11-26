@@ -238,5 +238,5 @@ fn main(args: libos::Args) -> i64 {
     signal_net();
     // Frames that came while nic was starting (a restart).
     nic.service();
-    server::run_owing(&mut nic, None)
+    server::run(&mut nic)
 }

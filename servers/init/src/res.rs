@@ -3,7 +3,6 @@
 use core::cell::RefCell;
 
 use resource::{Allocator, Error, Meta, Owner, Slot};
-use sel4::init_thread::slot::IRQ_CONTROL;
 
 use crate::kernel::{Sel4, abs, err};
 
@@ -78,21 +77,81 @@ fn issue(f: impl FnOnce(&sel4::AbsoluteCPtr) -> sel4::Result<()>) -> Result<Slot
 #[cfg(feature = "selftest")]
 pub fn irq(irq: usize, edge: bool) -> Result<Slot, Error> {
     issue(|dst| {
-        IRQ_CONTROL
+        sel4::init_thread::slot::IRQ_CONTROL
             .cap()
             .irq_control_get_trigger(irq as _, edge, dst)
     })
 }
 
-/// Registers `ntfn` to be signalled when `CNTVCT` reaches `deadline` (patch 5, ADR-17);
-/// `u64::MAX` cancels. One shared deadline for the whole system: `devices` owns it.
-pub fn set_timeout(deadline: u64, ntfn: Slot) -> Result<(), Error> {
-    let irq_control = IRQ_CONTROL.cptr().bits();
-    let ntfn = crate::kernel::cptr(ntfn).bits();
-    match sel4::with_ipc_buffer_mut(|b| {
-        usertimer::set_timeout(b.inner_mut(), irq_control, deadline, ntfn)
-    }) {
-        0 => Ok(()),
-        code => Err(Error::Kernel(code as u32)),
-    }
+/// The kernel's `SchedControl` cap (one core), from bootinfo.
+static SCHED_CONTROL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The µs to give the kernel for `us` real µs (ADR-47).
+pub fn kernel_us(us: u64) -> u64 {
+    usertimer::kernel_us(us, crate::counter_hz())
+}
+
+pub fn set_sched_control(bootinfo: &sel4::BootInfo) {
+    let slot = bootinfo.sched_control().range().start;
+    SCHED_CONTROL.store(slot, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sched_control() -> sel4::cap::SchedControl {
+    crate::kernel::cap(SCHED_CONTROL.load(core::sync::atomic::Ordering::Relaxed) as Slot)
+}
+
+/// (Re)sets a scheduling context: `budget` µs of CPU every `period` µs (real time). Equal
+/// budget and period: round-robin with a `budget` slice.
+pub fn configure(sc: Slot, budget_us: u64, period_us: u64) -> Result<(), Error> {
+    sched_control()
+        .sched_control_configure_flags(
+            crate::kernel::cap(sc),
+            kernel_us(budget_us),
+            kernel_us(period_us),
+            0,
+            0,
+            0,
+        )
+        .map_err(err)
+}
+
+/// Gives `tcb` (of `owner`) a scheduling context of `budget_us` every `period_us` and
+/// `priority`, and faults to `fault` (a cap in init's CSpace, copied into the TCB; `None`: none).
+/// Returns the scheduling context.
+pub fn schedule_in(
+    r: &mut Allocator<'_, Sel4>,
+    tcb: Slot,
+    owner: Owner,
+    priority: u8,
+    budget_us: u64,
+    period_us: u64,
+    fault: Option<Slot>,
+) -> Result<Slot, Error> {
+    let size_bits = sel4::sys::seL4_MinSchedContextBits as usize;
+    let sc = r.alloc(owner, sel4::ObjectBlueprint::SchedContext { size_bits })?;
+    configure(sc, budget_us, period_us)?;
+    let fault = fault.map_or(sel4::init_thread::slot::NULL.cptr(), crate::kernel::cptr);
+    crate::kernel::cap::<sel4::cap_type::Tcb>(tcb)
+        .tcb_set_sched_params(
+            sel4::init_thread::slot::TCB.cap(),
+            0,
+            priority as sel4::Word,
+            crate::kernel::cap(sc),
+            fault.cast(),
+        )
+        .map_err(err)?;
+    Ok(sc)
+}
+
+/// `schedule_in`, taking the allocator.
+#[cfg(feature = "selftest")]
+pub fn schedule(
+    tcb: Slot,
+    owner: Owner,
+    priority: u8,
+    budget_us: u64,
+    period_us: u64,
+    fault: Option<Slot>,
+) -> Result<Slot, Error> {
+    with(|r| schedule_in(r, tcb, owner, priority, budget_us, period_us, fault))
 }

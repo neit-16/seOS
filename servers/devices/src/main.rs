@@ -1,6 +1,5 @@
 //! `devices`: time and power. `sleep` requests wait in one queue and the earliest deadline is
-//! registered with the kernel's shared timer (patch 5, ADR-17): one wake-up at a time, no
-//! periodic tick in user space. Wall-clock time comes from the PL031 RTC, read once at start
+//! armed on `devices`' timer thread (MCS, ADR-47): one wake-up at a time, no periodic tick. Wall-clock time comes from the PL031 RTC, read once at start
 //! and then advanced with the counter. Power off and reset go to the firmware (PSCI) through
 //! seL4's SMC cap (patch 6, ADR-20); the power button is a PL061 GPIO pin.
 #![no_std]
@@ -10,7 +9,7 @@ mod pci;
 mod random;
 mod rng;
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{NOTIFY_IRQ, NOTIFY_TIMER};
 use libos::sel4::{seL4_ARM_SMCContext, seL4_IPCBuffer, seL4_Word};
@@ -32,6 +31,36 @@ struct Devices {
     slew: Option<(i64, u64)>,
     /// Deadlines and who to wake.
     sleepers: [Option<(u64, Wake)>; SLEEPERS],
+    timer: usertimer::Timer,
+    /// The target the timer thread has, until it fires.
+    armed: Option<u64>,
+}
+
+/// The timer thread's target (`usertimer`), and its stack.
+static TIMER_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
+static mut TIMER_STACK: [u128; 256] = [0; 256];
+
+/// Starts the timer thread `init` made (ADR-47): its code and stack are here.
+fn start_timer() {
+    // Only the timer thread uses the stack (16-byte aligned: u128), from here on.
+    let top = core::ptr::addr_of_mut!(TIMER_STACK) as usize + size_of::<[u128; 256]>();
+    let regs = libos::sel4::seL4_UserContext {
+        pc: usertimer::thread as *const () as seL4_Word,
+        sp: top as seL4_Word,
+        x0: abi::CAP_TIMER_ARM as seL4_Word,
+        x1: abi::CAP_NOTIFICATION as seL4_Word,
+        x2: &TIMER_TARGET as *const AtomicU64 as seL4_Word,
+        ..Default::default()
+    };
+    let count = size_of::<libos::sel4::seL4_UserContext>() / size_of::<seL4_Word>();
+    let err = ipc().seL4_TCB_WriteRegisters(
+        abi::CAP_TIMER_TCB as seL4_Word,
+        1,
+        0,
+        count as seL4_Word,
+        &regs,
+    );
+    assert_eq!(err, 0, "devices: cannot start its timer thread");
 }
 
 #[derive(Clone, Copy)]
@@ -131,15 +160,22 @@ impl Devices {
         now
     }
 
-    /// Registers the earliest pending deadline with the kernel, or cancels.
-    fn rearm(&self) {
-        let next = self.sleepers.iter().flatten().map(|&(d, _)| d).min();
-        usertimer::set_timeout(
-            ipc(),
-            abi::CAP_IRQ_CONTROL as seL4_Word,
-            next.unwrap_or(u64::MAX),
-            abi::CAP_NOTIFICATION as seL4_Word,
-        );
+    /// Arms the timer thread for the earliest pending deadline, or disarms it.
+    fn rearm(&mut self) {
+        let Some(next) = self.sleepers.iter().flatten().map(|&(d, _)| d).min() else {
+            self.timer.disarm();
+            self.armed = None;
+            return;
+        };
+        if self.armed == Some(next) {
+            return;
+        }
+        match self.timer.arm(ipc(), next) {
+            Ok(target) => self.armed = Some(target),
+            // Cannot happen with init's caps. Not printed (ui may be waiting on devices): end,
+            // init logs the code and starts devices again.
+            Err(_) => libos::exit(70),
+        }
     }
 }
 
@@ -301,6 +337,8 @@ impl Handler for Devices {
         if bits & NOTIFY_TIMER == 0 {
             return;
         }
+        // The thread fired (its target came) and waits to be armed again.
+        self.armed = None;
         let now = ticks();
         for s in &mut self.sleepers {
             if let Some((deadline, token)) = *s
@@ -358,7 +396,17 @@ fn main(args: libos::Args) -> i64 {
         hz,
         slew: None,
         sleepers: [None; SLEEPERS],
+        timer: usertimer::Timer {
+            sched_control: abi::CAP_SCHED_CONTROL as seL4_Word,
+            sc: abi::CAP_TIMER_SC as seL4_Word,
+            tcb: abi::CAP_TIMER_TCB as seL4_Word,
+            arm: abi::CAP_TIMER_ARM as seL4_Word,
+            target: &TIMER_TARGET,
+            hz,
+        },
+        armed: None,
     };
+    start_timer();
     let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);
     // The network cards, for init to start a `nic` for each.
     let cards = list
@@ -378,5 +426,5 @@ fn main(args: libos::Args) -> i64 {
     }
     // Nothing is printed from here on (prints go through ui, which may now call devices).
     let _ = libos::Handle::from_slot(abi::CAP_INIT).control(abi::init::DEVICES_READY, 0);
-    server::run_owing(&mut devices, Some(&dev_page().waiting))
+    server::run(&mut devices)
 }

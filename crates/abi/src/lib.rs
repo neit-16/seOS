@@ -68,8 +68,7 @@ pub const SESSION_STRIDE: usize = 64 << 10;
 pub const CNODE_BITS: usize = 6;
 /// Handle to `init` (process services), badged with the process index.
 pub const CAP_INIT: usize = 1;
-/// The thread's fault endpoint: `init`'s endpoint with `FAULT_BADGE` set.
-pub const CAP_FAULT: usize = 2;
+// Slot 2 was the fault endpoint; with MCS the TCB holds it (ADR-47).
 pub const CAP_STDIN: usize = 3;
 pub const CAP_STDOUT: usize = 4;
 pub const CAP_STDERR: usize = 5;
@@ -117,17 +116,22 @@ pub mod poll {
 pub const CAP_IRQ: usize = 16;
 pub const CAP_IRQ_CONTROL: usize = 17;
 pub const CAP_NOTIFICATION: usize = 18;
-/// A copy of the server's own CNode cap, to save reply caps into it.
-pub const CAP_CNODE: usize = 19;
+/// `devices` only (ADR-47): its timer thread's TCB and scheduling context, the
+/// `SchedControl` cap to configure that, and the notification the thread waits on to be armed.
+pub const CAP_TIMER_TCB: usize = 19;
+pub const CAP_TIMER_SC: usize = 26;
+pub const CAP_SCHED_CONTROL: usize = 27;
+pub const CAP_TIMER_ARM: usize = 28;
 /// `devices` only: seL4's SMC cap, for PSCI power off and reset.
 pub const CAP_SMC: usize = 20;
 /// `devices` only: a send cap to `fs`'s notification (`NOTIFY_TIMER`), for `devices::ALARM`.
 pub const CAP_ALARM: usize = 21;
-/// Slots for deferred replies (`seL4_CNode_SaveCaller`).
+/// Servers' reply objects (MCS, ADR-47): each request binds its caller to one; a deferred
+/// reply keeps it bound until answered. `init` keeps the originals.
 pub const CAP_REPLY_FIRST: usize = 32;
 pub const CAP_REPLY_COUNT: usize = 32;
 
-/// Badge bit of `CAP_FAULT`: tells `init` a message is a fault, not a request.
+/// Badge bit of a thread's fault endpoint: tells `init` a message is a fault, not a request.
 pub const FAULT_BADGE: u64 = 1 << 62;
 /// Badge bit of signals on a server's bound notification; never set on endpoint badges.
 pub const NOTIFY_BADGE: u64 = 1 << 63;
@@ -160,37 +164,13 @@ pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
 /// (`NOTIFY_PCI_ACK0 << (8 * line + k)`, k < 8); its `CAP_IRQ` signals this (ADR-24).
 pub const NOTIFY_PCI_ACK0: u64 = 1 << 16;
 
-/// Clients a server owes a reply, so that `init` can end those calls with `Closed` if the
-/// server dies (without MCS the reply caps die with it): bit `i` for process `i`.
-#[repr(C)]
-pub struct Waiting {
-    pub current: core::sync::atomic::AtomicU64,
-    pub deferred: [core::sync::atomic::AtomicU64; 4],
-}
-
-impl Waiting {
-    /// Marks (or clears) client `i` as owed a deferred reply.
-    pub fn set(&self, client: u64, owed: bool) {
-        let (word, bit) = (
-            &self.deferred[(client / 64) as usize % 4],
-            1 << (client % 64),
-        );
-        if owed {
-            word.fetch_or(bit, core::sync::atomic::Ordering::Release);
-        } else {
-            word.fetch_and(!bit, core::sync::atomic::Ordering::Release);
-        }
-    }
-}
-
 /// Page shared by `init` and `devices`: `init`'s wake-up time (the service
-/// manager's restart backoff; ticks of `CNTVCT`, `u64::MAX` = none) and who `devices` owes.
+/// manager's restart backoff; ticks of `CNTVCT`, `u64::MAX` = none).
 /// the wall clock as last set (µs since the epoch at counter 0; 0 = not set, use the
 /// RTC) and its source, which outlive a restart of `devices`.
 #[repr(C)]
 pub struct DevPage {
     pub init_deadline: core::sync::atomic::AtomicU64,
-    pub waiting: Waiting,
     pub wall_base_us: core::sync::atomic::AtomicU64,
     pub clock_source: core::sync::atomic::AtomicU64,
     /// the virtio-net cards `devices` found on PCI bus 0, as `bdf + 1` (0: none),
@@ -298,6 +278,10 @@ pub mod init {
     /// `fs` only: `/sbin/svcmgr`'s image in its `EXEC` buffer (`offset` = length), as for
     /// `LEADER_IMAGE`; `init` starts the service manager from it.
     pub const SVCMGR_IMAGE: u64 = 34;
+    /// ADR-47: a program that serves requests (`crates/server`) gets
+    /// `CAP_REPLY_COUNT` reply objects at `CAP_REPLY_*`, from its own memory; services have
+    /// theirs from the start. Asking again does nothing.
+    pub const REPLIES: u64 = 35;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
@@ -516,23 +500,17 @@ pub struct FsStat {
 
 /// Page shared by `init` and `fs`: `init` sets bit `i` when process `i` ends and signals
 /// `NOTIFY_CLIENTS`; `fs` closes that client's handles before a new process can reuse index `i`.
-/// `fs` keeps in `current` the client whose request it is handling (index + 1, 0 = none): if
-/// `fs` dies, `init` makes that client's call return `Closed` instead of waiting forever.
 #[repr(C)]
 pub struct FsPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
-    /// Who `fs` owes a reply: the request in progress, clients waiting on a pipe.
-    pub waiting: Waiting,
     /// Set by `init` (then a `NOTIFY_CLIENTS` signal): send `/sbin/net` again (`NET_IMAGE`).
     pub want_net: core::sync::atomic::AtomicU32,
 }
 
-/// Page shared by `init` and `net`: clients that ended (their sockets close) and who `net`
-/// owes a reply.
+/// Page shared by `init` and `net`: clients that ended (their sockets close).
 #[repr(C)]
 pub struct NetPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
-    pub waiting: Waiting,
     /// the cards `init` starts a `nic` for (written before `net` starts).
     pub ports: core::sync::atomic::AtomicU32,
 }
@@ -1082,14 +1060,12 @@ pub struct UiPage {
     /// Per terminal: the process index that gets its input; `u32::MAX` = none.
     pub foreground: [core::sync::atomic::AtomicU32; TTYS],
     pub ended: [core::sync::atomic::AtomicU64; 4],
-    /// Clients `ui` owes a reply: the one being served and the waiting reader.
-    pub waiting: Waiting,
     /// Clients in raw mode (bit `i`: process `i`); here, so it survives a restart of `ui`.
     pub raw: [core::sync::atomic::AtomicU64; 4],
     pub ring: [u8; UI_RING],
 }
 
-pub const UI_RING: usize = PAGE - 8 - 4 * TTYS - 32 - 40 - 32;
+pub const UI_RING: usize = PAGE - 8 - 4 * TTYS - 32 - 32;
 const _: () = assert!(core::mem::size_of::<UiPage>() == PAGE);
 /// Where the `UiPage` is mapped in `ui`.
 pub const UI_PAGE: usize = 0x40_0000_0000;

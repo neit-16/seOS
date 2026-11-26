@@ -97,6 +97,9 @@ pub enum Priority {
 }
 const PRIO_UI: u8 = 200;
 const PRIO_DEVICES: u8 = 190;
+/// `devices`' timer thread (ADR-47): above every service, so wake-ups are on time; its
+/// scheduling context limits it to 200 µs a period.
+const PRIO_TIMER: u8 = 250;
 const PRIO_FS: u8 = 185;
 /// The same as `fs`: drivers sharing a PCIe line must not starve each other. If one has to
 /// wait (a new `net` starting while its card holds the shared line), round robin still gives it
@@ -174,6 +177,10 @@ struct Process {
     ready: Option<(Slot, Slot)>,
     /// Servers: the notification bound to the thread.
     ntfn: Option<Slot>,
+    /// Servers, and programs that serve (`REPLIES`): the reply objects at `CAP_REPLY_*` (init
+    /// keeps these originals; 0: none): calls still bound to them when it dies end with
+    /// `Closed` (ADR-47).
+    replies: [Slot; abi::CAP_REPLY_COUNT],
     /// Servers: where the next `MAP_PCI` BAR goes.
     mmio_next: usize,
     /// Servers: the PCI functions it maps (`MAP_PCI`), whose INTx is disabled when it ends.
@@ -352,6 +359,8 @@ impl LogLimit {
 
 pub struct Processes {
     ep: Slot,
+    /// The reply object the next request's caller is bound to (MCS); a deferred `WAIT` keeps it.
+    reply: Slot,
     noisy: LogLimit,
     /// On the heap: `init`'s stack has no guard page, and the table is about 30 KB.
     procs: Vec<Option<Process>>,
@@ -444,8 +453,10 @@ fn kernel(e: sel4::Error) -> SpawnError {
 impl Processes {
     pub fn new(total_ram: u64) -> Self {
         let ep = res::with(|r| r.alloc(ROOT, ObjectBlueprint::Endpoint)).expect("init endpoint");
+        let reply = res::with(|r| r.alloc(ROOT, ObjectBlueprint::Reply)).expect("init reply");
         Processes {
             ep,
+            reply,
             procs: (0..MAX_PROCESSES).map(|_| None).collect(),
             next_pid: 1,
             noisy: LogLimit::default(),
@@ -834,6 +845,7 @@ impl Processes {
         }
         let memory = self.memory_of(Kind::Devices);
         let (mut ecam, mut frames, mut signal) = (Vec::new(), Vec::new(), None);
+        let init_ep = self.ep;
         let devices = self.create(
             Kind::Devices,
             DEVICES,
@@ -910,11 +922,37 @@ impl Processes {
                         )
                         .map_err(kernel)?;
                 }
-                // IRQControl and the SMC cap: devices becomes their only holder (IRQControl cannot
-                // be copied; devices registers the shared-timer wake-ups and powers off).
-                p.slot(abi::CAP_IRQ_CONTROL)
-                    .move_(&abs(IRQ_CONTROL.cptr().bits() as Slot))
+                // ADR-47: its timer thread, in its address space and CSpace, started
+                // by devices (its code is there). Its context's period is set at each wake-up
+                // (`usertimer`); high priority, a 200 µs budget each period.
+                let timer = r.alloc(owner, ObjectBlueprint::Tcb)?;
+                cap::<sel4::cap_type::Tcb>(timer)
+                    .tcb_configure(
+                        cap(p.cnode),
+                        sel4::CNodeCapData::new(0, sel4::WORD_SIZE - p.cnode_bits),
+                        p.vspace,
+                        0,
+                        sel4::init_thread::slot::NULL.cap().cast(),
+                    )
                     .map_err(kernel)?;
+                let us = usertimer::BUDGET_US;
+                let fault = r.alloc_copy(owner)?;
+                abs(fault)
+                    .mint(
+                        &abs(init_ep),
+                        CapRights::new(true, false, false, true),
+                        abi::FAULT_BADGE | p.index as u64,
+                    )
+                    .map_err(kernel)?;
+                let sc = res::schedule_in(r, timer, owner, PRIO_TIMER, us, 2 * us, Some(fault))?;
+                let arm = r.alloc(owner, ObjectBlueprint::Notification)?;
+                p.copy(abi::CAP_TIMER_TCB, timer)?;
+                p.copy(abi::CAP_TIMER_SC, sc)?;
+                p.copy(abi::CAP_TIMER_ARM, arm)?;
+                p.slot(abi::CAP_SCHED_CONTROL)
+                    .copy(&abs(res::sched_control().bits() as Slot), CapRights::all())
+                    .map_err(kernel)?;
+                // The SMC cap: devices becomes its only holder (it powers off).
                 p.slot(abi::CAP_SMC)
                     .move_(&abs(SMC.cptr().bits() as Slot))
                     .map_err(kernel)?;
@@ -934,20 +972,12 @@ impl Processes {
         Ok(())
     }
 
-    /// Before `devices` is freed: IRQControl and the SMC cap come back to `init`, and the
-    /// kernel's shared timer is cancelled (it must never signal a deleted notification).
+    /// Before `devices` is freed: the SMC cap comes back to `init`.
     fn take_back_controls(&mut self, p: &Process) {
         let cnode = p.cnode;
         let back = |slot: usize, to: Slot| abs(to).move_(&slot_in(cnode, S, slot));
-        if back(abi::CAP_IRQ_CONTROL, IRQ_CONTROL.cptr().bits() as Slot).is_err()
-            || back(abi::CAP_SMC, SMC.cptr().bits() as Slot).is_err()
-        {
-            log::error!("devices: cannot take back IRQControl/SMC; it will not start again");
-        }
-        if let Some(ntfn) = p.ntfn
-            && res::set_timeout(u64::MAX, ntfn).is_err()
-        {
-            log::error!("devices: cannot cancel the shared timer");
+        if back(abi::CAP_SMC, SMC.cptr().bits() as Slot).is_err() {
+            log::error!("devices: cannot take back the SMC cap; it will not start again");
         }
     }
 
@@ -1577,27 +1607,9 @@ impl Processes {
             let (label, [value]) = Response::err(Status::TimedOut).encode();
             cap::<sel4::cap_type::Endpoint>(w.reply)
                 .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
-            res::with(|r| r.free_slot(w.reply));
+            res::with(|r| r.free(w.reply)).expect("free reply object");
         }
         self.set_timer();
-    }
-
-    /// Ends the calls a dead server owed (its current request and deferred replies).
-    fn fail_owed(
-        &self,
-        current: &core::sync::atomic::AtomicU64,
-        deferred: &[core::sync::atomic::AtomicU64; 4],
-    ) {
-        if let Some(client) = current.swap(0, Ordering::AcqRel).checked_sub(1) {
-            self.fail_call(client as usize);
-        }
-        for (w, word) in deferred.iter().enumerate() {
-            let mut bits = word.swap(0, Ordering::AcqRel);
-            while bits != 0 {
-                self.fail_call(w * 64 + bits.trailing_zeros() as usize);
-                bits &= bits - 1;
-            }
-        }
     }
 
     /// After `ui` was started again: every process with a console gets handles to the new `ui`
@@ -1712,27 +1724,6 @@ impl Processes {
             })?;
         }
         Ok(())
-    }
-
-    /// Process `index` called a server that died while handling the call. Without MCS, its
-    /// reply cap died with the server, so it would wait forever: make the call return `Closed`
-    /// instead (the instruction after `svc`, with that status as the reply's label).
-    fn fail_call(&self, index: usize) {
-        let Some(p) = self.procs.get(index).and_then(Option::as_ref) else {
-            return;
-        };
-        let tcb = cap::<sel4::cap_type::Tcb>(p.tcb);
-        let Ok(mut regs) = tcb.tcb_read_all_registers(false) else {
-            return;
-        };
-        // While blocked in a system call, `pc` is the `svc` instruction (seL4 restarts it).
-        *regs.pc_mut() += 4;
-        // seL4_MessageInfo: label << 12 | length.
-        *regs.gpr_mut(1) = (Status::Closed as u64) << 12 | 1;
-        *regs.gpr_mut(2) = 0;
-        if tcb.tcb_write_all_registers(true, &mut regs).is_err() {
-            log::warn!("pid {}: cannot end its call to a dead server", p.pid);
-        }
     }
 
     /// The servers that signal programs' ready notifications, with their badge bits (ADR-30).
@@ -2032,29 +2023,32 @@ impl Processes {
         } else {
             abi::SERVER_CNODE_BITS
         };
-        let built = build(owner, index, image, strings, priority, bits).and_then(|mut b| {
-            res::with(|r| -> Result<Built, SpawnError> {
-                b.mint(abi::CAP_INIT, init_ep, ipc::badge(index as u64, 0))?;
-                b.mint(abi::CAP_FAULT, init_ep, abi::FAULT_BADGE | index as u64)?;
-                let at = INIT_SESSIONS + index * PAGE;
-                share(
-                    r,
-                    owner,
-                    b.vspace,
-                    abi::SHM_INIT,
-                    ROOT,
-                    VSPACE.cap(),
-                    at,
-                    PAGE,
-                )?;
-                if kind != Kind::Program {
-                    // Servers save reply caps into their own CNode.
-                    b.copy(abi::CAP_CNODE, b.cnode)?;
-                }
-                extra(r, &mut b)?;
-                Ok(b)
-            })
-        });
+        let built =
+            build(owner, index, image, strings, priority, bits, init_ep).and_then(|mut b| {
+                res::with(|r| -> Result<Built, SpawnError> {
+                    b.mint(abi::CAP_INIT, init_ep, ipc::badge(index as u64, 0))?;
+                    let at = INIT_SESSIONS + index * PAGE;
+                    share(
+                        r,
+                        owner,
+                        b.vspace,
+                        abi::SHM_INIT,
+                        ROOT,
+                        VSPACE.cap(),
+                        at,
+                        PAGE,
+                    )?;
+                    if kind != Kind::Program {
+                        // Servers' reply objects (MCS): a copy each, init keeps the original.
+                        for i in 0..abi::CAP_REPLY_COUNT {
+                            b.replies[i] = r.alloc(owner, ObjectBlueprint::Reply)?;
+                            b.copy(abi::CAP_REPLY_FIRST + i, b.replies[i])?;
+                        }
+                    }
+                    extra(r, &mut b)?;
+                    Ok(b)
+                })
+            });
         let b = match built {
             Ok(b) => b,
             Err(e) => {
@@ -2084,6 +2078,7 @@ impl Processes {
             cnode_bits: b.cnode_bits,
             ready: b.ready,
             ntfn: b.ntfn,
+            replies: b.replies,
             mmio_next: abi::MMIO,
             fs_frames: Vec::new(),
             net_frames: Vec::new(),
@@ -2157,14 +2152,24 @@ impl Processes {
         if p.kind == Kind::Devices {
             self.take_back_controls(&p);
         }
+        // A server's callers still bound to its reply objects (the request in progress, the
+        // deferred ones) get `Closed`, before the objects go: deleted, they would leave those
+        // callers blocked for good (ADR-47). Unbound ones ignore the send.
+        {
+            let (label, [value]) = Response::err(Status::Closed).encode();
+            for &reply in p.replies.iter().filter(|&&r| r != 0) {
+                cap::<sel4::cap_type::Endpoint>(reply)
+                    .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
+            }
+        }
         // Deleting the TCB stops the thread; the VSpace takes its ASID back with it. Its session
         // frames go too, so servers stop seeing them.
         res::with(|r| r.free_owner(owner_of(index))).expect("free process");
-        // Its own pending WAITs: the saved reply caps died with its TCB.
+        // Its own pending WAITs: their reply objects (unbound when its TCB went).
         let (mine, rest): (Vec<Waiter>, Vec<Waiter>) =
             self.waiters.drain(..).partition(|w| w.caller == index);
         mine.iter()
-            .for_each(|w| res::delete(w.reply).expect("drop reply slot"));
+            .for_each(|w| res::with(|r| r.free(w.reply)).expect("free reply object"));
         // Waiting for this one (its code), or for any child of theirs (its pid; the code stays
         // in `exited` for the WAIT that follows). Pid 0: replaced by `exec`, its program goes on.
         let (waiting, rest): (Vec<Waiter>, Vec<Waiter>) = rest.into_iter().partition(|w| {
@@ -2185,7 +2190,7 @@ impl Processes {
             // Sending on a saved reply cap delivers the reply and empties the slot.
             cap::<sel4::cap_type::Endpoint>(w.reply)
                 .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
-            res::with(|r| r.free_slot(w.reply));
+            res::with(|r| r.free(w.reply)).expect("free reply object");
         }
         if !woke && p.pid != 0 {
             if self.exited.len() == EXITED_KEPT {
@@ -2233,30 +2238,15 @@ impl Processes {
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
-            Kind::Ui => {
-                self.ui = None;
-                let w = &ui_page().waiting;
-                self.fail_owed(&w.current, &w.deferred);
-            }
+            Kind::Ui => self.ui = None,
             Kind::Devices => {
                 self.devices = None;
                 self.devices_ready = false;
-                let w = &dev_page().waiting;
-                self.fail_owed(&w.current, &w.deferred);
             }
-            Kind::Net => {
-                self.net = None;
-                let w = &net_page().waiting;
-                self.fail_owed(&w.current, &w.deferred);
-            }
+            Kind::Net => self.net = None,
             // It has no clients; net keeps its frames' region and goes on without the card.
             Kind::Nic(i) => self.nics[i as usize] = None,
-            Kind::Fs => {
-                self.fs = None;
-                // SAFETY: mapped in start_fs; init and fs only touch it atomically.
-                let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
-                self.fail_owed(&page.waiting.current, &page.waiting.deferred);
-            }
+            Kind::Fs => self.fs = None,
         }
         if let Some(which) = which {
             self.service_ended(which, code);
@@ -2373,7 +2363,8 @@ impl Processes {
 
     /// Receives and handles one message: a fault or a request.
     pub fn handle_next(&mut self) {
-        let (info, badge) = cap::<sel4::cap_type::Endpoint>(self.ep).recv(());
+        let reply = cap::<sel4::cap_type::Reply>(self.reply);
+        let (info, badge) = cap::<sel4::cap_type::Endpoint>(self.ep).recv(reply);
         if badge & abi::NOTIFY_BADGE != 0 {
             // init's own notification: a shared PCIe line, or devices' restart timer.
             for line in 0..4 {
@@ -2440,10 +2431,9 @@ impl Processes {
             _ => Response::err(Status::BadRequest),
         };
         let (label, [value]) = response.encode();
-        sel4::with_ipc_buffer_mut(|b| {
-            b.msg_regs_mut()[0] = value;
-            sel4::reply(b, sel4::MessageInfo::new(label, 0, 0, 1));
-        });
+        // Sending on the reply object answers the caller bound to it.
+        cap::<sel4::cap_type::Endpoint>(self.reply)
+            .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
     }
 
     /// `init`'s services. `None`: do not reply now.
@@ -2678,6 +2668,24 @@ impl Processes {
                     }
                 }
             }
+            abi::init::REPLIES => {
+                let p = self.procs[index].as_mut().unwrap();
+                let owner = owner_of(index);
+                for i in 0..abi::CAP_REPLY_COUNT {
+                    if p.replies[i] != 0 {
+                        continue;
+                    }
+                    let Ok(reply) = res::with(|r| r.alloc(owner, ObjectBlueprint::Reply)) else {
+                        return Some(Response::err(Status::NoMemory));
+                    };
+                    p.replies[i] = reply;
+                    let to = slot_in(p.cnode, p.cnode_bits, abi::CAP_REPLY_FIRST + i);
+                    if to.copy(&abs(reply), CapRights::all()).is_err() {
+                        return Some(Response::err(Status::BadRequest));
+                    }
+                }
+                Response::ok(0)
+            }
             abi::init::SVCMGR_IMAGE if Some(index) == self.fs => {
                 let image = self.with_exec(index, req.offset as usize, |image| {
                     is_svcmgr(image).then(|| image.to_vec())
@@ -2789,11 +2797,11 @@ impl Processes {
                 if let Some(i) = self.exited.iter().position(|&(p, ..)| p == target) {
                     Response::ok(self.exited.remove(i).1 as u64)
                 } else if target == abi::init::ANY_CHILD || self.find(target).is_some() {
-                    let reply = res::with(|r| r.alloc_slot()).ok()?;
-                    if abs(reply).save_caller().is_err() {
-                        res::with(|r| r.free_slot(reply));
-                        return Some(Response::err(Status::BadRequest));
-                    }
+                    // The caller stays bound to init's reply object; init takes another one.
+                    let Ok(fresh) = res::with(|r| r.alloc(ROOT, ObjectBlueprint::Reply)) else {
+                        return Some(Response::err(Status::NoMemory));
+                    };
+                    let reply = core::mem::replace(&mut self.reply, fresh);
                     let due = (target == abi::init::ANY_CHILD && req.len != 0).then(|| {
                         let ticks = req.len.saturating_mul(crate::counter_hz()) / 1_000_000;
                         crate::counter().saturating_add(ticks)
@@ -3828,6 +3836,7 @@ struct Built {
     ep: Slot,
     ntfn: Option<Slot>,
     ready: Option<(Slot, Slot)>,
+    replies: [Slot; abi::CAP_REPLY_COUNT],
 }
 
 /// Slot `slot` of a process's CNode (`cnode` is its slot in init) of `2^bits` slots: programs
@@ -4177,6 +4186,7 @@ fn build(
     strings: &[&str],
     priority: u8,
     cnode_bits: usize,
+    init_ep: Slot,
 ) -> Result<Built, SpawnError> {
     let elf = elf::Elf::parse(image).map_err(SpawnError::BadElf)?;
     let segments: Vec<elf::Segment> = elf
@@ -4266,12 +4276,12 @@ fn build(
             ep,
             ntfn: None,
             ready: None,
+            replies: [0; abi::CAP_REPLY_COUNT],
         };
         built.copy(abi::CAP_SERVE, ep)?;
         let thread = cap::<sel4::cap_type::Tcb>(tcb);
         thread
             .tcb_configure(
-                sel4::CPtr::from_bits(abi::CAP_FAULT as u64),
                 cap(cnode),
                 sel4::CNodeCapData::new(0, sel4::WORD_SIZE - cnode_bits),
                 vspace,
@@ -4279,9 +4289,18 @@ fn build(
                 cap(ipc),
             )
             .map_err(kernel)?;
-        thread
-            .tcb_set_priority(TCB.cap(), priority as sel4::Word)
+        // Its faults reach init badged with its index (MCS copies the cap into the TCB).
+        let fault = r.alloc_copy(owner)?;
+        abs(fault)
+            .mint(
+                &abs(init_ep),
+                CapRights::new(true, false, false, true),
+                abi::FAULT_BADGE | index as u64,
+            )
             .map_err(kernel)?;
+        // MCS (ADR-47): a 10 ms round-robin slice, as before.
+        let budget = 10_000;
+        res::schedule_in(r, tcb, owner, priority, budget, budget, Some(fault))?;
         let mut ctx = sel4::UserContext::default();
         *ctx.pc_mut() = elf.entry as sel4::Word;
         *ctx.sp_mut() = abi::STACK_TOP as sel4::Word;

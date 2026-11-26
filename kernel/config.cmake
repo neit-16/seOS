@@ -14,11 +14,14 @@ set(KernelVerificationBuild OFF CACHE BOOL "")
 set(KernelPrinting OFF CACHE BOOL "")
 set(KernelMaxNumNodes 1 CACHE STRING "")
 set(KernelFastpath ON CACHE BOOL "")
-# A 10 ms tick (seL4's default is 2 ms): each tick wakes the VM, and at 500 a second an idle
-# seOS cost the Mac 8 % of a core on VirtualBox (budget 2 %). One tick per time slice
-# keeps round-robin at 10 ms as before; one-shot timers (patch 5) fire on ticks, so 10 ms steps.
-set(KernelTimerTickMS 10 CACHE STRING "")
-set(KernelTimeSlice 1 CACHE STRING "")
+# ADR-47: MCS, as AARCH64_MCS_verified. Every thread runs on a scheduling context
+# (budget/period) that init gives it; the kernel is tickless (no periodic tick to wake the VM).
+# MCS converts µs to ticks at qemu-arm-virt's compile-time 62.5 MHz, so init scales every time
+# it passes by CNTFRQ (24 MHz on Hypervisor.framework) instead of patching the kernel.
+set(KernelIsMCS ON CACHE BOOL "")
+set(KernelStaticMaxPeriodUs "(60 * 60 * MS_IN_S * US_IN_MS)" CACHE STRING "")
+# init's own scheduling context: a 10 ms round-robin slice, as other threads get.
+set(KernelBootThreadTimeSlice 10 CACHE STRING "")
 # ADR-39: 32,768 slots for init (every frame a program maps takes one; ten
 # WebAssembly modules filled 16,384). init's Meta stays 512 KiB at 16 bytes a slot.
 set(KernelRootCNodeSizeBits 15 CACHE STRING "")
@@ -30,12 +33,6 @@ set(ElfloaderImage elf CACHE STRING "")
 # VirtualBox's GIC has no ICC_DIR_EL1, and Apple M1 guests have 8-bit ASIDs (at most 255 VSpaces).
 set(KernelArmGicV3CombinedEOI ON CACHE BOOL "")
 set(KernelArmASID8Bit ON CACHE BOOL "")
-# The counter runs at 24 MHz on Hypervisor.framework and 62.5 MHz on QEMU TCG: take the kernel
-# tick from CNTFRQ at boot instead of qemu-arm-virt's fixed 62.5 MHz (patch 4, ADR-17).
-set(KernelArmTimerFreqFromCNTFRQ ON CACHE BOOL "")
-# User-level one-shot sleep on the shared virtual timer (patch 5, ADR-17); VirtualBox has no
-# user-accessible timer, so devices registers a deadline + notification with the kernel.
-set(KernelArmUserTimer ON CACHE BOOL "")
 # Power off and reset (PSCI SYSTEM_OFF/SYSTEM_RESET) through seL4's SMC cap, given only to
 # devices. Both VMs reach PSCI with HVC, so the call issues HVC (patch 6, ADR-20).
 set(KernelAllowSMCCalls ON CACHE BOOL "")

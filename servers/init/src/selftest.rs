@@ -296,7 +296,6 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
         let tcb = cap::<sel4::cap_type::Tcb>(tcb);
         let cnode_bits = res::CNODE_SLOTS.trailing_zeros() as usize;
         tcb.tcb_configure(
-            sel4::init_thread::slot::NULL.cptr(),
             sel4::init_thread::slot::CNODE.cap(),
             sel4::CNodeCapData::new(0, sel4::WORD_SIZE - cnode_bits),
             vspace,
@@ -304,8 +303,9 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
             sel4::init_thread::slot::NULL.cap().cast(),
         )
         .expect("configure thread");
-        // Same priority for both, below init: init waits, they share the CPU.
-        tcb.tcb_set_priority(me, 100).expect("thread priority");
+        // Same priority for both, below init: init waits, they share the CPU in 10 ms slices
+        // (MCS: budget = period, round-robin).
+        res::schedule(tcb.bits() as Slot, TEST, 100, 10_000, 10_000, None).expect("schedule");
         let mut ctx = sel4::UserContext::default();
         *ctx.pc_mut() = spinner as *const () as sel4::Word;
         *ctx.sp_mut() = (stack + STACK) as sel4::Word;
@@ -326,44 +326,116 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
         spins[1],
         slice_us
     );
-    // 5 ticks of 2 ms (KernelTimerTickMS, patch 4); before patch 4 it was ~26 ms on HVF.
+    // A 10 ms slice. Without the CNTFRQ scaling (ADR-47) it would be ~26 ms on HVF.
     assert!(
         slice_us < 15_000,
         "time slice {slice_us} us: kernel tick wrong?"
     );
 }
 
-/// it (patch 5, ADR-17): one-shot sleeps on the kernel's shared virtual timer. Works where
-/// there is no user-accessible timer (VirtualBox ARM). Accuracy is bounded by the kernel tick.
-pub fn shared_timer() {
+/// `mcs_timer`'s target, shared with its timer thread.
+static TIMER_TARGET: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// ADR-47: one-shot sleeps on MCS, as `devices` makes them: a thread whose
+/// scheduling context's period is the sleep, yielding until its next replenishment.
+pub fn mcs_timer() {
+    const STACK_AT: usize = 0x50_0020_0000;
+    const STACK: usize = 16 << 10;
     let hz = crate::counter_hz();
-    let ntfn = res::with(|r| r.alloc(TEST, ObjectBlueprint::Notification)).expect("notification");
-    for ms in [10u64, 50, 100] {
-        // Never early; late by at most the kernel tick (10 ms) plus host scheduling jitter.
-        // A busy Mac sometimes stalls the VM far longer (178 ms seen once): try again then.
+    let vspace = sel4::init_thread::slot::VSPACE.cap();
+    let (arm, fire, tcb) = res::with(|r| -> Result<(Slot, Slot, Slot), Error> {
+        vspace::map_ram(r, TEST, STACK_AT, STACK, PageSize::Small, Rights::RW)?;
+        Ok((
+            r.alloc(TEST, ObjectBlueprint::Notification)?,
+            r.alloc(TEST, ObjectBlueprint::Notification)?,
+            r.alloc(TEST, ObjectBlueprint::Tcb)?,
+        ))
+    })
+    .expect("timer thread objects");
+    let thread = cap::<sel4::cap_type::Tcb>(tcb);
+    let cnode_bits = res::CNODE_SLOTS.trailing_zeros() as usize;
+    thread
+        .tcb_configure(
+            sel4::init_thread::slot::CNODE.cap(),
+            sel4::CNodeCapData::new(0, sel4::WORD_SIZE - cnode_bits),
+            vspace,
+            0,
+            sel4::init_thread::slot::NULL.cap().cast(),
+        )
+        .expect("configure timer thread");
+    let us = usertimer::BUDGET_US;
+    // init's priority: it runs when init blocks or yields.
+    let sc = res::schedule(tcb, TEST, 255, us, 2 * us, None).expect("timer thread context");
+    let mut ctx = sel4::UserContext::default();
+    *ctx.pc_mut() = usertimer::thread as *const () as sel4::Word;
+    *ctx.sp_mut() = (STACK_AT + STACK) as sel4::Word;
+    *ctx.c_param_mut(0) = crate::kernel::cptr(arm).bits();
+    *ctx.c_param_mut(1) = crate::kernel::cptr(fire).bits();
+    *ctx.c_param_mut(2) = &TIMER_TARGET as *const AtomicU64 as sel4::Word;
+    thread
+        .tcb_write_all_registers(true, &mut ctx)
+        .expect("start timer thread");
+    let timer = usertimer::Timer {
+        sched_control: res::sched_control().bits(),
+        sc: crate::kernel::cptr(sc).bits(),
+        tcb: crate::kernel::cptr(tcb).bits(),
+        arm: crate::kernel::cptr(arm).bits(),
+        target: &TIMER_TARGET,
+        hz,
+    };
+    let arm_in = |us: u64| {
+        let deadline = crate::counter() + us * hz / 1_000_000;
+        sel4::with_ipc_buffer_mut(|b| timer.arm(b.inner_mut(), deadline)).expect("arm the timer");
+    };
+    let fire = cap::<sel4::cap_type::Notification>(fire);
+    for ms in [1u64, 10, 50, 100] {
+        // Never early; late by host scheduling jitter only (no tick any more). A busy Mac
+        // sometimes stalls the VM far longer (178 ms seen once): try again then.
         let mut took = 0;
         for _ in 0..3 {
             let start = crate::counter();
-            res::set_timeout(start + hz * ms / 1000, ntfn).expect("set_timeout");
-            cap::<sel4::cap_type::Notification>(ntfn).wait();
+            arm_in(ms * 1000);
+            fire.wait();
             took = (crate::counter() - start) * 1_000_000 / hz;
             assert!(
-                took >= ms * 1000 - 100,
+                took >= ms * 1000,
                 "sleep {ms} ms woke early, after {took} us"
             );
             if took <= ms * 1000 + 25_000 {
                 break;
             }
-            log::warn!("shared timer: asked {ms} ms, woke after {took} us (host stall?); again");
+            log::warn!("mcs timer: asked {ms} ms, woke after {took} us (host stall?); again");
         }
         assert!(
             took <= ms * 1000 + 25_000,
             "sleep {ms} ms woke after {took} us"
         );
-        log::info!("shared timer: asked {ms} ms, woke after {took} us");
+        log::info!("mcs timer: asked {ms} ms, woke after {took} us");
     }
-    // Cancelling must leave no pending signal.
-    res::set_timeout(u64::MAX, ntfn).expect("cancel");
+    // Armed for 1 s (the thread runs and sleeps while init yields), then for 20 ms: the later
+    // arm wins, with one signal.
+    let start = crate::counter();
+    arm_in(1_000_000);
+    sel4::sys::seL4_Yield();
+    arm_in(20_000);
+    fire.wait();
+    let took = (crate::counter() - start) * 1_000_000 / hz;
+    assert!(
+        (20_000..500_000).contains(&took),
+        "re-armed 20 ms after 1 s, woke after {took} us"
+    );
+    log::info!("mcs timer: re-armed 1 s to 20 ms, woke after {took} us");
+    // Disarmed: no signal.
+    arm_in(5_000);
+    timer.disarm();
+    let start = crate::counter();
+    arm_in(30_000);
+    fire.wait();
+    let took = (crate::counter() - start) * 1_000_000 / hz;
+    assert!(
+        took >= 30_000,
+        "disarmed, then armed for 30 ms: woke after {took} us"
+    );
     res::with(|r| r.free_owner(TEST)).expect("free");
-    log::info!("SHARED TIMER: PASS");
+    log::info!("MCS TIMER: PASS");
 }

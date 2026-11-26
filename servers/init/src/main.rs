@@ -43,6 +43,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let t_start = counter();
     // Kernel printing is off (ui owns the UART): set up the allocator and the UART first.
     res::init(bootinfo);
+    res::set_sched_control(bootinfo);
     let dtb = dtb::from_bootinfo(bootinfo);
     console::init(&dtb);
     log::info!("Hello from Rust root task");
@@ -118,7 +119,7 @@ fn selftests_before_servers(bootinfo: &sel4::BootInfoPtr, dtb: &fdt::Fdt, t_star
     crate::out!("METRIC boot_to_init_us={}", us(t_start));
     crate::out!("METRIC init_ready_us={}", us(counter()));
     selftest::irq_and_preemption(dtb);
-    selftest::shared_timer();
+    selftest::mcs_timer();
     start
 }
 

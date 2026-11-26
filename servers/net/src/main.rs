@@ -2954,7 +2954,7 @@ fn main(args: libos::Args) -> i64 {
         );
     }
     let mut net = setup();
-    server::run_owing(&mut *net, Some(&net_page().waiting))
+    server::run(&mut *net)
 }
 
 /// Card 0's shared region once its `nic` has set the card up, and the card's MAC address. init
