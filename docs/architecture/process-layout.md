@@ -33,15 +33,15 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | Slot | Cap |
 |---|---|
 | 1 `CAP_INIT` | Handle to `init` (process services), badge = process index |
-| 2 `CAP_FAULT` | `init`'s endpoint with `FAULT_BADGE` set: the thread's fault endpoint, so `init` tells faults from requests |
+| 2 | Free since with MCS the fault endpoint (`init`'s, with `FAULT_BADGE` set, so `init` tells faults from requests) is copied into the TCB (ADR-47) |
 | 3, 4, 5 | stdin, stdout, stderr: handles to `ui` (handles 0, 1, 2) |
 | 6 `CAP_DEVICES` | Handle to `devices` (time, randomness) |
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
 | 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
 | 9 `CAP_FS` | Handle to `fs` (files, docs/ipc/fs.md) |
 | 10 `CAP_NET` | Handle to `net` (sockets, docs/ipc/net.md) |
-| 16-25 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), `IRQControl` (`devices`), send cap to the bound notification (`devices` for timer wake-ups; `fs` waits on it for disk completions), own CNode (to save reply caps), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer), send cap to `net`'s notification (`devices`, `CAP_NET_ALARM`), the xHCI controller's IRQ handler (`ui`, `CAP_USB_IRQ`; `CAP_IRQ` is its UART's), send cap to `ui`'s notification (`devices`, `CAP_UI_ALARM`: key repeat) |
-| 32-63 | Servers only: saved reply caps of deferred requests |
+| 16-25 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), send cap to the bound notification (`devices`' timer thread signals it; `fs` waits on it for disk completions), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer), send cap to `net`'s notification (`devices`, `CAP_NET_ALARM`), the xHCI controller's IRQ handler (`ui`, `CAP_USB_IRQ`; `CAP_IRQ` is its UART's), send cap to `ui`'s notification (`devices`, `CAP_UI_ALARM`: key repeat); ADR-47, `devices` only: its timer thread's TCB (19), scheduling context (26), `SchedControl` (27) and arm notification (28) |
+| 32-63 | Reply objects (MCS, ADR-47): each request binds its caller to one, a deferred request keeps it. Services have theirs from the start; a program that serves asks for them (`init::REPLIES`). `init` keeps the originals |
 
 Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.
 

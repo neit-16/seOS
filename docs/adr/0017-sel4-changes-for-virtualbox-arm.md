@@ -2,6 +2,8 @@
 
 **Status:** Accepted.
 
+> **ADR-47:** with the MCS kernel, patches 4 and 5 are gone: `init` scales the times it gives the kernel by `CNTFRQ` instead of patch 4, and `devices`' timer thread replaces patch 5. Patch 6 was rebased onto patches 1–3 (the same change). Patches 1, 2, 3 and 6 remain.
+
 ## Context
 Spike result on an Apple M1 (8 GB), macOS 15.5, VirtualBox 7.2.22 (ARMv8Virtual, EFI, 1 GiB) and QEMU 11.1.1 with HVF.
 Unmodified seL4 17.0.0 (non-hyp, EL1, GICv3) boots on QEMU TCG but **not** on Hypervisor.framework guests:

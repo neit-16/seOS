@@ -88,7 +88,7 @@ crates/cmdline         shell line editor, VT100 key decoder, word splitting, pat
 crates/ext2            ext2 file system (host-tested against mke2fs/e2fsck)
 crates/libos           runtime and API for every program
 crates/server          server event loop
-crates/usertimer       shared-timer wake-ups (kernel patch 5)
+crates/usertimer       one-shot timers on MCS: devices' timer thread (ADR-47)
 crates/elf             ELF loader (host-tested)
 crates/resource        kernel object and CSlot allocator (host-tested)
 support/targets        Rust target spec aarch64-sel4-roottask (from rust-sel4)

@@ -19,7 +19,7 @@ VirtualBox's own counters (`VBoxManage debugvm statistics`, `info timers`) show 
 So 2 % cannot be reached at 1920 × 1080 on VirtualBox's ramfb, even with no tick at all.
 
 ## Decision
-- Kernel tick 10 ms (`KernelTimerTickMS 10`), one tick per time slice (`KernelTimeSlice 1`), so round-robin stays at 10 ms. One-shot timers (ADR-17 patch 5) fire on ticks, so they now have 10 ms steps.
+- Kernel tick 10 ms (`KernelTimerTickMS 10`), one tick per time slice (`KernelTimeSlice 1`), so round-robin stays at 10 ms. One-shot timers (ADR-17 patch 5) fire on ticks, so they now have 10 ms steps. *ADR-47: the MCS kernel has no periodic tick; timers fire when due, and round-robin stays 10 ms (scheduling contexts).*
 - **The 2 % budget applies to seOS's share**: the time its virtual CPU runs, which is VirtualBox's counter `/TM/CPU/00/cNsExecuting` (seOS's code and the exits it causes). `vbox-test <ova>` measures it over 30 s at the login screen and at the desktop, and fails above 2 %. It also prints the whole process's CPU, for the record.
 - The release notes state the whole figure (about 5 %) and why.
 - The screen stays 1920 × 1080.

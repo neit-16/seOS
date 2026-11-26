@@ -29,15 +29,18 @@ nic0       running         5        0   2048 KiB
 
 ## `/etc/services`
 
-The services and their settings are built into the system (they start before there is a file system). A file `/etc/services` can change two settings per service, read when the disk is mounted:
+The services and their settings are built into the system (they start before there is a file system). A file `/etc/services` can change three settings per service, read when the disk is mounted:
 
 ```
 [fs]
 restart = always     # always | never
 memory = 8192        # budget in KiB, 512 to 65536
+cpu = 3000/10000     # at most 3 ms of CPU every 10 ms (µs); earlier
 ```
 
-Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory change applies when the service next starts.
+Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory or CPU change applies when the service next starts.
+
+`cpu` (`ui`, `devices`, `fs`, `net`, `nic`) caps a service's CPU time: at most `budget` µs every `period` µs (500 µs ≤ budget ≤ period ≤ 1 s), even when the CPU is otherwise idle, so a service that loops cannot take the CPU from the services below it. Without it (the default), a service has no limit, as before.
 
 ## Daemons
 
