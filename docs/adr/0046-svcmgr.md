@@ -54,7 +54,7 @@
   - `kill svcmgr`: `init` starts it again; the new one takes over `httpd`, and starts it again when it is killed.
   - The service tests (`fscrash`, `svc restart` of `fs`, `devices`, `ui`, `net`, `nic0`) and the daemon tests run through `svcmgr`.
 - **`root_task_loc`:**
-  - 4,262 lines before, 4,332 after (the earlier counting).
+  - 4,262 lines before, 4,342 after.
   - The policy moved out was small (about 40 lines), and supervising `svcmgr` costs more. `init` has mechanism only now, but it is not smaller.
   - The 2,500 of needs the drivers' code out of `init` (PCI, DMA, framebuffer: earlier–36).
 - **The backoff blocks `svcmgr`:** one service's 3.2 s delay holds the others' restarts meanwhile (marked `shortcut:` in the code).
