@@ -1,10 +1,10 @@
 diff --git a/src/arch/arm/config.cmake b/src/arch/arm/config.cmake
-index e84228c..0e0af2f 100644
+index f3f05cb..37a7f0d 100644
 --- a/src/arch/arm/config.cmake
 +++ b/src/arch/arm/config.cmake
-@@ -113,6 +113,15 @@ config_option(
-   DEPENDS "KernelSel4ArchAarch64;NOT KernelArmHypervisorSupport"
- )
+@@ -110,6 +110,15 @@ else()
+   config_set(KernelAarch64VspaceS2StartL1 AARCH64_VSPACE_S2_START_L1 "OFF")
+ endif()
  
 +config_option(
 +  KernelArmSMCConduitHVC ARM_SMC_CONDUIT_HVC
@@ -16,8 +16,8 @@ index e84228c..0e0af2f 100644
 +)
 +
  config_option(
-   KernelArmUserTimer ARM_USER_TIMER
-   "Let a user thread register a one-shot wake-up on the kernel's generic timer tick \
+   KernelArmErrata430973
+   ARM_ERRATA_430973
 diff --git a/src/arch/arm/object/smc.c b/src/arch/arm/object/smc.c
 index ccbb18d..9f636ea 100644
 --- a/src/arch/arm/object/smc.c
