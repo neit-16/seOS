@@ -1,5 +1,14 @@
 # Changelog
 
+## the MCS kernel
+
+- The kernel is MCS (ADR-47). Every thread runs on a scheduling context from `init`: a 10 ms round-robin slice by default. `services.conf` and `/etc/services` may cap a service's CPU with `cpu = budget/period` (µs); none is capped by default.
+- Servers answer through reply objects. When a server dies, `init` ends the calls still waiting on it with `Closed` through the originals it keeps; the `pc` rewrite (ADR-21) and `abi::Waiting` are gone. A program that serves asks for its reply objects (`init::REPLIES`).
+- Kernel patches 4 and 5 are gone. `devices`' timer thread (`crates/usertimer`) replaces the user timer: a 10 ms sleep wakes after 10.8 ms on VirtualBox and 12.6 ms on HVF (patch 5: 14–22 ms). No periodic tick: an idle seOS costs the Mac 0.00 % of a core.
+- `init::WAIT` with `ANY_CHILD` takes a timeout. `svcmgr`'s backoffs no longer hold other restarts, and a service held back when `svcmgr` ends is started by the next one.
+- Tests: with a program spinning forever, keys echo within 16 ms and pings to the gateway take at most 1 ms (`Step::Echo`, `Step::PingMax`).
+- `bench`: one IPC round trip (`read_0_ns`) 252 → 364 ns; throughput unchanged.
+
 ## the spike, and `svcmgr`
 
 - `svcmgr` (ADR-46) replaces `svcd`: the restart policy of the system services and the daemons. `init` keeps the mechanism (`init::SVC_SET`, `init::SVCMGR_IMAGE`), starts `svcmgr` after `login` and again a second after it ends; the new one takes over the services and daemons, which keep running.
