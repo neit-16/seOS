@@ -313,6 +313,8 @@ struct Waiter {
     target: Pid,
     caller: usize,
     reply: Slot,
+    /// `ANY_CHILD` with a timeout: the counter value it ends at with `TimedOut`.
+    due: Option<u64>,
 }
 
 /// Log lines that programs can cause at will (their faults, their refused requests): at most
@@ -1440,6 +1442,10 @@ impl Processes {
             Which::Devices => self.restart_service(which),
             Which::Svcmgr => {
                 log::warn!("svcmgr ended with {code}; starting it again in 1 s");
+                // Its backoffs died with it: down again, for the next one to start them.
+                for s in self.services.iter_mut().filter(|s| !s.restarts_pending) {
+                    s.restarting &= s.index.is_some();
+                }
                 if self.devices.is_none() {
                     self.restart_service(which);
                 } else {
@@ -1536,7 +1542,8 @@ impl Processes {
     /// line held back.
     fn set_timer(&mut self) {
         let lines = self.pci_lines.iter().filter_map(|l| l.held_until);
-        let Some(deadline) = self.svcmgr_due.into_iter().chain(lines).min() else {
+        let waits = self.waiters.iter().filter_map(|w| w.due);
+        let Some(deadline) = self.svcmgr_due.into_iter().chain(lines).chain(waits).min() else {
             return;
         };
         if let Some(signal) = self.dev_signal.filter(|_| self.devices.is_some()) {
@@ -1560,6 +1567,17 @@ impl Processes {
         if self.svcmgr_due.is_some_and(|t| t <= now) {
             self.svcmgr_due = None;
             self.restart_service(crate::services::Which::Svcmgr);
+        }
+        let (late, rest): (Vec<Waiter>, Vec<Waiter>) = self
+            .waiters
+            .drain(..)
+            .partition(|w| w.due.is_some_and(|t| t <= now));
+        self.waiters = rest;
+        for w in late {
+            let (label, [value]) = Response::err(Status::TimedOut).encode();
+            cap::<sel4::cap_type::Endpoint>(w.reply)
+                .send_with_mrs(sel4::MessageInfo::new(label, 0, 0, 1), [value]);
+            res::with(|r| r.free_slot(w.reply));
         }
         self.set_timer();
     }
@@ -2776,11 +2794,19 @@ impl Processes {
                         res::with(|r| r.free_slot(reply));
                         return Some(Response::err(Status::BadRequest));
                     }
+                    let due = (target == abi::init::ANY_CHILD && req.len != 0).then(|| {
+                        let ticks = req.len.saturating_mul(crate::counter_hz()) / 1_000_000;
+                        crate::counter().saturating_add(ticks)
+                    });
                     self.waiters.push(Waiter {
                         target,
                         caller: index,
                         reply,
+                        due,
                     });
+                    if due.is_some() {
+                        self.set_timer();
+                    }
                     return None;
                 } else {
                     Response::err(Status::NotFound)

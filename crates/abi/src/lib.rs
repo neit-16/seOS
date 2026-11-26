@@ -248,6 +248,8 @@ pub mod init {
     /// `offset` = PID. Reply when it ends: its exit code, or `KILLED` after a fault.
     /// `offset` = `ANY_CHILD` (`svcd`): reply when any child of the caller has ended:
     /// its PID (a `WAIT` for that PID then gives its code at once); `NotFound` if it has none.
+    /// With `ANY_CHILD`, `len` > 0 is a timeout in µs: `TimedOut` when no child ended by then
+    /// (`svcmgr`'s backoff).
     pub const WAIT: u64 = 2;
     pub const ANY_CHILD: u64 = u64::MAX;
     /// `offset` = PID.

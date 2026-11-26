@@ -2545,6 +2545,12 @@ fn firewall_steps() -> Vec<Step<'static>> {
         Step::Send("kill httpd\r"),
         Step::Expect("svcmgr: httpd ended (killed)"),
         Step::Expect("svcmgr: started httpd"),
+        // one restart's backoff does not hold another's. httpd's second crash
+        // waits 100 ms; sshd's first starts it again at once, so before httpd.
+        Step::Send("kill httpd; kill sshd\r"),
+        Step::Expect("httpd ended (killed); starting it again in 100 ms"),
+        Step::Expect("svcmgr: started sshd"),
+        Step::Expect("svcmgr: started httpd"),
         Step::Send(
             "sleep 1; fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/ | grep Hello\r",
         ),

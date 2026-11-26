@@ -261,8 +261,16 @@ fn take_over(daemons: &mut [Daemon], text: &str) {
     }
 }
 
-/// A system service ended with `code`: started again now, later, or never.
-fn ended(s: &mut System, code: i64) {
+/// A restart waiting for its backoff: a system service or a daemon (their indexes), and when.
+#[derive(Clone, Copy)]
+enum Due {
+    Service(usize),
+    Daemon(usize),
+}
+
+/// A system service ended with `code`: started again now, never, or after a backoff (`Some`:
+/// how long, the caller queues it).
+fn ended(s: &mut System, code: i64) -> Option<Duration> {
     s.pid = None;
     let set = |action| {
         if let Err(e) = libos::sys::set_service(s.index, action) {
@@ -272,7 +280,7 @@ fn ended(s: &mut System, code: i64) {
     // A logout: the next prompt.
     if s.name == "login" && code != abi::init::KILLED {
         set(abi::init::SVC_START);
-        return;
+        return None;
     }
     if !s.restart {
         println!(
@@ -280,26 +288,36 @@ fn ended(s: &mut System, code: i64) {
             s.name
         );
         set(abi::init::SVC_STOPPED);
-        return;
+        return None;
     }
     match crashed(&mut s.crashes, libos::now()) {
         None => {
             println!("svcmgr: {} ended 5 times in a minute; stopped", s.name);
             set(abi::init::SVC_STOPPED);
+            None
         }
         Some(ms) => {
             println!(
                 "svcmgr: {} ended ({code}); starting it again in {ms} ms",
                 s.name
             );
-            if ms > 0 {
-                set(abi::init::SVC_LATER);
-                // shortcut: the backoff blocks other restarts for up to 3.2 s; a timer wheel when
-                // that matters.
-                let _ = libos::sleep(Duration::from_millis(ms));
+            if ms == 0 {
+                set(abi::init::SVC_START);
+                return None;
             }
-            set(abi::init::SVC_START);
+            set(abi::init::SVC_LATER);
+            Some(Duration::from_millis(ms))
         }
+    }
+}
+
+/// The services' new processes (and pids), after one started.
+fn refresh(services: &mut [System], policy: &[(String, bool)]) {
+    let fresh = systems(policy);
+    for s in services.iter_mut() {
+        let f = fresh.iter().find(|f| f.name == s.name);
+        s.pid = f.and_then(|f| f.pid);
+        s.state = f.map_or(3, |f| f.state);
     }
 }
 
@@ -328,12 +346,34 @@ fn main(_args: libos::Args) -> i64 {
         start(d);
     }
     save(&daemons);
+    // Restarts waiting for their backoff, while `WAIT` goes on for the others.
+    let mut due: Vec<(Duration, Due)> = Vec::new();
     loop {
-        let pid = match libos::wait_any() {
+        let now = libos::now();
+        let (ready, later): (Vec<_>, Vec<_>) = due.into_iter().partition(|&(t, _)| t <= now);
+        due = later;
+        for (_, what) in ready {
+            match what {
+                Due::Service(i) => {
+                    if let Err(e) = libos::sys::set_service(services[i].index, abi::init::SVC_START)
+                    {
+                        eprintln!("svcmgr: {}: {e:?}", services[i].name);
+                    }
+                    refresh(&mut services, &policy);
+                }
+                Due::Daemon(i) => {
+                    start(&mut daemons[i]);
+                    save(&daemons);
+                }
+            }
+        }
+        let next = due.iter().map(|&(t, _)| t.saturating_sub(now)).min();
+        let pid = match next.map_or_else(libos::wait_any, libos::wait_any_for) {
             Ok(pid) => pid,
+            Err(libos::Error::TimedOut) => continue,
             // No child at all (no service under it yet): look again in a while.
             Err(_) => {
-                let _ = libos::sleep(Duration::from_secs(1));
+                let _ = libos::sleep(next.unwrap_or(Duration::from_secs(1)));
                 services = systems(&policy);
                 continue;
             }
@@ -350,19 +390,16 @@ fn main(_args: libos::Args) -> i64 {
                 services.iter().position(|s| s.name == down.name)
             });
         if let Some(i) = which.filter(|_| !daemons.iter().any(|d| d.pid == Some(pid))) {
-            ended(&mut services[i], code);
-            // Their new processes (and pids).
-            let fresh = systems(&policy);
-            for s in services.iter_mut() {
-                let f = fresh.iter().find(|f| f.name == s.name);
-                s.pid = f.and_then(|f| f.pid);
-                s.state = f.map_or(3, |f| f.state);
+            match ended(&mut services[i], code) {
+                Some(wait) => due.push((libos::now() + wait, Due::Service(i))),
+                None => refresh(&mut services, &policy),
             }
             continue;
         }
-        let Some(d) = daemons.iter_mut().find(|d| d.pid == Some(pid)) else {
+        let Some(j) = daemons.iter().position(|d| d.pid == Some(pid)) else {
             continue;
         };
+        let d = &mut daemons[j];
         let code = match code {
             abi::init::KILLED => String::from("killed"),
             c => format!("exit code {c}"),
@@ -387,7 +424,9 @@ fn main(_args: libos::Args) -> i64 {
             d.name
         );
         if ms > 0 {
-            let _ = libos::sleep(Duration::from_millis(ms));
+            due.push((libos::now() + Duration::from_millis(ms), Due::Daemon(j)));
+            save(&daemons);
+            continue;
         }
         start(d);
         save(&daemons);

@@ -169,6 +169,12 @@ pub fn wait_any() -> Result<Pid> {
     init().control(abi::init::WAIT, abi::init::ANY_CHILD)
 }
 
+/// `wait_any`, giving up with `TimedOut` after `timeout` (at least 1 µs).
+pub fn wait_any_for(timeout: Duration) -> Result<Pid> {
+    let us = (timeout.as_micros() as u64).max(1);
+    init().call(ipc::Op::Control, abi::init::WAIT, abi::init::ANY_CHILD, us)
+}
+
 pub fn getpid() -> Pid {
     init().control(abi::init::GETPID, 0).unwrap_or(0)
 }
