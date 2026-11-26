@@ -40,7 +40,8 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "rtc",
             "gpio",
             "gpio-irq",
-            "irq-control",
+            // ADR-47: its timer thread, and SchedControl to arm it.
+            "timer",
             "smc",
             "pci-config",
             "init-alarm",
@@ -75,6 +76,10 @@ pub struct Service {
     pub name: &'static str,
     pub which: Which,
     pub memory_kib: u32,
+    /// ADR-47: its CPU budget, µs every period µs (`cpu = budget/period`); `None`:
+    /// no limit, a 10 ms round-robin slice. Kernel-started services only (`ui`, `devices`,
+    /// `fs`, `net`, `nic`).
+    pub cpu: Option<(u32, u32)>,
     /// Its process index while it runs.
     pub index: Option<usize>,
     pub restarts: u32,
@@ -109,6 +114,7 @@ pub fn table() -> Vec<Service> {
         name,
         which,
         memory_kib: 2048,
+        cpu: None,
         index: None,
         restarts: 0,
         restarts_pending: false,
@@ -182,8 +188,18 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
                     }
                     list[i].memory_kib = kib;
                 }
+                "cpu" => {
+                    let (b, p) = value
+                        .split_once('/')
+                        .and_then(|(b, p)| Some((b.trim().parse().ok()?, p.trim().parse().ok()?)))
+                        .ok_or_else(|| err("cpu is budget/period, in µs"))?;
+                    if !(500..=1_000_000).contains(&p) || !(500..=p).contains(&b) {
+                        return Err(err("cpu: 500 µs <= budget <= period <= 1 s"));
+                    }
+                    list[i].cpu = Some((b, p));
+                }
                 "binary" | "after" | "caps" if !built_in => {
-                    return Err(err("only restart and memory can change at run time"));
+                    return Err(err("only restart, memory and cpu can change at run time"));
                 }
                 "binary" => {}
                 "after" => {
@@ -244,5 +260,9 @@ pub fn check() {
     assert!(list[2].memory_kib == 5120);
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
+    assert!(apply(&mut list, "[ui]\ncpu = 600/2000\n", false).is_ok());
+    assert!(list[0].cpu == Some((600, 2000)));
+    assert!(apply(&mut list, "[ui]\ncpu = 3000/2000\n", false).is_err());
+    assert!(apply(&mut list, "[ui]\ncpu = 30%\n", false).is_err());
     log::info!("services: policy self-check passed");
 }

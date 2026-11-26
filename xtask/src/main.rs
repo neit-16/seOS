@@ -260,6 +260,13 @@ enum Step<'a> {
     /// dropped for 30-60 s every few minutes, `host_probe`), the command is sent again once the
     /// Mac is back, up to three times. If the Mac stayed online, it fails as `Expect` would.
     Online(&'a str, &'a str),
+    /// types the text one key at a time, each once the last is echoed; fails if a
+    /// key takes longer than the limit (µs) to come back. Prints `METRIC key_echo_us=` (the
+    /// slowest, timed on the host: the serial line and QEMU or VirtualBox included).
+    Echo(&'a str, u64),
+    /// after `ping`, its `round trip min/avg/max` line: fails if the max is over
+    /// the limit (µs).
+    PingMax(u64),
 }
 
 fn main() {
@@ -2715,6 +2722,17 @@ fn netperf_from_host() -> Result {
 /// netperf both ways, and fetch's POST, headers, HEAD, resume, redirects and proxy.
 fn diag_steps() -> Vec<Step<'static>> {
     vec![
+        // ADR-47: a program that never blocks, with no CPU limit. The shell (with
+        // the focus, a step above it) still echoes keys at once, and net answers within 1 ms.
+        Step::Send("spin &\r"),
+        Step::Expect("> "),
+        Step::Echo("echo spinning", 16_000),
+        Step::Send("\r"),
+        Step::Expect("\nspinning"),
+        Step::Send("ping -c 5 10.0.2.2\r"),
+        Step::PingMax(1_000),
+        Step::Send("kill spin\r"),
+        Step::Expect("> "),
         Step::Online("dig example.com\r", "status: NOERROR"),
         Step::Expect("ANSWER SECTION"),
         // QEMU: 10.0.2.3; VirtualBox: the host's own server.
@@ -3806,6 +3824,72 @@ fn drive(
                             take(&mut out, chunk);
                         }
                     }
+                }
+            }
+            Step::Echo(text, limit) => {
+                // What came already is not an echo.
+                while let Ok(chunk) = rx.try_recv() {
+                    take(&mut out, chunk);
+                }
+                cursor = out.len();
+                let mut worst = Duration::ZERO;
+                for c in text.chars() {
+                    let t0 = Instant::now();
+                    let mut key = [0u8; 4];
+                    if let Err(e) = input
+                        .write_all(c.encode_utf8(&mut key).as_bytes())
+                        .and_then(|()| input.flush())
+                    {
+                        result = Err(format!("writing to the console: {e}"));
+                        break 'steps;
+                    }
+                    while !out[cursor..].contains(c) {
+                        match rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(chunk) => take(&mut out, chunk),
+                            Err(_) => {
+                                result = Err(format!("key {c:?} not echoed within 5 s"));
+                                break 'steps;
+                            }
+                        }
+                    }
+                    worst = worst.max(t0.elapsed());
+                    cursor = out.len();
+                }
+                let us = worst.as_micros() as u64;
+                out.push_str(&format!(
+                    "\n[xtask] METRIC key_echo_us={us} (limit {limit})\n"
+                ));
+                if us > *limit {
+                    result = Err(format!("a key took {us} µs to be echoed (limit {limit})"));
+                    break 'steps;
+                }
+            }
+            Step::PingMax(limit) => {
+                const LINE: &str = "round trip min/avg/max = ";
+                let max = loop {
+                    if let Some(pos) = out[cursor..].find(LINE) {
+                        let rest = &out[cursor + pos + LINE.len()..];
+                        if let Some(end) = rest.find(" ms") {
+                            let max = rest[..end].rsplit('/').next().unwrap_or("");
+                            let (ms, frac) = max.split_once('.').unwrap_or((max, "0"));
+                            cursor += pos + LINE.len() + end;
+                            break ms.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000)
+                                + frac.parse::<u64>().unwrap_or(0);
+                        }
+                    }
+                    match rx.recv_timeout(Duration::from_secs(30)) {
+                        Ok(chunk) => take(&mut out, chunk),
+                        Err(_) => {
+                            result = Err("no ping summary within 30 s".into());
+                            break 'steps;
+                        }
+                    }
+                };
+                if max > *limit {
+                    result = Err(format!(
+                        "ping's slowest reply took {max} µs (limit {limit})"
+                    ));
+                    break 'steps;
                 }
             }
             Step::Expect(want) => loop {

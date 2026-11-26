@@ -1424,6 +1424,21 @@ impl Processes {
     }
 
     /// The memory budget of a system service, from the service table.
+    /// A service's CPU budget and period, in µs (`cpu` in `services.conf`; ADR-47).
+    fn cpu_of(&self, kind: Kind) -> Option<(u64, u64)> {
+        use crate::services::Which;
+        let which = match kind {
+            Kind::Ui => Which::Ui,
+            Kind::Devices => Which::Devices,
+            Kind::Fs => Which::Fs,
+            Kind::Net => Which::Net,
+            Kind::Nic(i) => Which::Nic(i),
+            Kind::Program => return None,
+        };
+        let s = self.services.iter().find(|s| s.which == which)?;
+        s.cpu.map(|(b, p)| (b as u64, p as u64))
+    }
+
     fn memory_of(&self, kind: Kind) -> u64 {
         use crate::services::Which;
         let which = match kind {
@@ -2023,8 +2038,12 @@ impl Processes {
         } else {
             abi::SERVER_CNODE_BITS
         };
+        let cpu = match kind {
+            Kind::Program => None,
+            _ => self.cpu_of(kind),
+        };
         let built =
-            build(owner, index, image, strings, priority, bits, init_ep).and_then(|mut b| {
+            build(owner, index, image, strings, priority, bits, init_ep, cpu).and_then(|mut b| {
                 res::with(|r| -> Result<Built, SpawnError> {
                     b.mint(abi::CAP_INIT, init_ep, ipc::badge(index as u64, 0))?;
                     let at = INIT_SESSIONS + index * PAGE;
@@ -4179,6 +4198,7 @@ fn rights(flags: u32) -> Result<Rights, SpawnError> {
 /// Builds the process: address space, image, stack, IPC buffer, arguments, CNode, own endpoint
 /// and thread (configured, not started). Everything is allocated to `owner`; on error the caller
 /// frees the owner.
+#[allow(clippy::too_many_arguments)]
 fn build(
     owner: Owner,
     index: usize,
@@ -4187,6 +4207,7 @@ fn build(
     priority: u8,
     cnode_bits: usize,
     init_ep: Slot,
+    cpu: Option<(u64, u64)>,
 ) -> Result<Built, SpawnError> {
     let elf = elf::Elf::parse(image).map_err(SpawnError::BadElf)?;
     let segments: Vec<elf::Segment> = elf
@@ -4298,9 +4319,9 @@ fn build(
                 abi::FAULT_BADGE | index as u64,
             )
             .map_err(kernel)?;
-        // MCS (ADR-47): a 10 ms round-robin slice, as before.
-        let budget = 10_000;
-        res::schedule_in(r, tcb, owner, priority, budget, budget, Some(fault))?;
+        // MCS (ADR-47): its `cpu` budget, else a 10 ms round-robin slice as before.
+        let (budget, period) = cpu.unwrap_or((10_000, 10_000));
+        res::schedule_in(r, tcb, owner, priority, budget, period, Some(fault))?;
         let mut ctx = sel4::UserContext::default();
         *ctx.pc_mut() = elf.entry as sel4::Word;
         *ctx.sp_mut() = abi::STACK_TOP as sel4::Word;
