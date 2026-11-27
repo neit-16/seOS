@@ -38,6 +38,7 @@ fn main(args: libos::Args) -> i64 {
             0
         }
         "blkcrash" => blkcrash(),
+        "usbtest" => usbtest(),
         "grab" => grab(args.get(1).unwrap_or("")),
         "shrink" => shrink(),
         "membench" => membench(),
@@ -76,6 +77,79 @@ fn cpubench(only: &str) -> i64 {
 /// and a sequential read of a file larger than the cache. Cleans up after itself.
 /// `blk` crashes while a 10 MiB file is written, and again
 /// while it is read back from the disk; the file must come back whole, with no error seen here.
+/// ADR-49: a stand-in class driver on USB pipes. Lists the devices; `usb`'s own
+/// keyboard is refused; then SCSI INQUIRY on a mass storage device (QEMU's `usb-storage`) over
+/// bulk-only transport: the command block out, 36 bytes of data in, the status in.
+fn usbtest() -> i64 {
+    use libos::usb;
+    if let Err(e) = usb::connect() {
+        println!("usbtest: connect: {e:?}");
+        return 1;
+    }
+    let devices = match usb::list() {
+        Ok(d) => d,
+        Err(e) => {
+            println!("usbtest: list: {e:?}");
+            return 1;
+        }
+    };
+    for d in &devices {
+        let (c, s, p) = d.class;
+        println!(
+            "usbtest: slot {} port {} class {c:02x}:{s:02x}:{p:02x} {:04x}:{:04x}, {} endpoints",
+            d.slot, d.port, d.vendor, d.product, d.endpoint_count
+        );
+    }
+    if let Some(k) = devices.iter().find(|d| d.class.0 == 3) {
+        let r = usb::receive(k.slot, 0x81, &mut [0; 8]);
+        println!("usbtest: a HID device's endpoint: {:?}", r.map(drop));
+    }
+    let Some(d) = devices.iter().find(|d| d.class == (8, 6, 0x50)) else {
+        println!("usbtest: no mass storage device (bulk-only SCSI)");
+        return 1;
+    };
+    let eps = &d.endpoints[..d.endpoint_count];
+    let bulk = |input: bool| {
+        eps.iter()
+            .find(|e| e.1 & 3 == 2 && (e.0 & 0x80 != 0) == input)
+            .map(|e| e.0)
+    };
+    let (Some(bulk_in), Some(bulk_out)) = (bulk(true), bulk(false)) else {
+        println!("usbtest: no bulk endpoints");
+        return 1;
+    };
+    let mut cbw = [0u8; 31];
+    cbw[..4].copy_from_slice(b"USBC");
+    cbw[4..8].copy_from_slice(&0x35u32.to_le_bytes()); // tag
+    cbw[8..12].copy_from_slice(&36u32.to_le_bytes()); // data length
+    cbw[12] = 0x80; // data in
+    cbw[14] = 6; // command block length
+    cbw[15..21].copy_from_slice(&[0x12, 0, 0, 0, 36, 0]); // INQUIRY
+    let (mut data, mut csw) = ([0u8; 36], [0u8; 13]);
+    let r = usb::send(d.slot, bulk_out, &cbw)
+        .and_then(|_| usb::receive(d.slot, bulk_in, &mut data))
+        .and_then(|n| usb::receive(d.slot, bulk_in, &mut csw).map(|m| (n, m)));
+    match r {
+        Ok((n, 13)) if &csw[..4] == b"USBS" && csw[4..8] == cbw[4..8] => {
+            fn text(b: &[u8]) -> &str {
+                core::str::from_utf8(b).unwrap_or("?").trim_end()
+            }
+            println!(
+                "usbtest: INQUIRY: {} {} {} ({n} bytes), status {}",
+                text(&data[8..16]),
+                text(&data[16..32]),
+                text(&data[32..36]),
+                csw[12]
+            );
+            (csw[12] != 0) as i64
+        }
+        other => {
+            println!("usbtest: INQUIRY failed: {other:?}");
+            1
+        }
+    }
+}
+
 fn blkcrash() -> i64 {
     use libos::fs;
     const LEN: usize = 10 << 20;

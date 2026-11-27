@@ -52,12 +52,18 @@ pub struct Usb {
     pub repeat: Option<(u8, u64)>,
 }
 
+/// A transfer's end: the bytes moved (and what came in), or the xHCI completion code.
+pub type Transfer = Result<(u32, Vec<u8>), u32>;
+
 /// What a burst of USB events produced.
 #[derive(Default)]
 pub struct Input {
     pub bytes: Vec<u8>,
     pub mice: Vec<Mouse>,
     pub max: Vec<(u32, u32)>,
+    /// USB pipes: transfers that ended, and devices unplugged (their slots).
+    pub transfers: Vec<(u8, u8, Transfer)>,
+    pub removed: Vec<u8>,
 }
 
 /// The controller's DMA memory: 64 KiB used on QEMU with a keyboard and a tablet,
@@ -126,6 +132,16 @@ impl Usb {
                     d.report_descriptor.len()
                 );
                 let what = match kind {
+                    Kind::Other => {
+                        let (c, sub, proto) = d.class;
+                        let n = d.endpoints.len();
+                        log(&format!(
+                            "usb: USB device class {c:02x}:{sub:02x}:{proto:02x} on port {port} \
+                             ({:04x}:{:04x}, slot {slot}, {n} endpoints): for USB pipes",
+                            d.id.0, d.id.1
+                        ));
+                        return;
+                    }
                     Kind::Keyboard => "keyboard",
                     Kind::Pointer => match Pointer::parse(&d.report_descriptor) {
                         Some(p) => {
@@ -178,7 +194,14 @@ impl Usb {
                     port,
                     connected: true,
                 } => self.attach(port, log),
+                Event::Transfer {
+                    slot,
+                    endpoint,
+                    result,
+                } => input.transfers.push((slot, endpoint, result)),
                 Event::Port { port, .. } => {
+                    let gone = self.xhci.devices.iter().filter(|d| d.port == port);
+                    input.removed.extend(gone.map(|d| d.slot));
                     self.xhci.remove(port, &mut wait);
                     self.pointers
                         .retain(|(slot, _)| self.xhci.devices.iter().any(|d| d.slot == *slot));
@@ -189,6 +212,22 @@ impl Usb {
         }
         ack_irq();
         input
+    }
+
+    /// The devices found, for `LIST`.
+    pub fn devices(&self) -> &[xhci::Device] {
+        &self.xhci.devices
+    }
+
+    /// Starts a transfer on a pipe (`xhci::Xhci::transfer`).
+    pub fn transfer(
+        &mut self,
+        slot: u8,
+        ep: u8,
+        out: &[u8],
+        len: usize,
+    ) -> Result<(), xhci::Error> {
+        self.xhci.transfer(slot, ep, out, len)
     }
 
     /// `NOTIFY_TIMER`: the bytes of a held key, if its repeat is due.

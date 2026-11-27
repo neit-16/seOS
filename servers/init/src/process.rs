@@ -89,6 +89,8 @@ const INIT_NET_PAGE: usize = 0x62_0000_3000;
 /// `init`'s mapping of the page `blk` and `fs` share: it sets the disk region's
 /// address there.
 const INIT_BLK_PAGE: usize = 0x62_0000_4000;
+/// `init`'s mapping of the `HidPage`: it marks the ended clients of `usb` there.
+const INIT_HID_PAGE: usize = 0x62_0000_5000;
 /// `init`'s mapping of the system log ring it shares with `fs` (`abi::LOG_PAGES` pages).
 const INIT_LOG: usize = 0x62_0010_0000;
 /// Exit codes kept for a later `wait`.
@@ -205,6 +207,8 @@ struct Process {
     fs_frames: Vec<Slot>,
     ui_frames: Vec<Slot>,
     net_frames: Vec<Slot>,
+    /// Its session with `usb` (`init::USB_CONNECT`): empty until it asks.
+    usb_frames: Vec<Slot>,
     /// The frames of its `EXEC` buffer (`EXEC_BUFFER`), freed by the next `SPAWN`.
     exec_frames: Vec<Slot>,
     /// The untyped piece a large `EXEC` buffer's frames were cut from.
@@ -295,6 +299,11 @@ fn ui_page() -> &'static abi::UiPage {
 fn blk_page() -> &'static abi::BlkPage {
     // SAFETY: mapped at INIT_BLK_PAGE in disk_shared before any use; fields are atomics.
     unsafe { &*(INIT_BLK_PAGE as *const abi::BlkPage) }
+}
+
+fn hid_page() -> &'static abi::HidPage {
+    // SAFETY: mapped at INIT_HID_PAGE in Processes::hid_page before any use; all atomics.
+    unsafe { &*(INIT_HID_PAGE as *const abi::HidPage) }
 }
 
 fn net_page() -> &'static abi::NetPage {
@@ -425,6 +434,8 @@ pub struct Processes {
     /// owned by `init`.
     usb: Option<usize>,
     hid_page: Option<Slot>,
+    /// Send cap to `usb`'s notification with `NOTIFY_CLIENTS`.
+    usb_signal: Option<Slot>,
     disk_region: Vec<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
@@ -511,6 +522,7 @@ impl Processes {
             blk_page: None,
             usb: None,
             hid_page: None,
+            usb_signal: None,
             disk_region: Vec::new(),
             hw: None,
             ui_page: None,
@@ -1388,7 +1400,11 @@ impl Processes {
         if let Some(page) = self.hid_page {
             return Ok(page);
         }
-        let page = res::with(|r| r.alloc(ROOT, FrameObjectType::GRANULE.blueprint()))?;
+        let page = res::with(|r| -> Result<Slot, SpawnError> {
+            let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            vspace::map(r, ROOT, VSPACE.cap(), page, INIT_HID_PAGE, Rights::RW)?;
+            Ok(page)
+        })?;
         self.hid_page = Some(page);
         Ok(page)
     }
@@ -1406,6 +1422,10 @@ impl Processes {
         let page = self.hid_page()?;
         let memory = self.memory_of(Kind::Usb);
         let mut console_frames = Vec::new();
+        if let Some(old) = self.usb_signal.take() {
+            let _ = res::delete(old); // its notification died with the old usb
+        }
+        let mut signal = None;
         let usb = self.create(
             Kind::Usb,
             USB,
@@ -1421,17 +1441,82 @@ impl Processes {
                 p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
                 let ntfn = bind_notification(r, owner, p)?;
                 p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                let send = r.alloc_copy(ROOT)?;
+                abs(send)
+                    .mint(
+                        &abs(ntfn),
+                        CapRights::write_only(),
+                        abi::NOTIFY_BADGE | abi::NOTIFY_CLIENTS,
+                    )
+                    .map_err(kernel)?;
+                signal = Some(send);
                 map_copies(r, owner, p.vspace, &[page], abi::usb::PAGE_AT)
             },
         )?;
         self.procs[usb].as_mut().unwrap().ui_frames = console_frames;
         self.usb = Some(usb);
+        self.usb_signal = signal;
         let which = crate::services::Which::Usb;
         if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
             s.present = true;
         }
         self.service_started(which, usb);
-        self.connect_usb()
+        self.connect_usb()?;
+        // Programs connected to the one before (USB pipes): their handles and sessions again.
+        let connected: Vec<usize> = (0..self.procs.len())
+            .filter(|&j| {
+                self.procs[j]
+                    .as_ref()
+                    .is_some_and(|p| !p.usb_frames.is_empty())
+            })
+            .collect();
+        for j in connected {
+            self.usb_session(j)?;
+        }
+        Ok(())
+    }
+
+    /// Program `j` gets a handle to `usb` at `CAP_USB` and its session at `SHM_USB`, made the
+    /// first time (`init::USB_CONNECT`) and mapped again into a new `usb`.
+    fn usb_session(&mut self, j: usize) -> Result<(), SpawnError> {
+        let usb = self.usb.ok_or(SpawnError::NoSuchProgram)?;
+        let (usb_ep, usb_vspace) = self.procs[usb].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let p = self.procs[j].as_ref().ok_or(SpawnError::NoSuchProgram)?;
+        let slot = slot_in(p.cnode, p.cnode_bits, abi::CAP_USB);
+        let _ = slot.delete();
+        slot.mint(
+            &abs(usb_ep),
+            CapRights::new(true, false, false, true),
+            p.client_badge(j),
+        )
+        .map_err(kernel)?;
+        let at = abi::SESSIONS + j * abi::SESSION_STRIDE;
+        let (old, vspace) = (p.usb_frames.clone(), p.vspace);
+        let frames = res::with(|r| -> Result<Vec<Slot>, SpawnError> {
+            if old.is_empty() {
+                return share(
+                    r,
+                    owner_of(j),
+                    cap(vspace),
+                    abi::SHM_USB,
+                    owner_of(usb),
+                    cap(usb_vspace),
+                    at,
+                    abi::SHM_USB_SIZE,
+                );
+            }
+            for (k, &frame) in old.iter().enumerate() {
+                let copy = r.alloc_copy(owner_of(j))?;
+                abs(copy)
+                    .copy(&abs(frame), CapRights::all())
+                    .map_err(kernel)?;
+                let to = at + k * PAGE;
+                vspace::map(r, owner_of(usb), cap(usb_vspace), copy, to, Rights::RW)?;
+            }
+            Ok(old)
+        })?;
+        self.procs[j].as_mut().unwrap().usb_frames = frames;
+        Ok(())
     }
 
     /// `usb` gets a send cap to `ui`'s notification (input events), and `devices` one to
@@ -2050,6 +2135,10 @@ impl Processes {
             net_page().ended[index / 64].fetch_or(bit, Ordering::Release);
             cap::<sel4::cap_type::Notification>(signal).signal();
         }
+        if let Some(signal) = self.usb_signal.filter(|_| self.usb.is_some()) {
+            hid_page().ended[index / 64].fetch_or(bit, Ordering::Release);
+            cap::<sel4::cap_type::Notification>(signal).signal();
+        }
     }
 
     /// Starts program `name` with `args` (after the name), connected to the console, `devices`,
@@ -2334,6 +2423,7 @@ impl Processes {
             mmio_next: abi::MMIO,
             fs_frames: Vec::new(),
             net_frames: Vec::new(),
+            usb_frames: Vec::new(),
             pci: Vec::new(),
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
@@ -2839,6 +2929,19 @@ impl Processes {
                 }
             }
             abi::init::GETPID => Response::ok(p.pid),
+            // ADR-49: USB pipes, for root's programs.
+            abi::init::USB_CONNECT if p.kind == Kind::Program => {
+                if p.uid != 0 {
+                    Response::err(Status::NotPermitted)
+                } else if !p.usb_frames.is_empty() {
+                    Response::ok(0)
+                } else {
+                    match self.usb_session(index) {
+                        Ok(()) => Response::ok(0),
+                        Err(e) => Response::err(e.status()),
+                    }
+                }
+            }
             abi::init::GETUID => Response::ok(abi::ids(p.uid, p.gid, p.ruid)),
             abi::init::SVC_LIST => {
                 let records: Vec<abi::ServiceInfo> = self

@@ -871,6 +871,16 @@ fn qemu_disk() -> PathBuf {
     root().join("target/qemu/disk.img")
 }
 
+/// The USB stick's image (1 MiB of zeros), made when missing.
+fn usb_stick() -> PathBuf {
+    let path = root().join("target/qemu/usb-stick.img");
+    if !path.exists() {
+        let _ = fs::create_dir_all(path.parent().unwrap());
+        let _ = fs::write(&path, vec![0u8; 1 << 20]);
+    }
+    path
+}
+
 /// `run`'s own disk: kept between boots, made when missing; `run --fresh` and
 /// `cargo xtask disk` make a new one. Apart from the tests' disk, which they make anew each
 /// time: what was saved under `run` stayed only until the next test.
@@ -922,7 +932,12 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             "usb-kbd,id=kbd",
             "-device",
             "usb-tablet",
-        ]);
+        ])
+        // a USB stick (mass storage, bulk-only SCSI) for the USB pipes' test
+        // (`usbtest`), after the keyboard and tablet so their ports stay the same.
+        .arg("-drive")
+        .arg(format!("file={},if=none,id=u0,format=raw", usb_stick().display()))
+        .args(["-device", "usb-storage,drive=u0"]);
     match accel() {
         Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
         None => cmd.args(["-cpu", "cortex-a72"]),
@@ -4510,6 +4525,12 @@ fn qemu_net_steps() -> Vec<Step<'static>> {
         Step::Expect("via DHCP"),
         Step::Send("hostname seos\r"),
         Step::Expect("> "),
+        // ADR-49: USB pipes, with a stand-in class driver and QEMU's USB stick.
+        Step::Send("usbtest\r"),
+        Step::Expect("usbtest: a HID device's endpoint: Err(NotPermitted)"),
+        Step::Expect("usbtest: INQUIRY: QEMU QEMU HARDDISK"),
+        Step::Expect("status 0"),
+        Step::Expect("> "),
     ]
 }
 
@@ -6138,6 +6159,7 @@ const BENCH_COMMANDS: &[&str] = &[
     "ptytest",
     "fscrash",
     "blkcrash",
+    "usbtest",
     "mkbig",
     "netbench",
     "netcrash",

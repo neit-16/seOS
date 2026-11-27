@@ -25,8 +25,37 @@
 
 Key repeat is `usb`'s, on its own alarm from `devices` (`devices::ALARM` with `len` = 3, `CAP_USB_ALARM`).
 
+## USB pipes
+
+Class drivers in other processes move data on the bulk and interrupt endpoints of USB devices `usb` does not use itself (anything but the HID keyboards and pointers). The first user will be USB mass storage; the test is `usbtest` (in `bench`), which sends SCSI INQUIRY to QEMU's `usb-storage`.
+
+**Who:** root's programs only (and `init`'s services, which run as root). A program asks `init` for a handle (`init::USB_CONNECT`): `init` refuses any other uid, then puts a handle to `usb` at `CAP_USB` and maps a session of `SHM_USB_SIZE` (4 KiB) at `SHM_USB` in the program and in `usb`. `usb` checks the uid in the badge again on every request.
+
+| `control` code | `offset` | `len` | Reply |
+|---|---|---|---|
+| `usb::LIST` (1) | 0 | 0 | How many `DEVICE_LEN` (32-byte) records `usb` wrote into the session |
+| `usb::TRANSFER` (2) | slot \| endpoint << 8 (bit 7: IN) | bytes, at most 4 KiB | The bytes moved, once the transfer ended |
+
+A `LIST` record: slot, port, class, subclass, protocol, endpoint count (at most 4), two zero bytes, vendor and product (u16 LE), four zero bytes; then per endpoint its address, attributes (2 bulk, 3 interrupt) and max packet size (u16 LE). HID devices are listed (class 3) but refused.
+
+`TRANSFER` sends the session's first `len` bytes (OUT) or receives up to `len` bytes into it (IN). The caller waits until the transfer ends; a device that sends nothing keeps it waiting. Errors:
+
+| Status | When |
+|---|---|
+| `NotPermitted` | Not root; or a HID device |
+| `NotFound` | No such device or endpoint |
+| `TooLarge` | `len` over 4 KiB |
+| `WouldBlock` | A transfer is already in flight on that endpoint |
+| `Refused` | The device stalled, or another USB error (the class driver decides what next) |
+| `Closed` | The device was unplugged, or `usb` ended (its pending callers all get it) |
+
+`libos::usb` wraps it: `connect`, `list`, `send`, `receive`.
+
+The driver configures the first interface (alternate setting 0) that is neither HID nor a hub: its bulk and interrupt endpoints, up to four, each with a transfer ring and a one-page buffer in `usb`'s DMA region. `usb` copies between that buffer and the session.
+
 ## Restarts
 
 - **`usb`:** `init` turns off the controller's bus mastering and INTx before freeing it, and starts `usb` again at once (an exit code of 1, no controller, is left to `svcmgr`). The new `usb` resets the controller and enumerates the devices again; the ring and its positions are kept.
 - **`ui`:** the new `ui` maps the same page and goes on from `tail`; `init` gives `usb` a send cap to the new `ui`'s notification.
 - **`devices`:** `init` gives the new `devices` its send cap for `usb`'s alarm.
+- **USB pipes:** a new `usb` gets every connected program's session mapped again and the programs a new handle; their pending transfers ended with `Closed`, and they send them again. When a connected program ends, `init` marks it in `HidPage::ended` and signals `usb` (`NOTIFY_CLIENTS`): its pending transfers are dropped, nothing is written into its session.

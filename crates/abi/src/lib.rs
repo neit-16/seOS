@@ -59,6 +59,9 @@ pub const SHM_FS_SIZE: usize = 64 << 10;
 /// must cost at most 256 KiB; socket data moves 8 KiB per call.
 pub const SHM_NET: usize = 0x20_0004_0000;
 pub const SHM_NET_SIZE: usize = 8 << 10;
+/// Session with `usb` (ADR-49), made by `init::USB_CONNECT`: one transfer's data.
+pub const SHM_USB: usize = 0x20_0005_0000;
+pub const SHM_USB_SIZE: usize = PAGE;
 /// Server side: the session region of client `i` (its process index, from the badge) is at
 /// `SESSIONS + i * SESSION_STRIDE`.
 pub const SESSIONS: usize = 0x30_0000_0000;
@@ -87,6 +90,8 @@ pub const CAP_SURFACE: usize = 11;
 /// Programs: their "ready" notification (ADR-30), which servers signal when a handle
 /// armed with `poll::ARM` is ready and `devices` at a `READY_AT` deadline (`libos::poll`).
 pub const CAP_READY: usize = 12;
+/// Handle to `usb` (USB pipes), once `init::USB_CONNECT` gave one (root only).
+pub const CAP_USB: usize = 13;
 /// Servers: send caps to each program's ready notification, at `READY_FIRST + client index`,
 /// badged with the server's `poll::FROM_*` bit. Servers have `SERVER_CNODE_BITS` CNodes.
 pub const READY_FIRST: usize = 256;
@@ -281,6 +286,9 @@ pub mod init {
     /// `CAP_REPLY_COUNT` reply objects at `CAP_REPLY_*`, from its own memory; services have
     /// theirs from the start. Asking again does nothing.
     pub const REPLIES: u64 = 35;
+    /// ADR-49, root only: a handle to `usb` at `CAP_USB` and a session at
+    /// `SHM_USB`, kept when `usb` starts again. Asking again does nothing.
+    pub const USB_CONNECT: u64 = 36;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
@@ -637,6 +645,17 @@ pub mod usb {
     pub const CAP_UI: usize = 2;
     /// `HidEvent::kind`: typed bytes, the low `len` bytes of `data`.
     pub const KEYS: u32 = 1;
+    /// `control` codes (USB pipes, `docs/ipc/usb.md`), root only. `LIST`: a `DEVICE_LEN`-byte
+    /// record per device in the session; reply: how many.
+    pub const LIST: u64 = 1;
+    /// `offset` = slot | endpoint << 8 (bit 7 of the endpoint: IN), `len` = bytes (at most
+    /// `SHM_USB_SIZE`): OUT sends the session's first `len` bytes, IN receives into it. Reply,
+    /// once the transfer ended: the bytes moved. Not on a HID device (`usb`'s own).
+    pub const TRANSFER: u64 = 2;
+    /// A `LIST` record: slot, port, class, subclass, protocol, endpoints (n ≤ 4), 2 zero
+    /// bytes, vendor and product (u16 LE), 4 zero bytes; then per endpoint its address,
+    /// attributes and max packet size (u16 LE).
+    pub const DEVICE_LEN: usize = 32;
     /// `HidEvent::kind`: a pointer report: `data` = x << 32 | y, `len` = buttons | wheel << 8
     /// (as `i8`), `max` = the device's x << 32 | y range.
     pub const POINTER: u32 = 2;
@@ -662,6 +681,9 @@ pub struct HidPage {
     pub tail: core::sync::atomic::AtomicU32,
     pub dropped: core::sync::atomic::AtomicU32,
     pub events: [HidEvent; usb::EVENTS],
+    /// Set by `init`: programs connected to `usb` that ended (bit = process
+    /// index), with a `NOTIFY_CLIENTS` signal to `usb`.
+    pub ended: [core::sync::atomic::AtomicU64; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<HidPage>() <= PAGE);

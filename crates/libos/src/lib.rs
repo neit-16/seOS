@@ -17,6 +17,7 @@ mod process;
 pub mod pty;
 pub mod stdio;
 pub mod sys;
+pub mod usb;
 
 pub use poll::{PollFd, Source, poll};
 pub use process::{

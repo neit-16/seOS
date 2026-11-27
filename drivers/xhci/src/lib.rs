@@ -1,5 +1,6 @@
-//! A minimal xHCI driver: only what USB keyboards and mice need. Devices on root ports
-//! (no hubs), the control endpoint and one interrupt-in endpoint each; events come through the
+//! A minimal xHCI driver: what USB keyboards and mice need, and (ADR-49) the
+//! bulk and interrupt endpoints of other devices, for class drivers in other processes. Devices
+//! on root ports (no hubs), the control endpoint and their endpoints; events come through the
 //! event ring and the controller's interrupt, never by polling. 64-bit registers are written
 //! as two 32-bit halves (VirtualBox refuses 64-bit accesses to some devices, ADR-24).
 //!
@@ -68,6 +69,33 @@ pub enum Kind {
     Keyboard,
     /// Another HID device (a tablet or mouse): reports follow its report descriptor.
     Pointer,
+    /// Not HID: its first interface's bulk and interrupt endpoints are configured
+    /// for `transfer`.
+    Other,
+}
+
+/// An endpoint of an `Other` device (from its endpoint descriptor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Number, and bit 7 for IN.
+    pub address: u8,
+    /// Bits 0-1: 2 bulk, 3 interrupt.
+    pub attributes: u8,
+    pub max_packet: u16,
+    pub interval: u8,
+}
+
+/// The size of one transfer: an endpoint's buffer is one page.
+pub const TRANSFER_MAX: usize = PAGE;
+
+/// A configured endpoint of an `Other` device: its transfer ring and buffer.
+struct Pipe {
+    address: u8,
+    dci: u8,
+    ring: Ring,
+    buf: (usize, u64),
+    /// The length of the transfer in flight.
+    busy: Option<u32>,
 }
 
 /// An enumerated HID device with its interrupt-in endpoint.
@@ -83,6 +111,11 @@ pub struct Device {
     pub id: (u16, u16),
     /// Subclass and protocol of each HID interface (1, 1: boot keyboard; 1, 2: boot mouse).
     pub interfaces: Vec<(u8, u8)>,
+    /// `Other`: the class, subclass and protocol of the interface used, and its endpoints.
+    pub class: (u8, u8, u8),
+    pub endpoints: Vec<Endpoint>,
+    pipes: Vec<Pipe>,
+    /// The HID interrupt-in endpoint's context index (0: none, an `Other` device).
     dci: u8,
     max_packet: u16,
     int_in: Ring,
@@ -96,6 +129,13 @@ pub enum Event {
     Report { slot: u8, data: Vec<u8> },
     /// A root port's connection changed (plugged or unplugged).
     Port { port: u8, connected: bool },
+    /// A `transfer` on an `Other` device ended: the bytes moved (and, IN, what came), or the
+    /// xHCI completion code.
+    Transfer {
+        slot: u8,
+        endpoint: u8,
+        result: Result<(u32, Vec<u8>), u32>,
+    },
 }
 
 /// A producer ring (command or transfer): TRBs and the cycle bit.
@@ -384,10 +424,14 @@ impl Xhci {
                 TRB_COMMAND_COMPLETION => self.done = Some((code, (control >> 24) as u8)),
                 TRB_TRANSFER_EVENT => {
                     let (slot, dci) = ((control >> 24) as u8, ((control >> 16) & 0x1f) as u8);
+                    if let Some(e) = self.pipe_done(slot, dci, code, status) {
+                        self.events.push(e);
+                        continue;
+                    }
                     let Some(i) = self
                         .devices
                         .iter()
-                        .position(|d| d.slot == slot && d.dci == dci)
+                        .position(|d| d.slot == slot && d.dci == dci && dci != 0)
                     else {
                         // The control endpoint (enumeration).
                         self.done = Some((code, slot));
@@ -427,6 +471,65 @@ impl Xhci {
                 _ => {}
             }
         }
+    }
+
+    /// A transfer event on a pipe of an `Other` device: what it moved.
+    fn pipe_done(&mut self, slot: u8, dci: u8, code: u32, status: u32) -> Option<Event> {
+        let d = self.devices.iter_mut().find(|d| d.slot == slot)?;
+        let p = d.pipes.iter_mut().find(|p| p.dci == dci)?;
+        let len = p.busy.take()?;
+        let result = match code {
+            CC_SUCCESS | CC_SHORT_PACKET => {
+                let n = len.saturating_sub(status & 0xff_ffff);
+                let data = if p.address & 0x80 != 0 {
+                    // SAFETY: the pipe's buffer page; the controller wrote `n` bytes.
+                    unsafe { core::slice::from_raw_parts(p.buf.0 as *const u8, n as usize) }
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((n, data))
+            }
+            c => Err(c),
+        };
+        Some(Event::Transfer {
+            slot,
+            endpoint: p.address,
+            result,
+        })
+    }
+
+    /// Starts a transfer on endpoint `endpoint` (bit 7: IN) of the `Other` device in `slot`:
+    /// `out` is sent (OUT), or up to `len` bytes are received (IN). One at a time per endpoint;
+    /// it ends with `Event::Transfer`.
+    pub fn transfer(
+        &mut self,
+        slot: u8,
+        endpoint: u8,
+        out: &[u8],
+        len: usize,
+    ) -> Result<(), Error> {
+        let d = self.devices.iter_mut().find(|d| d.slot == slot);
+        let p = d
+            .and_then(|d| d.pipes.iter_mut().find(|p| p.address == endpoint))
+            .ok_or(Error::Unsupported)?;
+        if p.busy.is_some() || len > TRANSFER_MAX || out.len() > TRANSFER_MAX {
+            return Err(Error::NoMemory);
+        }
+        let len = if endpoint & 0x80 == 0 {
+            // SAFETY: the pipe's buffer page, which the controller reads only once rung.
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), p.buf.0 as *mut u8, out.len()) };
+            out.len()
+        } else {
+            len
+        } as u32;
+        // Normal TRB: interrupt on completion (bit 5) and on short packets (bit 2).
+        p.ring
+            .push(p.buf.1, len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
+        p.busy = Some(len);
+        let dci = p.dci;
+        self.w32(self.db + 4 * slot as usize, dci as u32);
+        Ok(())
     }
 
     /// Waits for the next command completion or control transfer event.
@@ -537,7 +640,9 @@ impl Xhci {
         match self.setup_device(slot, port, speed, wait, delay) {
             Ok(d) => {
                 self.devices.push(d);
-                self.queue_report(self.devices.len() - 1);
+                if self.devices.last().unwrap().kind != Kind::Other {
+                    self.queue_report(self.devices.len() - 1);
+                }
                 Ok(self.devices.last().unwrap())
             }
             Err(e) => {
@@ -623,7 +728,35 @@ impl Xhci {
         let config =
             unsafe { core::slice::from_raw_parts(ctrl as *const u8, total as usize) }.to_vec();
         let interfaces = hid_interfaces(&config);
-        let hid = parse_config(&config).ok_or(Error::Unsupported)?;
+        let Some(hid) = parse_config(&config) else {
+            let other = parse_other(&config).ok_or(Error::Unsupported)?;
+            read(self, &mut ep0, [0x00, 9, other.config, 0, 0, 0, 0, 0], wait)?;
+            let mut pages = pages;
+            let pipes = self.configure_pipes(
+                (slot, port, speed),
+                (input, input_pa),
+                &other.endpoints,
+                &mut pages,
+                wait,
+            )?;
+            return Ok(Device {
+                slot,
+                port,
+                kind: Kind::Other,
+                report_descriptor: Vec::new(),
+                interval_ms: 0,
+                id,
+                interfaces,
+                class: other.class,
+                endpoints: other.endpoints,
+                pipes,
+                dci: 0,
+                max_packet: 0,
+                int_in: Ring::new(int_page),
+                pages,
+                report_buf,
+            });
+        };
         read(self, &mut ep0, [0x00, 9, hid.config, 0, 0, 0, 0, 0], wait)?;
         let iface = hid.interface;
         let mut report_descriptor = Vec::new();
@@ -685,12 +818,70 @@ impl Xhci {
             interval_ms: interval_ms.max(1),
             id,
             interfaces,
+            class: (3, 0, 0),
+            endpoints: Vec::new(),
+            pipes: Vec::new(),
             dci,
             max_packet: hid.max_packet,
             int_in,
             pages,
             report_buf,
         })
+    }
+
+    /// Configure Endpoint for an `Other` device: a transfer ring and a buffer page per bulk or
+    /// interrupt endpoint (isochronous ones are left out).
+    fn configure_pipes(
+        &mut self,
+        (slot, port, speed): (u8, u8, u32),
+        (input, input_pa): (usize, u64),
+        endpoints: &[Endpoint],
+        pages: &mut Vec<usize>,
+        wait: &mut dyn FnMut(),
+    ) -> Result<Vec<Pipe>, Error> {
+        let ctx = self.ctx;
+        let mut pipes = Vec::new();
+        for e in endpoints {
+            let (ring, buf) = (self.page()?, self.page()?);
+            pages.extend([ring.0, buf.0]);
+            let dci = (e.address & 0xf) * 2 + (e.address >> 7);
+            pipes.push(Pipe {
+                address: e.address,
+                dci,
+                ring: Ring::new(ring),
+                buf,
+                busy: None,
+            });
+        }
+        let last = pipes.iter().map(|p| p.dci).max().unwrap_or(1);
+        // SAFETY: the device's input context page.
+        unsafe { core::ptr::write_bytes(input as *mut u8, 0, PAGE) };
+        let add = pipes.iter().fold(1u32, |m, p| m | 1 << p.dci);
+        w32_at(input + 4, add);
+        let slot_ctx = input + ctx;
+        w32_at(slot_ctx, speed << 20 | (last as u32) << 27);
+        w32_at(slot_ctx + 4, (port as u32) << 16);
+        for (p, e) in pipes.iter().zip(endpoints) {
+            let ep = input + (p.dci as usize + 1) * ctx;
+            let input_dir = e.address & 0x80 != 0;
+            let interrupt = e.attributes & 3 == 3;
+            // Types: 2 bulk OUT, 6 bulk IN, 3 interrupt OUT, 7 interrupt IN.
+            let ty = if interrupt { 3 } else { 2 } | (input_dir as u32) << 2;
+            let interval = match (interrupt, speed >= 3) {
+                (false, _) => 0,
+                (true, true) => (e.interval as u32).clamp(1, 16) - 1,
+                (true, false) => (e.interval.max(1) as u32 * 8).ilog2(),
+            };
+            let mp = e.max_packet as u32 & 0x7ff;
+            w32_at(ep, interval << 16);
+            w32_at(ep + 4, 3 << 1 | ty << 3 | mp << 16);
+            w32_at(ep + 8, p.ring.pa as u32 | 1);
+            w32_at(ep + 12, (p.ring.pa >> 32) as u32);
+            let esit = if interrupt { mp << 16 } else { 0 };
+            w32_at(ep + 16, mp | esit);
+        }
+        self.command(input_pa, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24, wait)?;
+        Ok(pipes)
     }
 
     /// Asks device `i` for its next report.
@@ -729,6 +920,55 @@ fn hid_interfaces(c: &[u8]) -> Vec<(u8, u8)> {
         i += c[i] as usize;
     }
     out
+}
+
+/// The first non-HID interface (alternate setting 0) and its bulk and interrupt endpoints.
+struct Other {
+    config: u8,
+    class: (u8, u8, u8),
+    endpoints: Vec<Endpoint>,
+}
+
+/// At most this many endpoints are configured on one device.
+const MAX_PIPES: usize = 4;
+
+fn parse_other(c: &[u8]) -> Option<Other> {
+    let config = *c.get(5)?;
+    let mut found: Option<Other> = None;
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let (len, kind) = (c[i] as usize, c[i + 1]);
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        match kind {
+            // Interface: the first one that is not HID (class 3) nor a hub (9), alternate 0.
+            4 if len >= 9 => {
+                if found.as_ref().is_some_and(|f| !f.endpoints.is_empty()) {
+                    break;
+                }
+                found = (d[3] == 0 && d[5] != 3 && d[5] != 9).then(|| Other {
+                    config,
+                    class: (d[5], d[6], d[7]),
+                    endpoints: Vec::new(),
+                });
+            }
+            5 if len >= 7 && d[3] & 3 >= 2 => {
+                if let Some(o) = found.as_mut().filter(|o| o.endpoints.len() < MAX_PIPES) {
+                    o.endpoints.push(Endpoint {
+                        address: d[2] & 0x8f,
+                        attributes: d[3],
+                        max_packet: u16::from_le_bytes([d[4], d[5]]),
+                        interval: d[6],
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    found.filter(|o| !o.endpoints.is_empty() && o.endpoints.iter().all(|e| e.address & 0xf != 0))
 }
 
 /// The HID interface found in a configuration descriptor.
@@ -818,10 +1058,32 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_mass_storage_endpoints() {
+        // QEMU's usb-storage (high speed): interface 0, class 8 (SCSI, bulk-only), bulk IN 1
+        // and bulk OUT 2 of 512 bytes.
+        let c = [
+            9, 2, 32, 0, 1, 1, 0, 0xc0, 50, //
+            9, 4, 0, 0, 2, 8, 6, 0x50, 0, //
+            7, 5, 0x81, 2, 0, 2, 0, //
+            7, 5, 0x02, 2, 0, 2, 0,
+        ];
+        assert!(parse_config(&c).is_none());
+        let o = parse_other(&c).unwrap();
+        assert_eq!((o.config, o.class), (1, (8, 6, 0x50)));
+        let eps: Vec<(u8, u8, u16)> = o
+            .endpoints
+            .iter()
+            .map(|e| (e.address, e.attributes, e.max_packet))
+            .collect();
+        assert_eq!(eps, [(0x81, 2, 512), (0x02, 2, 512)]);
+    }
+
+    #[test]
     fn a_hub_is_not_a_hid_device() {
         let c = [
             9, 2, 25, 0, 1, 1, 0, 0xe0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 2, 0, 12,
         ];
         assert!(parse_config(&c).is_none());
+        assert!(parse_other(&c).is_none());
     }
 }
