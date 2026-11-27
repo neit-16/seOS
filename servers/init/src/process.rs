@@ -1607,11 +1607,12 @@ impl Processes {
 
     /// A system service ended. ADR-46: whether and when it starts again is
     /// `svcmgr`'s to say (`SVC_SET`); `init` keeps only what cannot wait for it: `devices` (the
-    /// timer `svcmgr` sleeps on) and `blk` at once, `svcmgr` itself a second later, and the
-    /// console's login while there is no `svcmgr` to ask. `blk` (ADR-48): `fs` waits
-    /// for it, and `svcmgr` may wait for `fs`; and on VirtualBox a disk left with completions
-    /// unread holds its shared line up until a driver resets it, an interrupt loop that leaves
-    /// a program such as `svcmgr` no CPU.
+    /// timer `svcmgr` sleeps on) and the drivers with an interrupt (`blk`, `nic`) at once,
+    /// `svcmgr` itself a second later, and the console's login while there is no `svcmgr` to
+    /// ask. The drivers (ADR-48; `nic`): `fs` waits for `blk`, and `svcmgr`
+    /// may wait for `fs`; and on VirtualBox a device left with work unread holds its shared line
+    /// up until a driver resets it, an interrupt loop that leaves a program such as `svcmgr` no
+    /// CPU.
     fn service_ended(&mut self, which: crate::services::Which, code: i64) {
         use crate::services::Which;
         let Some(i) = self.services.iter().position(|s| s.which == which) else {
@@ -1623,8 +1624,8 @@ impl Processes {
         }
         match which {
             Which::Devices => self.restart_service(which),
-            // 1: it found no disk at start; svcmgr's backoff and limit then, not a loop here.
-            Which::Blk if code != 1 => self.restart_service(which),
+            // 1: it found no disk or card at start; svcmgr's backoff and limit then, not a loop.
+            Which::Blk | Which::Nic(_) if code != 1 => self.restart_service(which),
             Which::Svcmgr => {
                 log::warn!("svcmgr ended with {code}; starting it again in 1 s");
                 // Its backoffs died with it: down again, for the next one to start them.
@@ -2818,7 +2819,7 @@ impl Processes {
                     .map(|s| (s.which, s.index))
                 {
                     None => Response::err(Status::NotFound),
-                    // Running: started again already (`devices`, `blk`: by `init`, at once), so
+                    // Running: started again already (`devices`, `blk`, `nic`: by `init`, at once), so
                     // svcmgr's later decision about the one that ended does not apply.
                     Some((_, Some(_))) => Response::ok(0),
                     Some((which, _)) => {
@@ -2941,7 +2942,11 @@ impl Processes {
             abi::init::KILL => match self.find(req.offset) {
                 Some(i)
                     if self.procs[i].as_ref().is_some_and(|t| {
-                        t.kind == Kind::Program && (p.uid == 0 || t.uid == p.uid)
+                        // Test builds: root may also end a driver, as a crash.
+                        let driver = cfg!(feature = "selftest")
+                            && p.uid == 0
+                            && matches!(t.kind, Kind::Nic(_) | Kind::Blk);
+                        driver || t.kind == Kind::Program && (p.uid == 0 || t.uid == p.uid)
                     }) =>
                 {
                     self.end(i, abi::init::KILLED);

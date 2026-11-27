@@ -223,6 +223,7 @@ fn main(args: libos::Args) -> i64 {
         Ok(c) => c,
         Err(e) => {
             eprintln!("nic: {e}");
+            // 1 (not a crash): init leaves the restart to svcmgr's backoff.
             return 1;
         }
     };

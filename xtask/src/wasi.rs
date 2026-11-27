@@ -1104,9 +1104,12 @@ pub fn apps() -> Result {
     }
     let wrote = start.elapsed().as_secs_f64();
     // A transaction of 3,000,000 more rows, killed half-way: the journal it left rolls it back.
+    // on a busy host the journal came after `wait` (the earlier flake): up to 4 s
+    // more, a second at a time, only while it is not there (the shell has `||`, no loops).
+    let more = "ls /root/sql/k.db-journal || sleep 1; ".repeat(4);
     let out = ssh(&format!(
         "{} \"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000000) \
-         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep {wait}; ls /root/sql; kill {victim}; echo killed=$?",
+         INSERT INTO t(v) SELECT hex(randomblob(16)) FROM c;\" & sleep {wait}; {more}ls /root/sql; kill {victim}; echo killed=$?",
         sql.replacen("run ", "wasm ", 1)
     ))?;
     if !out.contains("k.db-journal") || !out.contains("killed=0") {

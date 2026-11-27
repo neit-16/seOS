@@ -4232,6 +4232,15 @@ fn demo_steps<'a>(
         Step::Expect("3 sent, 3 received"),
         // ping reads the keyboard (for Ctrl+C) until it ends: wait for the prompt.
         Step::Expect("> "),
+        // the card's driver crashes; init starts it again at once (on VirtualBox,
+        // a card left with frames unread held its shared line up and svcmgr never ran).
+        // init logs the restart before it answers the kill.
+        Step::Send("kill nic; echo kill-code=$?\r"),
+        Step::Expect("nic0 started again"),
+        Step::Expect("kill-code=0"),
+        Step::Send("ping -c 3 10.0.2.2\r"),
+        Step::Expect("reply from 10.0.2.2"),
+        Step::Expect("> "),
         Step::Online("ping -c 6 8.8.8.8\r", "reply from 8.8.8.8"),
         Step::Expect("ping statistics"),
         Step::Expect("> "),
