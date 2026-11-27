@@ -1,33 +1,13 @@
-//! USB input in `ui` (ADR-3): the xHCI controller, HID keyboards (their bytes join
-//! the serial console's input) and pointers (events for `ui::MOUSE`).
+//! Keyboard and pointer input from the `usb` process (ADR-49; the controller was
+//! driven here), read from the `HidPage` both share; and `ui`'s own timers.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::time::Duration;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use libos::sel4 as sys;
-use usb_hid::{Keyboard, Mouse, Pointer};
-use xhci::{Event, Kind, Xhci};
-
-/// Key repeat: first after 500 ms, then 30 per second.
-const REPEAT_DELAY_US: u64 = 500_000;
-const REPEAT_EVERY_US: u64 = 33_000;
-/// How long a USB command may take before `wait` gives up once.
-const WAIT_US: u64 = 50_000;
+use abi::usb::{EVENTS, KEYS, POINTER};
+use usb_hid::Mouse;
 
 pub fn now_us() -> u64 {
     libos::now().as_micros() as u64
-}
-
-fn ipc() -> &'static mut sys::seL4_IPCBuffer {
-    // SAFETY: init maps the IPC buffer there; ui is single-threaded.
-    unsafe { &mut *(abi::IPC_BUFFER as *mut sys::seL4_IPCBuffer) }
-}
-
-/// Acknowledges the xHCI line (a signal to `init` if the line is shared, ADR-24).
-fn ack_irq() {
-    ipc().seL4_IRQHandler_Ack(abi::CAP_USB_IRQ as sys::seL4_Word);
 }
 
 /// Asks `devices` to signal `ui` (`NOTIFY_TIMER`) in `us` microseconds.
@@ -36,181 +16,45 @@ pub fn alarm(us: u64) {
     let _ = devices.call(ipc::Op::Control, abi::devices::ALARM, us.max(1), 2);
 }
 
-/// Blocks until the controller interrupts or `WAIT_US` passes. Other signals that arrive
-/// meanwhile are added to `saved`, for `ui` to handle afterwards.
-fn wait(saved: &mut u64) {
-    ack_irq();
-    alarm(WAIT_US);
-    loop {
-        let (_, bits) = ipc().seL4_Wait(abi::CAP_NOTIFICATION as sys::seL4_Word);
-        let bits = bits & !abi::NOTIFY_BADGE;
-        *saved |= bits & !(abi::NOTIFY_USB | abi::NOTIFY_TIMER);
-        if bits & (abi::NOTIFY_USB | abi::NOTIFY_TIMER) != 0 {
-            return;
-        }
-    }
+fn page() -> &'static abi::HidPage {
+    // SAFETY: init maps the HidPage there before starting ui; it is all atomics.
+    unsafe { &*(abi::usb::PAGE_AT as *const abi::HidPage) }
 }
 
-pub struct Usb {
-    xhci: Xhci,
-    keyboard: Keyboard,
-    /// Pointer devices and their report layouts, by slot.
-    pointers: Vec<(u8, Pointer)>,
-    /// The key that repeats while held, and when it repeats next.
-    pub repeat: Option<(u8, u64)>,
+pub enum Event {
+    /// Typed bytes, and when the interrupt behind them came.
+    Keys(u64, [u8; 8], usize),
+    Pointer(u64, Mouse, (u32, u32)),
 }
 
-/// What a burst of USB events produced.
-#[derive(Default)]
-pub struct Input {
-    pub bytes: Vec<u8>,
-    pub mice: Vec<Mouse>,
-    pub max: Vec<(u32, u32)>,
-}
-
-/// The controller's DMA memory: 64 KiB used on QEMU with a keyboard and a tablet,
-/// so 512 KiB leaves room for more devices; was 2 MiB (`abi::DMA_SIZE`).
-const DMA_LEN: usize = 512 << 10;
-
-impl Usb {
-    /// Finds the xHCI controller, starts it and sets up what is plugged in. `saved` collects
-    /// other signals meanwhile.
-    pub fn start(saved: &mut u64, log: &mut dyn FnMut(&str)) -> Result<Usb, String> {
-        let mut list = [abi::PciInfo::default(); 32];
-        let n = libos::sys::pci_devices(&mut list).map_err(|e| format!("PCI list: {e:?}"))?;
-        let dev = list[..n]
-            .iter()
-            .find(|d| d.class == 0x0c0330)
-            .ok_or_else(|| String::from("no xHCI controller on the PCIe bus"))?;
-        let mmio = libos::sys::map_pci(dev.bdf, 0).map_err(|e| format!("BAR 0: {e:?}"))?;
-        let dma_pa = libos::sys::dma_alloc(DMA_LEN).map_err(|e| format!("DMA: {e:?}"))?;
-        libos::sys::pci_irq(dev.irq).map_err(|e| format!("IRQ: {e:?}"))?;
-        let mut delay = |ms: u32| {
-            let _ = libos::sleep(Duration::from_millis(ms as u64));
-        };
-        // SAFETY: init mapped BAR 0 at `mmio` and the DMA region at abi::DMA for ui.
-        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, DMA_LEN, &mut delay) }
-            .map_err(|e| format!("controller: {e:?}"))?;
-        log(&format!(
-            "ui: xHCI {:04x}:{:04x}, {} ports, irq {}",
-            dev.vendor,
-            dev.device,
-            xhci.ports(),
-            dev.irq
-        ));
-        let mut usb = Usb {
-            xhci,
-            keyboard: Keyboard::default(),
-            pointers: Vec::new(),
-            repeat: None,
-        };
-        let ports: Vec<u8> = (1..=usb.xhci.ports())
-            .filter(|&p| usb.xhci.connected(p))
-            .collect();
-        for port in ports.into_iter().rev() {
-            usb.attach(port, saved, log);
-        }
-        log(&format!(
-            "ui: xHCI DMA: {} of {} KiB used",
-            usb.xhci.dma_used() >> 10,
-            DMA_LEN >> 10
-        ));
-        ack_irq();
-        Ok(usb)
-    }
-
-    fn attach(&mut self, port: u8, saved: &mut u64, log: &mut dyn FnMut(&str)) {
-        let mut delay = |ms: u32| {
-            let _ = libos::sleep(Duration::from_millis(ms as u64));
-        };
-        let speed = self.xhci.speed(port);
-        match self.xhci.enumerate(port, &mut || wait(saved), &mut delay) {
-            Ok(d) => {
-                let (slot, kind, interval) = (d.slot, d.kind, d.interval_ms);
-                let detail = format!(
-                    "{:04x}:{:04x}, HID {:?}, slot {slot}, report {} bytes",
-                    d.id.0,
-                    d.id.1,
-                    d.interfaces,
-                    d.report_descriptor.len()
-                );
-                let what = match kind {
-                    Kind::Keyboard => "keyboard",
-                    Kind::Pointer => match Pointer::parse(&d.report_descriptor) {
-                        Some(p) => {
-                            let what = if p.absolute { "tablet" } else { "mouse" };
-                            self.pointers.push((slot, p));
-                            what
-                        }
-                        None => "pointer (report not understood)",
-                    },
+/// The events `usb` put in the ring since the last call, oldest first.
+pub fn take() -> alloc::vec::Vec<Event> {
+    let p = page();
+    let (head, mut tail) = (p.head.load(Acquire), p.tail.load(Relaxed));
+    let mut out = alloc::vec::Vec::new();
+    while tail != head {
+        let e = &p.events[tail as usize % EVENTS];
+        let (at, len, data) = (
+            e.at_us.load(Relaxed),
+            e.len.load(Relaxed),
+            e.data.load(Relaxed),
+        );
+        match e.kind.load(Relaxed) {
+            KEYS => out.push(Event::Keys(at, data.to_le_bytes(), (len as usize).min(8))),
+            POINTER => {
+                let max = e.max.load(Relaxed);
+                let m = Mouse {
+                    x: (data >> 32) as u32,
+                    y: data as u32,
+                    buttons: len as u8,
+                    wheel: (len >> 8) as u8 as i8,
                 };
-                log(&format!(
-                    "ui: USB {what} on port {port} ({detail}, every {interval} ms)"
-                ));
+                out.push(Event::Pointer(at, m, ((max >> 32) as u32, max as u32)));
             }
-            Err(xhci::Error::Unsupported) => log(&format!(
-                "ui: USB device on port {port} is not a keyboard or mouse"
-            )),
-            Err(e) => log(&format!(
-                "ui: USB device on port {port} (speed {speed}): {e:?}"
-            )),
+            _ => {}
         }
+        tail = tail.wrapping_add(1);
     }
-
-    /// After the controller's interrupt: reports become bytes and pointer events; plugged and
-    /// unplugged devices are set up or forgotten.
-    pub fn interrupt(&mut self, saved: &mut u64, log: &mut dyn FnMut(&str)) -> Input {
-        self.xhci.handle_interrupt();
-        let mut input = Input::default();
-        for e in self.xhci.take_events() {
-            match e {
-                Event::Report { slot, data } => {
-                    if let Some((_, p)) = self.pointers.iter().find(|p| p.0 == slot) {
-                        if let Some(m) = p.report(&data) {
-                            input.mice.push(m);
-                            input.max.push(p.max);
-                        }
-                    } else {
-                        let held = self.keyboard.report(&data, &mut input.bytes);
-                        self.repeat = match (held, self.repeat) {
-                            (None, _) => None,
-                            (Some(k), Some((r, at))) if k == r => Some((r, at)),
-                            (Some(k), _) => {
-                                alarm(REPEAT_DELAY_US);
-                                Some((k, now_us() + REPEAT_DELAY_US))
-                            }
-                        };
-                    }
-                }
-                Event::Port {
-                    port,
-                    connected: true,
-                } => self.attach(port, saved, log),
-                Event::Port { port, .. } => {
-                    self.xhci.remove(port, &mut || wait(saved));
-                    self.pointers
-                        .retain(|(slot, _)| self.xhci.devices.iter().any(|d| d.slot == *slot));
-                    self.repeat = None;
-                    log(&format!("ui: USB device on port {port} unplugged"));
-                }
-            }
-        }
-        ack_irq();
-        input
-    }
-
-    /// `NOTIFY_TIMER`: the bytes of a held key, if its repeat is due.
-    pub fn tick(&mut self, out: &mut Vec<u8>) {
-        let Some((key, at)) = self.repeat else { return };
-        let now = now_us();
-        if now + 1000 < at {
-            // An earlier alarm (devices keeps one per client, the soonest): ask again.
-            alarm(at - now);
-            return;
-        }
-        self.keyboard.bytes(key, out);
-        self.repeat = Some((key, now + REPEAT_EVERY_US));
-        alarm(REPEAT_EVERY_US);
-    }
+    p.tail.store(tail, Release);
+    out
 }

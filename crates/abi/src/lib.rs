@@ -149,14 +149,13 @@ pub const CAP_INIT_ALARM: usize = 22;
 /// `devices` only: a send cap to `net`'s notification (`NOTIFY_TIMER`), for `ALARM` with
 /// `len` = 1.
 pub const CAP_NET_ALARM: usize = 23;
-/// `ui` only: the xHCI controller's IRQ handler (`CAP_IRQ` is the UART's).
-pub const CAP_USB_IRQ: usize = 24;
+/// `devices` only: a send cap to `usb`'s notification (`NOTIFY_TIMER`), for `ALARM`
+/// with `len` = 3.
+pub const CAP_USB_ALARM: usize = 24;
 /// `devices` only: a send cap to `ui`'s notification (`NOTIFY_TIMER`), for `ALARM` with `len` = 2.
 pub const CAP_UI_ALARM: usize = 25;
-/// `ui` only: the xHCI controller interrupted.
+/// `ui` only: `usb` put input events in the `HidPage`.
 pub const NOTIFY_USB: u64 = 64;
-/// `ui` only: `devices` is up (`init` gave `ui` its `CAP_DEVICES`): start USB.
-pub const NOTIFY_USB_START: u64 = 128;
 /// `init`'s own notification: PCIe INTx line `i` fired while several drivers share it
 ///; `init` signals each of them.
 pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
@@ -350,7 +349,8 @@ pub mod devices {
     /// Resets the machine (PSCI SYSTEM_RESET). No reply.
     pub const REBOOT: u64 = 4;
     /// `offset` = microseconds: then `fs` is signalled (`NOTIFY_TIMER` through `CAP_ALARM`), or
-    /// `net` if `len` = 1 (`CAP_NET_ALARM`), `ui` if `len` = 2 (`CAP_UI_ALARM`). Replies at once; `fs` uses it to write cached data
+    /// `net` if `len` = 1 (`CAP_NET_ALARM`), `ui` if `len` = 2 (`CAP_UI_ALARM`), `usb` if `len` =
+    /// 3 (`CAP_USB_ALARM`). Replies at once; `fs` uses it to write cached data
     /// back within a second, `net` for TCP/IP timers. System processes only.
     pub const ALARM: u64 = 7;
     /// Reply: 8 random bytes (salts, tokens).
@@ -624,6 +624,47 @@ pub struct NicPage {
     pub rx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
     pub tx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
 }
+
+/// ADR-49: the USB host's process (`usb`: xHCI, HID) hands keyboard and pointer
+/// input to `ui` through a `HidPage` at `PAGE_AT` in both, `init`'s, so it outlives either
+/// starting again. One writer (`usb`: `head`), one reader (`ui`: `tail`); `usb` rings `ui`
+/// (`NOTIFY_USB`) after it moves `head`.
+pub mod usb {
+    pub const PAGE_AT: usize = 0x40_0009_0000;
+    /// Events the ring holds; more while `ui` is behind are dropped (counted in `dropped`).
+    pub const EVENTS: usize = 64;
+    /// In `usb`: a send cap to `ui`'s notification (`NOTIFY_USB`).
+    pub const CAP_UI: usize = 2;
+    /// `HidEvent::kind`: typed bytes, the low `len` bytes of `data`.
+    pub const KEYS: u32 = 1;
+    /// `HidEvent::kind`: a pointer report: `data` = x << 32 | y, `len` = buttons | wheel << 8
+    /// (as `i8`), `max` = the device's x << 32 | y range.
+    pub const POINTER: u32 = 2;
+}
+
+/// One input event (`usb::KEYS`, `usb::POINTER`).
+#[repr(C)]
+#[derive(Default)]
+pub struct HidEvent {
+    /// When the controller's interrupt came (µs, the counter every process reads): input
+    /// latency is measured from it.
+    pub at_us: core::sync::atomic::AtomicU64,
+    pub kind: core::sync::atomic::AtomicU32,
+    pub len: core::sync::atomic::AtomicU32,
+    pub data: core::sync::atomic::AtomicU64,
+    pub max: core::sync::atomic::AtomicU64,
+}
+
+#[repr(C)]
+pub struct HidPage {
+    /// Events written (`usb`), events read (`ui`); slot `n % EVENTS`.
+    pub head: core::sync::atomic::AtomicU32,
+    pub tail: core::sync::atomic::AtomicU32,
+    pub dropped: core::sync::atomic::AtomicU32,
+    pub events: [HidEvent; usb::EVENTS],
+}
+
+const _: () = assert!(core::mem::size_of::<HidPage>() <= PAGE);
 
 /// Where `net` maps its `NetPage`.
 pub const NET_PAGE: usize = 0x40_0006_0000;

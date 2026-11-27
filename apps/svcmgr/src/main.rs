@@ -155,17 +155,21 @@ fn ids_of(user: &str) -> Option<(u32, u32)> {
     })
 }
 
-fn start(d: &mut Daemon) {
+/// Starts `d`; `announce` says so once `STATE` has its pid (`save`): a `svcmgr` killed after
+/// the line is printed takes the new pid over, not a stale one.
+/// shortcut: a crash between the spawn and `save` still leaves the daemon unknown to the next
+/// `svcmgr`, which starts a second one; upgrade: `ps` with parents, adopt children by program.
+fn start(d: &mut Daemon) -> bool {
     let Some((uid, gid)) = ids_of(&d.user) else {
         eprintln!("svcmgr: {}: no user {}", d.name, d.user);
-        return;
+        return false;
     };
     let path = format!("/var/log/{}.log", d.name);
     let log = match fs::File::append(&path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("svcmgr: {path}: {e:?}");
-            return;
+            return false;
         }
     };
     let out = Stdio::Handle(log.handle());
@@ -180,11 +184,20 @@ fn start(d: &mut Daemon) {
         .spawn()
     {
         Ok(pid) => {
-            println!("svcmgr: started {} (pid {pid}, user {})", d.name, d.user);
             d.pid = Some(pid);
             d.log = Some(log);
+            true
         }
-        Err(e) => eprintln!("svcmgr: cannot start {}: {e:?}", d.name),
+        Err(e) => {
+            eprintln!("svcmgr: cannot start {}: {e:?}", d.name);
+            false
+        }
+    }
+}
+
+fn announce(d: &Daemon) {
+    if let Some(pid) = d.pid {
+        println!("svcmgr: started {} (pid {pid}, user {})", d.name, d.user);
     }
 }
 
@@ -342,10 +355,11 @@ fn main(_args: libos::Args) -> i64 {
         }
         services = systems(&policy);
     }
-    for d in daemons.iter_mut().filter(|d| d.pid.is_none()) {
-        start(d);
-    }
+    let started: Vec<usize> = (0..daemons.len())
+        .filter(|&i| daemons[i].pid.is_none() && start(&mut daemons[i]))
+        .collect();
     save(&daemons);
+    started.iter().for_each(|&i| announce(&daemons[i]));
     // Restarts waiting for their backoff, while `WAIT` goes on for the others.
     let mut due: Vec<(Duration, Due)> = Vec::new();
     loop {
@@ -362,8 +376,11 @@ fn main(_args: libos::Args) -> i64 {
                     refresh(&mut services, &policy);
                 }
                 Due::Daemon(i) => {
-                    start(&mut daemons[i]);
+                    let started = start(&mut daemons[i]);
                     save(&daemons);
+                    if started {
+                        announce(&daemons[i]);
+                    }
                 }
             }
         }
@@ -428,7 +445,10 @@ fn main(_args: libos::Args) -> i64 {
             save(&daemons);
             continue;
         }
-        start(d);
+        let started = start(d);
         save(&daemons);
+        if started {
+            announce(&daemons[j]);
+        }
     }
 }

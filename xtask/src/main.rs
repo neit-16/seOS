@@ -680,6 +680,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("FS_ELF", app_elf("fs"))
         .env("NIC_ELF", app_elf("nic"))
         .env("BLK_ELF", app_elf("blk"))
+        .env("USB_ELF", app_elf("usb"))
         .env("LOGIN_SHA256", digest("login").0)
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
@@ -750,6 +751,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "nic",
             "-p",
             "blk",
+            "-p",
+            "usb",
             "-p",
             "fetch",
             "-p",
@@ -3241,9 +3244,9 @@ fn qemu_usb_steps() -> Vec<Step<'static>> {
     // unplug the keyboard and plug it back; it works again.
     steps.extend([
         monitor("device_del kbd"),
-        Step::Expect("ui: USB device on port 5 unplugged"),
+        Step::Expect("usb: USB device on port 5 unplugged"),
         monitor("device_add usb-kbd,id=kbd"),
-        Step::Expect("ui: USB keyboard on port"),
+        Step::Expect("usb: USB keyboard on port"),
         Step::Expect("every 8 ms)"),
         type_text(t, "id > /tmp/k3\n"),
     ]);
@@ -5204,7 +5207,7 @@ fn budget(save: bool) -> Result {
             .map_err(|e| format!("{}: {e}", p.display()))
     };
     // The root task embeds the servers (and, in this self-test build, `demo`).
-    let embedded: u64 = ["ui", "fs", "devices", "nic", "blk", "demo"]
+    let embedded: u64 = ["ui", "fs", "devices", "nic", "blk", "usb", "demo"]
         .iter()
         .map(|a| size(&app_elf(a)))
         .sum::<Result<u64>>()?;

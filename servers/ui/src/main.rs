@@ -100,8 +100,6 @@ struct Ui {
     uart: Pl011,
     page: &'static UiPage,
     ttys: Vec<Option<Tty>>,
-    /// USB keyboards and pointers, once `devices` is up.
-    usb: Option<usb::Usb>,
     /// Pointer events not read yet (`ui::MOUSE`), packed, kept for the program that reads
     /// them; and who waits for one.
     mice: VecDeque<u64>,
@@ -1468,43 +1466,25 @@ impl Ui {
         }
     }
 
-    /// USB signals: start, the controller's interrupt, the timer.
-    fn usb_signals(&mut self, ctx: &mut Ctx, bits: u64) -> u64 {
-        let mut saved = 0;
-        if bits & abi::NOTIFY_USB_START != 0 && self.usb.is_none() {
-            match usb::Usb::start(&mut saved, &mut |l| log_line(l)) {
-                Ok(u) => self.usb = Some(u),
-                Err(e) => log_line(&format!("ui: no USB input: {e}")),
-            }
-        }
-        if bits & abi::NOTIFY_TIMER != 0 {
-            self.timers_due(ctx);
-        }
-        let Some(usb) = self.usb.as_mut() else {
-            return saved;
-        };
+    /// Input from `usb` (ADR-49): typed bytes and pointer events, each with the
+    /// time of the interrupt behind it.
+    fn usb_input(&mut self, ctx: &mut Ctx) {
         let mut bytes = Vec::new();
-        if bits & abi::NOTIFY_USB != 0 {
-            let t0 = usb::now_us();
-            let input = usb.interrupt(&mut saved, &mut |l| log_line(l));
-            bytes = input.bytes;
-            if !bytes.is_empty() {
-                self.key_t0 = Some(t0);
-                self.screen_t0 = Some(t0);
+        for e in usb::take() {
+            match e {
+                usb::Event::Keys(t0, b, n) => {
+                    if bytes.is_empty() {
+                        self.key_t0 = Some(t0);
+                        self.screen_t0 = Some(t0);
+                    }
+                    bytes.extend_from_slice(&b[..n]);
+                }
+                usb::Event::Pointer(t0, m, max) => self.mouse(ctx, m, max, t0),
             }
-            for (m, max) in input.mice.into_iter().zip(input.max) {
-                self.mouse(ctx, m, max, t0);
-            }
-        }
-        if bits & abi::NOTIFY_TIMER != 0
-            && let Some(usb) = self.usb.as_mut()
-        {
-            usb.tick(&mut bytes);
         }
         if !bytes.is_empty() {
             self.keys(ctx, &bytes, true);
         }
-        saved
     }
 
     /// Whether `badge` may use its terminal: the console, or an open Terminal of its user.
@@ -1699,10 +1679,12 @@ impl Handler for Ui {
         }
     }
 
-    fn notified(&mut self, ctx: &mut Ctx, mut bits: u64) {
-        // USB first: its synchronous waits collect other signals, handled below.
-        if bits & (abi::NOTIFY_USB | abi::NOTIFY_USB_START | abi::NOTIFY_TIMER) != 0 {
-            bits |= self.usb_signals(ctx, bits);
+    fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
+        if bits & abi::NOTIFY_TIMER != 0 {
+            self.timers_due(ctx);
+        }
+        if bits & abi::NOTIFY_USB != 0 {
+            self.usb_input(ctx);
         }
         if bits & NOTIFY_LOG != 0 {
             self.drain_log();
@@ -1752,7 +1734,6 @@ fn main(args: libos::Args) -> i64 {
         uart,
         page,
         ttys,
-        usb: None,
         mice: VecDeque::new(),
         mouse_client: None,
         mouse_reader: None,

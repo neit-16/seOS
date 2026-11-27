@@ -71,8 +71,10 @@ enum Wake {
     Fs,
     /// `net` (`ALARM` with `len` = 1).
     Net,
-    /// `ui`'s key repeat and USB timeouts (`ALARM` with `len` = 2).
+    /// `ui`'s timers (`ALARM` with `len` = 2).
     Ui,
+    /// `usb`'s key repeat and command timeouts (`ALARM` with `len` = 3).
+    Usb,
     /// `init`'s restart timer (`DevPage::init_deadline`).
     Init,
     /// A program's `poll` timeout (`READY_AT`, ADR-30): signal its ready notification.
@@ -214,6 +216,7 @@ impl Handler for Devices {
                 let who = match req.len {
                     1 => Wake::Net,
                     2 => Wake::Ui,
+                    3 => Wake::Usb,
                     _ => Wake::Fs,
                 };
                 let at = ticks() + delta.max(1);
@@ -349,6 +352,7 @@ impl Handler for Devices {
                     Wake::Fs => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
                     Wake::Net => ipc().seL4_Signal(abi::CAP_NET_ALARM as seL4_Word),
                     Wake::Ui => ipc().seL4_Signal(abi::CAP_UI_ALARM as seL4_Word),
+                    Wake::Usb => ipc().seL4_Signal(abi::CAP_USB_ALARM as seL4_Word),
                     Wake::Init => ipc().seL4_Signal(abi::CAP_INIT_ALARM as seL4_Word),
                     Wake::Ready(client) => server::ready(client),
                 }

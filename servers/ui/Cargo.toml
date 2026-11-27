@@ -9,7 +9,6 @@ libos.workspace = true
 server.workspace = true
 ipc.workspace = true
 pl011.workspace = true
-xhci.workspace = true
 usb-hid.workspace = true
 fw-cfg.workspace = true
 ramfb.workspace = true

@@ -29,6 +29,8 @@ static FS: &[u8] = include_bytes!(env!("FS_ELF"));
 /// The network card driver (ADR-35): one process per card.
 static NIC: &[u8] = include_bytes!(env!("NIC_ELF"));
 static BLK: &[u8] = include_bytes!(env!("BLK_ELF"));
+/// The USB host: xHCI and HID (ADR-49).
+static USB: &[u8] = include_bytes!(env!("USB_ELF"));
 /// Test builds: the sample programs (ADR-11) for the process self-tests, which run before
 /// any disk access.
 #[cfg(feature = "selftest")]
@@ -117,6 +119,9 @@ const PRIO_NIC: u8 = PRIO_NET;
 /// The disk's driver: the same as `fs`, for the reasons `nic` is `net`'s: `fs`'s
 /// doorbell wakes it without preempting `fs`, and it may share the disk's line with `nic`.
 const PRIO_BLK: u8 = PRIO_FS;
+/// The USB host: the same, as it may share a line with them (ADR-24). Its doorbell
+/// wakes `ui`, above it, at once.
+const PRIO_USB: u8 = PRIO_FS;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -168,6 +173,8 @@ enum Kind {
     Nic(u8),
     /// The disk's driver (ADR-48).
     Blk,
+    /// The USB host (ADR-49).
+    Usb,
 }
 
 struct Process {
@@ -414,6 +421,10 @@ pub struct Processes {
     /// disk region (DMA; one large page, or small pages in order), made once, owned by `init`.
     blk: Option<usize>,
     blk_page: Option<Slot>,
+    /// ADR-49: `usb`, and the page of input events it shares with `ui`, made once,
+    /// owned by `init`.
+    usb: Option<usize>,
+    hid_page: Option<Slot>,
     disk_region: Vec<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
@@ -444,8 +455,6 @@ pub struct Processes {
     svcmgr_orphans: Vec<usize>,
     /// Send cap to `ui`'s notification (`NOTIFY_LOG`).
     ui_signal: Option<Slot>,
-    /// Send cap to `ui`'s notification with `NOTIFY_USB_START`.
-    ui_usb_start: Option<Slot>,
     /// `devices` said it is up (`DEVICES_READY`): `ui` may call it.
     devices_ready: bool,
     /// Per terminal: the process that gets its input.
@@ -500,6 +509,8 @@ impl Processes {
             net_signal: None,
             blk: None,
             blk_page: None,
+            usb: None,
+            hid_page: None,
             disk_region: Vec::new(),
             hw: None,
             ui_page: None,
@@ -518,7 +529,6 @@ impl Processes {
             svcmgr_due: None,
             svcmgr_orphans: Vec::new(),
             ui_signal: None,
-            ui_usb_start: None,
             devices_ready: false,
             foreground: [None; abi::TTYS],
             focused: None,
@@ -680,6 +690,12 @@ impl Processes {
         if let Err(e) = self.start_blk() {
             log::error!("blk: cannot start: {e:?}");
         }
+        // Headless: no USB keyboard or mouse (earlier changes this).
+        if !cfg!(feature = "headless")
+            && let Err(e) = self.start_usb()
+        {
+            log::error!("usb: cannot start: {e:?}");
+        }
         self.start_fs()
     }
 
@@ -727,10 +743,7 @@ impl Processes {
         if let Some(old) = self.ui_signal.take() {
             let _ = res::delete(old); // its notification died with the old ui
         }
-        if let Some(old) = self.ui_usb_start.take() {
-            let _ = res::delete(old);
-        }
-        let mut usb_start = None;
+        let hid = self.hid_page()?;
         let memory = self.memory_of(Kind::Ui);
         let mut signal = None;
         let ui = self.create(
@@ -760,15 +773,7 @@ impl Processes {
                     )
                     .map_err(kernel)?;
                 signal = Some(send);
-                let start = r.alloc_copy(ROOT)?;
-                abs(start)
-                    .mint(
-                        &abs(ntfn),
-                        CapRights::write_only(),
-                        abi::NOTIFY_BADGE | abi::NOTIFY_USB_START,
-                    )
-                    .map_err(kernel)?;
-                usb_start = Some(start);
+                map_copies(r, owner, p.vspace, &[hid], abi::usb::PAGE_AT)?;
                 // The frame init printed through so far; init keeps it for panics only.
                 if uart != 0 {
                     let frame = r.alloc_copy(owner)?;
@@ -789,7 +794,6 @@ impl Processes {
         )?;
         self.ui = Some(ui);
         self.ui_signal = signal;
-        self.ui_usb_start = usb_start;
         if let Some(signal) = signal {
             crate::console::hand_over(INIT_UI_PAGE, signal);
         }
@@ -797,12 +801,13 @@ impl Processes {
         if restart {
             self.reconnect_ui()?;
             self.ready_restarted(ui);
+            self.connect_usb()?;
         }
         self.give_ui_devices()
     }
 
-    /// Once `devices` is up (`DEVICES_READY`), `ui` gets a handle to it (PCI list, sleeps, its
-    /// key-repeat alarm), `devices` a send cap for that alarm, and `ui` starts USB.
+    /// Once `devices` is up (`DEVICES_READY`), `ui` gets a handle to it (sleeps, its timers'
+    /// alarm) and `devices` a send cap for that alarm.
     /// Earlier, `ui` calling `devices` while `devices` prints through `ui` would deadlock.
     fn give_ui_devices(&mut self) -> Result<(), SpawnError> {
         let (Some(ui), Some(devices), true) = (self.ui, self.devices, self.devices_ready) else {
@@ -829,12 +834,6 @@ impl Processes {
                 abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
             )
             .map_err(kernel)?;
-        // Headless: no USB keyboard or mouse to look for.
-        if let Some(start) = self.ui_usb_start
-            && !cfg!(feature = "headless")
-        {
-            cap::<sel4::cap_type::Notification>(start).signal();
-        }
         Ok(())
     }
 
@@ -993,6 +992,7 @@ impl Processes {
         if restart {
             self.reconnect_devices()?;
             self.ready_restarted(devices);
+            self.connect_usb()?;
         }
         Ok(())
     }
@@ -1384,6 +1384,85 @@ impl Processes {
         Ok(())
     }
 
+    /// The page of input events `usb` and `ui` share (ADR-49), made the first time either starts
+    /// and kept for good, so events and the ring's positions outlive a restart of either.
+    fn hid_page(&mut self) -> Result<Slot, SpawnError> {
+        if let Some(page) = self.hid_page {
+            return Ok(page);
+        }
+        let page = res::with(|r| r.alloc(ROOT, FrameObjectType::GRANULE.blueprint()))?;
+        self.hid_page = Some(page);
+        Ok(page)
+    }
+
+    /// Starts `usb` (ADR-49): the console, a handle to `devices` (the PCI list,
+    /// sleeps, its alarm), the controller itself (`MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`), and the
+    /// `HidPage` at `abi::usb::PAGE_AT`.
+    fn start_usb(&mut self) -> Result<(), SpawnError> {
+        let (ui, devices) = (
+            self.ui.ok_or(SpawnError::NoSuchProgram)?,
+            self.devices.ok_or(SpawnError::NoSuchProgram)?,
+        );
+        let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let devices_ep = self.procs[devices].as_ref().unwrap().ep;
+        let page = self.hid_page()?;
+        let memory = self.memory_of(Kind::Usb);
+        let mut console_frames = Vec::new();
+        let usb = self.create(
+            Kind::Usb,
+            USB,
+            "usb",
+            &["usb"],
+            PRIO_USB,
+            None,
+            (0, 0, 0),
+            memory,
+            |r, p| {
+                let owner = owner_of(p.index);
+                console_frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
+                p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
+                let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                map_copies(r, owner, p.vspace, &[page], abi::usb::PAGE_AT)
+            },
+        )?;
+        self.procs[usb].as_mut().unwrap().ui_frames = console_frames;
+        self.usb = Some(usb);
+        let which = crate::services::Which::Usb;
+        if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
+            s.present = true;
+        }
+        self.service_started(which, usb);
+        self.connect_usb()
+    }
+
+    /// `usb` gets a send cap to `ui`'s notification (input events), and `devices` one to
+    /// `usb`'s (its alarm). Again after any of the three starts again.
+    fn connect_usb(&mut self) -> Result<(), SpawnError> {
+        let Some(usb) = self.usb else {
+            return Ok(());
+        };
+        let u = self.procs[usb].as_ref().unwrap();
+        let (usb_cnode, usb_ntfn) = (u.cnode, u.ntfn.ok_or(SpawnError::NoSuchProgram)?);
+        let mut pairs = Vec::new();
+        if let Some(ui) = self.ui
+            && let Some(ntfn) = self.procs[ui].as_ref().unwrap().ntfn
+        {
+            pairs.push((usb_cnode, abi::usb::CAP_UI, ntfn, abi::NOTIFY_USB));
+        }
+        if let Some(devices) = self.devices {
+            let cnode = self.procs[devices].as_ref().unwrap().cnode;
+            pairs.push((cnode, abi::CAP_USB_ALARM, usb_ntfn, abi::NOTIFY_TIMER));
+        }
+        for (cnode, slot, ntfn, bit) in pairs {
+            let s = slot_in(cnode, S, slot);
+            let _ = s.delete();
+            s.mint(&abs(ntfn), CapRights::write_only(), abi::NOTIFY_BADGE | bit)
+                .map_err(kernel)?;
+        }
+        Ok(())
+    }
+
     /// Starts card `i`'s driver: the card's PCI function as argument, its shared region at
     /// `abi::nic::REGION`, a handle to `devices` (the PCI list), the console.
     fn start_nic(&mut self, i: usize) -> Result<(), SpawnError> {
@@ -1567,6 +1646,7 @@ impl Processes {
             Kind::Net => Which::Net,
             Kind::Nic(i) => Which::Nic(i),
             Kind::Blk => Which::Blk,
+            Kind::Usb => Which::Usb,
             Kind::Program => return None,
         };
         let s = self.services.iter().find(|s| s.which == which)?;
@@ -1582,12 +1662,22 @@ impl Processes {
             Kind::Net => Which::Net,
             Kind::Nic(i) => Which::Nic(i),
             Kind::Blk => Which::Blk,
+            Kind::Usb => Which::Usb,
             Kind::Program => Which::Login,
         };
         self.services
             .iter()
             .find(|s| s.which == which)
             .map_or(SERVER_LIMIT, |s| (s.memory_kib as u64) << 10)
+    }
+
+    /// The service at position `pos` of `svc list` (`SVC_LIST`), which leaves out those with
+    /// nothing to run on (cards not found; `usb` without a controller).
+    fn service_at(&self, pos: u64) -> Option<usize> {
+        let pos = usize::try_from(pos).ok()?;
+        (0..self.services.len())
+            .filter(|&i| self.services[i].present)
+            .nth(pos)
     }
 
     /// A system service runs (again) as process `index`: `svcmgr` is its parent, so its
@@ -1607,9 +1697,9 @@ impl Processes {
 
     /// A system service ended. ADR-46: whether and when it starts again is
     /// `svcmgr`'s to say (`SVC_SET`); `init` keeps only what cannot wait for it: `devices` (the
-    /// timer `svcmgr` sleeps on) and the drivers with an interrupt (`blk`, `nic`) at once,
-    /// `svcmgr` itself a second later, and the console's login while there is no `svcmgr` to
-    /// ask. The drivers (ADR-48; `nic`): `fs` waits for `blk`, and `svcmgr`
+    /// timer `svcmgr` sleeps on) and the drivers with an interrupt (`blk`, `nic`, `usb`) at
+    /// once, `svcmgr` itself a second later, and the console's login while there is no `svcmgr`
+    /// to ask. The drivers (ADR-48; `nic`, `usb`): `fs` waits for `blk`, and `svcmgr`
     /// may wait for `fs`; and on VirtualBox a device left with work unread holds its shared line
     /// up until a driver resets it, an interrupt loop that leaves a program such as `svcmgr` no
     /// CPU.
@@ -1625,7 +1715,7 @@ impl Processes {
         match which {
             Which::Devices => self.restart_service(which),
             // 1: it found no disk or card at start; svcmgr's backoff and limit then, not a loop.
-            Which::Blk | Which::Nic(_) if code != 1 => self.restart_service(which),
+            Which::Blk | Which::Nic(_) | Which::Usb if code != 1 => self.restart_service(which),
             Which::Svcmgr => {
                 log::warn!("svcmgr ended with {code}; starting it again in 1 s");
                 // Its backoffs died with it: down again, for the next one to start them.
@@ -1664,6 +1754,7 @@ impl Processes {
             Which::Login => self.start_leader(self.leader_args).map(drop),
             Which::Nic(i) => self.start_nic(i as usize),
             Which::Blk => self.start_blk(),
+            Which::Usb => self.start_usb(),
             Which::Svcmgr => self.start_svcmgr(),
             Which::Net => {
                 // Its image is on the disk: fs sends it (NET_IMAGE), which starts it. Until then
@@ -1825,7 +1916,7 @@ impl Processes {
             let Some(p) = p.as_ref().filter(|p| {
                 matches!(
                     p.kind,
-                    Kind::Program | Kind::Fs | Kind::Net | Kind::Nic(_) | Kind::Blk
+                    Kind::Program | Kind::Fs | Kind::Net | Kind::Nic(_) | Kind::Blk | Kind::Usb
                 )
             }) else {
                 continue;
@@ -2399,6 +2490,7 @@ impl Processes {
             Kind::Net => Some(Which::Net),
             Kind::Nic(i) => Some(Which::Nic(i)),
             Kind::Blk => Some(Which::Blk),
+            Kind::Usb => Some(Which::Usb),
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
@@ -2412,6 +2504,8 @@ impl Processes {
             Kind::Nic(i) => self.nics[i as usize] = None,
             // fs keeps its requests in the page; the next blk sends them again.
             Kind::Blk => self.blk = None,
+            // ui keeps the events already in the page; the next usb finds the devices again.
+            Kind::Usb => self.usb = None,
             Kind::Fs => self.fs = None,
         }
         if let Some(which) = which {
@@ -2786,44 +2880,43 @@ impl Processes {
                 Response::ok(records.len() as u64)
             }
             abi::init::SVC_RESTART if p.uid != 0 => Response::err(Status::NotPermitted),
-            abi::init::SVC_RESTART => match self.services.get(req.offset as usize) {
-                Some(s) => {
-                    let (which, running) = (s.which, s.index);
-                    log::info!("svc: restarting {} (asked by pid {})", s.name, p.pid);
-                    if let Some(i) = running {
-                        // Not a crash: svcmgr, its parent, is not told (ADR-46).
-                        if let Some(p) = self.procs[i].as_mut() {
-                            p.parent = None;
+            abi::init::SVC_RESTART => {
+                match self.service_at(req.offset).map(|i| &self.services[i]) {
+                    Some(s) => {
+                        let (which, running) = (s.which, s.index);
+                        log::info!("svc: restarting {} (asked by pid {})", s.name, p.pid);
+                        if let Some(i) = running {
+                            // Not a crash: svcmgr, its parent, is not told (ADR-46).
+                            if let Some(p) = self.procs[i].as_mut() {
+                                p.parent = None;
+                            }
+                            self.manual = true;
+                            self.end(i, abi::init::KILLED);
+                            self.manual = false;
                         }
-                        self.manual = true;
-                        self.end(i, abi::init::KILLED);
-                        self.manual = false;
+                        if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
+                            s.stopped = false;
+                            s.restarting = false;
+                        }
+                        self.restart_service(which);
+                        // None if the caller was the service itself.
+                        self.procs[index].as_ref()?;
+                        Response::ok(0)
                     }
-                    if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
-                        s.stopped = false;
-                        s.restarting = false;
-                    }
-                    self.restart_service(which);
-                    // None if the caller was the service itself.
-                    self.procs[index].as_ref()?;
-                    Response::ok(0)
-                }
-                None => Response::err(Status::NotFound),
-            },
-            // ADR-46: svcmgr's decisions on a system service (its index in the
-            // table): start it now, or mark it as starting again later or stopped (`svc list`).
-            abi::init::SVC_SET if Some(index) == self.svcmgr => {
-                match self
-                    .services
-                    .get(req.offset as usize)
-                    .map(|s| (s.which, s.index))
-                {
                     None => Response::err(Status::NotFound),
-                    // Running: started again already (`devices`, `blk`, `nic`: by `init`, at once), so
+                }
+            }
+            // ADR-46: svcmgr's decisions on a system service (its position in
+            // `svc list`): start it now, or mark it as starting again later or stopped.
+            abi::init::SVC_SET if Some(index) == self.svcmgr => {
+                let at = self.service_at(req.offset);
+                match at.map(|i| (self.services[i].which, self.services[i].index)) {
+                    None => Response::err(Status::NotFound),
+                    // Running: started again already (`devices`, the drivers: by `init`, at once), so
                     // svcmgr's later decision about the one that ended does not apply.
                     Some((_, Some(_))) => Response::ok(0),
                     Some((which, _)) => {
-                        let s = &mut self.services[req.offset as usize];
+                        let s = &mut self.services[at.unwrap()];
                         match req.len {
                             abi::init::SVC_START => {
                                 (s.restarting, s.stopped) = (false, false);
@@ -2945,7 +3038,7 @@ impl Processes {
                         // Test builds: root may also end a driver, as a crash.
                         let driver = cfg!(feature = "selftest")
                             && p.uid == 0
-                            && matches!(t.kind, Kind::Nic(_) | Kind::Blk);
+                            && matches!(t.kind, Kind::Nic(_) | Kind::Blk | Kind::Usb);
                         driver || t.kind == Kind::Program && (p.uid == 0 || t.uid == p.uid)
                     }) =>
                 {
@@ -3214,12 +3307,7 @@ impl Processes {
         let p = self.procs[index].as_ref().unwrap();
         let ntfn = p.ntfn.ok_or(SpawnError::NoSuchProgram)?;
         let (owner, cnode) = (owner_of(index), p.cnode);
-        // ui keeps the UART's handler in CAP_IRQ: its PCI line (xHCI) goes elsewhere.
-        let irq_slot = |kind: Kind| match kind {
-            Kind::Ui => (abi::CAP_USB_IRQ, abi::NOTIFY_USB),
-            _ => (abi::CAP_IRQ, abi::NOTIFY_IRQ),
-        };
-        let (my_slot, my_badge) = irq_slot(p.kind);
+        let (my_slot, my_badge) = (abi::CAP_IRQ, abi::NOTIFY_IRQ);
         let irq = self.pci_irqs[line].ok_or(SpawnError::NoSuchProgram)?;
         let init_ntfn = self.init_ntfn.ok_or(SpawnError::NoSuchProgram)?;
         let l = &mut self.pci_lines[line];
@@ -3244,11 +3332,7 @@ impl Processes {
         let shared = l.shared || !others.is_empty();
         let switching = shared && !l.shared;
         let to_init = l.to_init;
-        let cnode_of = |i: usize| {
-            self.procs[i]
-                .as_ref()
-                .map(|p| (p.cnode, irq_slot(p.kind).0))
-        };
+        let cnode_of = |i: usize| self.procs[i].as_ref().map(|p| (p.cnode, abi::CAP_IRQ));
         let other_cnodes: Vec<(usize, (Slot, usize))> = others
             .iter()
             .filter_map(|&(j, i)| Some((j, cnode_of(i)?)))

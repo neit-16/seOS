@@ -1,0 +1,12 @@
+[package]
+name = "usb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+abi.workspace = true
+libos.workspace = true
+server.workspace = true
+ipc.workspace = true
+xhci.workspace = true
+usb-hid.workspace = true

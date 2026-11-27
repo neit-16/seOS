@@ -21,6 +21,8 @@ pub enum Which {
     Svcmgr,
     /// ADR-48: the disk's driver.
     Blk,
+    /// ADR-49: the USB host.
+    Usb,
 }
 
 /// The caps `init`'s code gives each service; the configuration must say the same.
@@ -31,9 +33,8 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "uart-irq",
             "log-page",
             "devices",
-            "xhci",
-            "usb-irq",
-            "dma",
+            // ADR-49: input from `usb`.
+            "hid-page",
             "fw-cfg",
             "framebuffer",
         ],
@@ -54,6 +55,14 @@ fn caps_of(which: Which) -> &'static [&'static str] {
         // ADR-48: the disk through `blk`, in the region they share.
         Which::Fs => &["console", "devices", "fs-page", "disk"],
         Which::Blk => &["console", "devices", "pci-device", "pci-irq", "disk"],
+        Which::Usb => &[
+            "console",
+            "devices",
+            "pci-device",
+            "pci-irq",
+            "dma",
+            "hid-page",
+        ],
         Which::Net => &["console", "devices", "net-page", "nic-ports"],
         Which::Nic(_) => &[
             "console",
@@ -96,11 +105,12 @@ pub fn table() -> Vec<Service> {
         ("ui", Which::Ui),
         ("devices", Which::Devices),
         ("blk", Which::Blk),
+        ("usb", Which::Usb),
         ("fs", Which::Fs),
         ("net", Which::Net),
         ("login", Which::Login),
-        // Before the cards: `svc list` leaves out cards not found, and its positions must be
-        // the table's (`SVC_RESTART`, `SVC_SET`).
+        // `svc list` leaves out cards not found (and `usb` without a controller); its positions
+        // are what `SVC_RESTART` and `SVC_SET` take (`service_at`).
         ("svcmgr", Which::Svcmgr),
         ("nic0", Which::Nic(0)),
         ("nic1", Which::Nic(1)),
@@ -118,7 +128,7 @@ pub fn table() -> Vec<Service> {
         restarts_pending: false,
         stopped: false,
         restarting: false,
-        present: !matches!(which, Which::Nic(_)),
+        present: !matches!(which, Which::Nic(_) | Which::Usb),
     })
     .collect();
     if let Err(e) = apply(&mut list, CONFIG, true) {
@@ -237,12 +247,13 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
 #[cfg(feature = "selftest")]
 pub fn check() {
     let mut list = table();
+    let fs = list.iter().position(|s| s.which == Which::Fs).unwrap();
     assert_eq!(
-        list[3].memory_kib, 8192,
+        list[fs].memory_kib, 8192,
         "built-in services.conf not applied"
     );
     assert!(apply(&mut list, "[fs]\nmemory = 4096\nrestart = never\n", false).is_ok());
-    assert!(list[3].memory_kib == 4096);
+    assert!(list[fs].memory_kib == 4096);
     assert!(apply(&mut list, "[fs]\nrestart = sometimes\n", false).is_err());
     assert!(apply(&mut list, "[fs]\ncaps = console\n", false).is_err());
     assert!(apply(&mut list, "[nope]\nrestart = always\n", false).is_err());
@@ -255,7 +266,7 @@ pub fn check() {
         )
         .is_ok()
     );
-    assert!(list[3].memory_kib == 5120);
+    assert!(list[fs].memory_kib == 5120);
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
     assert!(apply(&mut list, "[ui]\ncpu = 600/2000\n", false).is_ok());
