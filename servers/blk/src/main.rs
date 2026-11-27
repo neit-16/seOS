@@ -1,0 +1,203 @@
+//! `blk` (ADR-48): the NVMe driver, a process of its own. `fs` puts requests in the
+//! `BlkPage` both share and rings; `blk` gives them to the controller, which reads and writes
+//! `fs`'s cache directly (the disk region, `init`'s, mapped in both at `abi::DMA`). If `blk`
+//! crashes, `init` starts it again; the new one sends every request not yet done again, so
+//! `fs` and its callers see nothing but a delay.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+use abi::blk::{PAGE_AT, PAGES, REQS};
+use libos::sel4::{seL4_IPCBuffer, seL4_Word};
+use libos::{eprintln, println};
+use server::{Ctx, Handler, Reply, Request, Response, Status};
+
+libos::entry!(main);
+
+const _: () = assert!(REQS == nvme::QUEUE - 1 && PAGES == nvme::MAX_IO / nvme::PAGE);
+
+fn ipc() -> &'static mut seL4_IPCBuffer {
+    // SAFETY: init maps the IPC buffer there; blk is single-threaded.
+    unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
+}
+
+fn page() -> &'static abi::BlkPage {
+    // SAFETY: init maps the BlkPage there before starting blk; it is all atomics.
+    unsafe { &*(PAGE_AT as *const abi::BlkPage) }
+}
+
+fn signal_fs() {
+    ipc().seL4_Signal(abi::blk::CAP_PEER as seL4_Word);
+}
+
+struct Blk {
+    disk: nvme::Nvme,
+    /// Requests given to the controller, and the request of each command id.
+    taken: u32,
+    of: [u8; nvme::QUEUE],
+    dma_len: usize,
+    /// Test builds: crash once the next commands are in flight (`fs::BLK_CRASH`).
+    crash: bool,
+}
+
+impl Blk {
+    /// Gives the controller every request submitted and not yet taken.
+    fn take(&mut self) {
+        let p = page();
+        let mut new = p.submitted.load(Acquire) & !p.done.load(Acquire) & !self.taken;
+        while new != 0 {
+            let i = new.trailing_zeros() as usize;
+            new &= new - 1;
+            let r = &p.reqs[i];
+            let len = r.len.load(Relaxed) as usize;
+            let mut pages = [0usize; PAGES];
+            let n = len.div_ceil(nvme::PAGE).min(PAGES);
+            for (k, at) in pages[..n].iter_mut().enumerate() {
+                *at = r.pages[k].load(Relaxed) as usize * nvme::PAGE;
+            }
+            // fs's pages are not trusted past the region: the controller would DMA anywhere.
+            let result = if pages[..n].iter().any(|&at| at + nvme::PAGE > self.dma_len) {
+                Err(nvme::Error::BadRequest)
+            } else {
+                let write = r.op.load(Relaxed) == abi::blk::WRITE;
+                self.disk
+                    .submit(write, r.lba.load(Relaxed), len, &pages[..n])
+            };
+            self.taken |= 1 << i;
+            match result {
+                Ok(id) => self.of[id as usize] = i as u8,
+                Err(e) => self.finish(i, Err(e)),
+            }
+        }
+        if self.crash && self.disk.in_flight() != 0 {
+            panic!("crash requested with commands in flight (test build)");
+        }
+    }
+
+    fn finish(&mut self, i: usize, result: Result<(), nvme::Error>) {
+        let p = page();
+        let status = match result {
+            Ok(()) => 0,
+            Err(nvme::Error::Command(s)) => s as u32,
+            Err(_) => u32::MAX,
+        };
+        p.reqs[i].status.store(status, Relaxed);
+        p.done.fetch_or(1 << i, Release);
+        self.taken &= !(1 << i);
+    }
+}
+
+impl Handler for Blk {
+    /// blk has no clients.
+    fn request(&mut self, _ctx: &mut Ctx, _badge: u64, _req: Request) -> Reply {
+        Reply::Now(Response::err(Status::BadRequest))
+    }
+
+    fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
+        let mut finished = false;
+        if bits & abi::NOTIFY_IRQ != 0 {
+            let mut done = [(0u16, Ok(())); nvme::QUEUE];
+            let mut n = 0;
+            self.disk.complete(|id, r| {
+                done[n] = (id, r);
+                n += 1;
+            });
+            // The controller's queue is read: the line may be acknowledged (it may be shared).
+            ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
+            for &(id, r) in &done[..n] {
+                let i = self.of[id as usize] as usize;
+                self.finish(i, r);
+            }
+            finished = n != 0;
+        }
+        if page().crash.swap(0, Relaxed) != 0 {
+            self.crash = true;
+        }
+        self.take();
+        if finished || page().done.load(Relaxed) & !self.taken != 0 {
+            signal_fs();
+        }
+    }
+}
+
+/// Sets up the NVMe controller: its registers, interrupt line and queues, in the disk region.
+fn start() -> Result<Blk, String> {
+    let mut list = [abi::PciInfo::default(); 32];
+    let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
+    let dev = list[..n]
+        .iter()
+        .find(|d| d.class >> 8 == 0x0108)
+        .ok_or_else(|| String::from("no NVMe controller on the PCIe bus"))?;
+    let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
+    let (dma_pa, dma_len) = (
+        page().dma_pa.load(Acquire),
+        page().dma_len.load(Acquire) as usize,
+    );
+    if dma_pa == 0 || dma_len <= nvme::RESERVED {
+        return Err(String::from("no disk region"));
+    }
+    // A previous blk's queues (a restart): deleted before the reset (QEMU, ADR-48). The line
+    // is still off (INTx disabled since that blk ended).
+    if page().generation.load(Acquire) != 0 {
+        // SAFETY: as for `new` below; the region is as the previous blk left it.
+        if let Err(e) = unsafe { nvme::Nvme::release(regs, abi::DMA, dma_pa) } {
+            eprintln!("blk: the previous queues: {e:?}");
+        }
+    }
+    libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
+    // SAFETY: init mapped BAR 0 at `regs` and the disk region at abi::DMA for this process.
+    let disk =
+        unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa) }.map_err(|e| alloc::format!("{e:?}"))?;
+    Ok(Blk {
+        disk,
+        taken: 0,
+        of: [0; nvme::QUEUE],
+        dma_len,
+        crash: false,
+    })
+}
+
+fn main(_args: libos::Args) -> i64 {
+    let mut blk = match start() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("blk: {e}");
+            return 1;
+        }
+    };
+    let p = page();
+    let mut model = [0u8; 40];
+    for (m, b) in model
+        .iter_mut()
+        .zip(blk.disk.model().bytes().chain(core::iter::repeat(b' ')))
+    {
+        *m = b;
+    }
+    for (k, w) in p.model.iter().enumerate() {
+        w.store(
+            u64::from_le_bytes(model[k * 8..k * 8 + 8].try_into().unwrap()),
+            Relaxed,
+        );
+    }
+    p.block_size.store(blk.disk.block_size, Relaxed);
+    p.blocks.store(blk.disk.blocks, Relaxed);
+    let generation = p.generation.fetch_add(1, Release) + 1;
+    if generation == 1 {
+        println!(
+            "blk: NVMe {} ({} MiB, {} B blocks)",
+            blk.disk.model(),
+            (blk.disk.blocks * blk.disk.block_size as u64) >> 20,
+            blk.disk.block_size
+        );
+    } else {
+        println!("blk: started again; sending the requests in progress again");
+    }
+    // Requests left by the one before (a restart), and fs waiting for the controller.
+    blk.take();
+    signal_fs();
+    server::run(&mut blk)
+}

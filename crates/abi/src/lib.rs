@@ -420,6 +420,9 @@ pub mod fs {
     pub const STAT_PATH: u64 = 9;
     /// Test builds only (`fs --selftest`): `fs` panics, to test its restart.
     pub const CRASH: u64 = 99;
+    /// Test builds only: `blk` panics with its next disk commands in flight, to
+    /// test that `fs` and its callers go on.
+    pub const BLK_CRASH: u64 = 98;
     /// A pipe (`PIPE_SIZE` bytes of buffer): its read and write handles, two u64 at session
     /// offset 0.
     pub const PIPE: u64 = 10;
@@ -546,6 +549,62 @@ pub mod nic {
     /// In `nic`: a send cap to `net`'s notification (its card's bit).
     pub const CAP_NET: usize = 26;
 }
+
+/// ADR-48: the disk's driver (`blk`) and `fs` share the disk region (`init`'s, at
+/// `DMA` in both: the driver's queues, then `fs`'s cache, which the disk reads and writes
+/// directly) and a `BlkPage` of requests at `PAGE_AT`. Both outlive either process starting
+/// again: a new `blk` sends the controller every request submitted and not done.
+pub mod blk {
+    /// Request slots: the NVMe queue's commands (32 entries hold 31).
+    pub const REQS: usize = 31;
+    /// Pages per request: 64 KiB.
+    pub const PAGES: usize = 16;
+    pub const PAGE_AT: usize = 0x40_0008_0000;
+    /// In each: a send cap to the other's notification (slot 2 is free since ADR-47).
+    pub const CAP_PEER: usize = 2;
+    /// `blk`'s notification bit: requests submitted.
+    pub const NOTIFY_REQ: u64 = 256;
+    /// `fs`'s notification bit: requests done, or a new `blk` is ready.
+    pub const NOTIFY_DONE: u64 = 256;
+    pub const READ: u32 = 0;
+    pub const WRITE: u32 = 1;
+}
+
+/// One request of a `BlkPage`: `len` bytes between disk block `lba` and the region's pages
+/// `pages[..len.div_ceil(PAGE)]` (in pages from the region's start).
+#[repr(C)]
+pub struct BlkReq {
+    pub op: core::sync::atomic::AtomicU32,
+    pub len: core::sync::atomic::AtomicU32,
+    pub lba: core::sync::atomic::AtomicU64,
+    /// Set by `blk` before `done`: 0, or the NVMe status the command failed with.
+    pub status: core::sync::atomic::AtomicU32,
+    pub pages: [core::sync::atomic::AtomicU32; blk::PAGES],
+}
+
+/// The page `blk` and `fs` share. A request's bit goes: `submitted` (`fs`, after filling it),
+/// `done` (`blk`, after `status`), then `fs` clears `submitted` and only then `done`, so `blk`
+/// never sees it submitted and not done again until `fs` reuses it.
+#[repr(C)]
+pub struct BlkPage {
+    /// Set by `init`: the disk region's physical address and size.
+    pub dma_pa: core::sync::atomic::AtomicU64,
+    pub dma_len: core::sync::atomic::AtomicU64,
+    /// Bumped by `blk` each time the controller is ready (0: never yet); the fields below it
+    /// are written before.
+    pub generation: core::sync::atomic::AtomicU32,
+    pub block_size: core::sync::atomic::AtomicU32,
+    pub blocks: core::sync::atomic::AtomicU64,
+    /// The controller's model, ASCII, space padded.
+    pub model: [core::sync::atomic::AtomicU64; 5],
+    pub submitted: core::sync::atomic::AtomicU32,
+    pub done: core::sync::atomic::AtomicU32,
+    /// Test builds: `fs` asks `blk` to crash (`fs::BLK_CRASH`).
+    pub crash: core::sync::atomic::AtomicU32,
+    pub reqs: [BlkReq; blk::REQS],
+}
+
+const _: () = assert!(core::mem::size_of::<BlkPage>() <= PAGE);
 
 /// The first page of a card's shared region (`nic`).
 #[repr(C)]

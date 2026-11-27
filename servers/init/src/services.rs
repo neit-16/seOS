@@ -19,6 +19,8 @@ pub enum Which {
     Nic(u8),
     /// ADR-46: the service manager, `/sbin/svcmgr`.
     Svcmgr,
+    /// ADR-48: the disk's driver.
+    Blk,
 }
 
 /// The caps `init`'s code gives each service; the configuration must say the same.
@@ -49,14 +51,9 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "pci-device",
             "dma",
         ],
-        Which::Fs => &[
-            "console",
-            "devices",
-            "pci-device",
-            "pci-irq",
-            "dma",
-            "fs-page",
-        ],
+        // ADR-48: the disk through `blk`, in the region they share.
+        Which::Fs => &["console", "devices", "fs-page", "disk"],
+        Which::Blk => &["console", "devices", "pci-device", "pci-irq", "disk"],
         Which::Net => &["console", "devices", "net-page", "nic-ports"],
         Which::Nic(_) => &[
             "console",
@@ -98,6 +95,7 @@ pub fn table() -> Vec<Service> {
     let mut list: Vec<Service> = [
         ("ui", Which::Ui),
         ("devices", Which::Devices),
+        ("blk", Which::Blk),
         ("fs", Which::Fs),
         ("net", Which::Net),
         ("login", Which::Login),
@@ -240,11 +238,11 @@ pub fn apply(list: &mut [Service], text: &str, built_in: bool) -> Result<(), Str
 pub fn check() {
     let mut list = table();
     assert_eq!(
-        list[2].memory_kib, 8192,
+        list[3].memory_kib, 8192,
         "built-in services.conf not applied"
     );
     assert!(apply(&mut list, "[fs]\nmemory = 4096\nrestart = never\n", false).is_ok());
-    assert!(list[2].memory_kib == 4096);
+    assert!(list[3].memory_kib == 4096);
     assert!(apply(&mut list, "[fs]\nrestart = sometimes\n", false).is_err());
     assert!(apply(&mut list, "[fs]\ncaps = console\n", false).is_err());
     assert!(apply(&mut list, "[nope]\nrestart = always\n", false).is_err());
@@ -257,7 +255,7 @@ pub fn check() {
         )
         .is_ok()
     );
-    assert!(list[2].memory_kib == 5120);
+    assert!(list[3].memory_kib == 5120);
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
     assert!(apply(&mut list, "[ui]\ncpu = 600/2000\n", false).is_ok());

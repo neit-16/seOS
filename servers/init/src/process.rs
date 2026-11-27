@@ -28,6 +28,7 @@ static DEVICES: &[u8] = include_bytes!(env!("DEVICES_ELF"));
 static FS: &[u8] = include_bytes!(env!("FS_ELF"));
 /// The network card driver (ADR-35): one process per card.
 static NIC: &[u8] = include_bytes!(env!("NIC_ELF"));
+static BLK: &[u8] = include_bytes!(env!("BLK_ELF"));
 /// Test builds: the sample programs (ADR-11) for the process self-tests, which run before
 /// any disk access.
 #[cfg(feature = "selftest")]
@@ -83,6 +84,9 @@ const INIT_EXEC_LARGE: usize = INIT_EXEC + abi::EXEC_MAX;
 const INIT_DEV_PAGE: usize = 0x62_0000_2000;
 /// `init`'s mapping of the page it shares with `net`.
 const INIT_NET_PAGE: usize = 0x62_0000_3000;
+/// `init`'s mapping of the page `blk` and `fs` share: it sets the disk region's
+/// address there.
+const INIT_BLK_PAGE: usize = 0x62_0000_4000;
 /// `init`'s mapping of the system log ring it shares with `fs` (`abi::LOG_PAGES` pages).
 const INIT_LOG: usize = 0x62_0010_0000;
 /// Exit codes kept for a later `wait`.
@@ -110,6 +114,9 @@ const PRIO_NET: u8 = PRIO_FS;
 /// once; one above `net`, it ran for each frame (two switches a frame: VirtualBox downloads
 /// at 13-15 MB/s instead of 19-25).
 const PRIO_NIC: u8 = PRIO_NET;
+/// The disk's driver: the same as `fs`, for the reasons `nic` is `net`'s: `fs`'s
+/// doorbell wakes it without preempting `fs`, and it may share the disk's line with `nic`.
+const PRIO_BLK: u8 = PRIO_FS;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -159,6 +166,8 @@ enum Kind {
     Net,
     /// The driver of network card `i`.
     Nic(u8),
+    /// The disk's driver (ADR-48).
+    Blk,
 }
 
 struct Process {
@@ -274,6 +283,11 @@ struct Hw {
 fn ui_page() -> &'static abi::UiPage {
     // SAFETY: mapped at INIT_UI_PAGE in start_servers before any use; fields are atomics.
     unsafe { &*(INIT_UI_PAGE as *const abi::UiPage) }
+}
+
+fn blk_page() -> &'static abi::BlkPage {
+    // SAFETY: mapped at INIT_BLK_PAGE in disk_shared before any use; fields are atomics.
+    unsafe { &*(INIT_BLK_PAGE as *const abi::BlkPage) }
 }
 
 fn net_page() -> &'static abi::NetPage {
@@ -396,6 +410,11 @@ pub struct Processes {
     mmio_nics: Vec<NicCard>,
     net_page: Option<Slot>,
     net_signal: Option<Slot>,
+    /// ADR-48: `blk`, and what it shares with `fs`: the page of requests and the
+    /// disk region (DMA; one large page, or small pages in order), made once, owned by `init`.
+    blk: Option<usize>,
+    blk_page: Option<Slot>,
+    disk_region: Vec<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
     /// Objects that outlive a server, so it can start again: `ui`'s page, the IRQ handlers
@@ -479,6 +498,9 @@ impl Processes {
             mmio_nics: Vec::new(),
             net_page: None,
             net_signal: None,
+            blk: None,
+            blk_page: None,
+            disk_region: Vec::new(),
             hw: None,
             ui_page: None,
             ui_irq: None,
@@ -655,6 +677,9 @@ impl Processes {
         self.hw = Some(hw);
         self.start_ui()?;
         self.start_devices()?;
+        if let Err(e) = self.start_blk() {
+            log::error!("blk: cannot start: {e:?}");
+        }
         self.start_fs()
     }
 
@@ -1014,10 +1039,6 @@ impl Processes {
         if cfg!(feature = "selftest") {
             fs_args.push("--selftest");
         }
-        // Headless: a 512 KiB cache instead of 2 MiB (the disk is little used).
-        if cfg!(feature = "headless") {
-            fs_args.push("dma_kib=512");
-        }
         if let Some(old) = self.fs_power.take() {
             let _ = res::delete(old);
         }
@@ -1026,6 +1047,7 @@ impl Processes {
             let _ = res::delete(old);
         }
         let log_frames = self.log_frames.clone();
+        let (blk_page, region) = self.disk_shared()?;
         let (mut signal, mut power, mut log, mut frames) = (None, None, None, Vec::new());
         let fs_strings: Vec<&str> = core::iter::once("fs")
             .chain(fs_args.iter().copied())
@@ -1051,6 +1073,8 @@ impl Processes {
                     .copy(&abs(page), CapRights::all())
                     .map_err(kernel)?;
                 vspace::map(r, owner, p.vspace, copy, abi::FS_PAGE, Rights::RW)?;
+                map_copies(r, owner, p.vspace, &[blk_page], abi::blk::PAGE_AT)?;
+                map_copies(r, owner, p.vspace, &region, abi::DMA)?;
                 let send = r.alloc_copy(ROOT)?;
                 abs(send)
                     .mint(
@@ -1098,6 +1122,7 @@ impl Processes {
         )?;
         self.procs[fs].as_mut().unwrap().ui_frames = frames;
         self.fs = Some(fs);
+        self.connect_blk()?;
         self.fs_signal = signal;
         self.fs_power = power;
         self.fs_log = log;
@@ -1247,6 +1272,114 @@ impl Processes {
             if let Err(e) = result {
                 log::error!("nic{i}: cannot start: {e:?}");
             }
+        }
+        Ok(())
+    }
+
+    /// The page of requests and the disk region `blk` and `fs` share (ADR-48), made the first
+    /// time either starts and kept for good: a restart of one must not take the other's data.
+    /// The region is DMA memory (physically contiguous): 2 MiB, one large page; 512 KiB on
+    /// headless builds (the disk is little used), small pages of one untyped piece.
+    fn disk_shared(&mut self) -> Result<(Slot, Vec<Slot>), SpawnError> {
+        if let Some(page) = self.blk_page {
+            return Ok((page, self.disk_region.clone()));
+        }
+        let len = if cfg!(feature = "headless") {
+            512 << 10
+        } else {
+            abi::DMA_SIZE
+        };
+        // No heap use inside res::with: room for every page.
+        let mut frames = Vec::with_capacity(len / PAGE);
+        let (page, pa) = res::with(|r| -> Result<(Slot, u64), SpawnError> {
+            let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            vspace::map(r, ROOT, VSPACE.cap(), page, INIT_BLK_PAGE, Rights::RW)?;
+            if len == LARGE {
+                let frame = r.alloc(ROOT, FrameObjectType::LargePage.blueprint())?;
+                frames.push(frame);
+                return Ok((page, r.paddr(frame).ok_or(SpawnError::NoSuchProgram)?));
+            }
+            let bits = len.next_power_of_two().trailing_zeros() as usize;
+            let ut = r.alloc(ROOT, ObjectBlueprint::Untyped { size_bits: bits })?;
+            for _ in 0..len / PAGE {
+                let frame = r.alloc_copy(ROOT)?;
+                cap::<sel4::cap_type::Untyped>(ut)
+                    .untyped_retype(
+                        &FrameObjectType::GRANULE.blueprint(),
+                        &sel4::init_thread::slot::CNODE
+                            .cap()
+                            .absolute_cptr_for_self(),
+                        frame as usize,
+                        1,
+                    )
+                    .map_err(kernel)?;
+                frames.push(frame);
+            }
+            Ok((page, r.paddr(ut).ok_or(SpawnError::NoSuchProgram)?))
+        })?;
+        blk_page().dma_pa.store(pa, Ordering::Relaxed);
+        blk_page().dma_len.store(len as u64, Ordering::Release);
+        self.blk_page = Some(page);
+        self.disk_region = frames;
+        Ok((page, self.disk_region.clone()))
+    }
+
+    /// Starts the disk's driver (ADR-48): it takes the NVMe controller itself
+    /// (`MAP_PCI`, `PCI_IRQ`); the page of requests at `abi::blk::PAGE_AT`, the disk region at
+    /// `abi::DMA`; a handle to `devices` (the PCI list), the console.
+    fn start_blk(&mut self) -> Result<(), SpawnError> {
+        let (ui, devices) = (
+            self.ui.ok_or(SpawnError::NoSuchProgram)?,
+            self.devices.ok_or(SpawnError::NoSuchProgram)?,
+        );
+        let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
+        let devices_ep = self.procs[devices].as_ref().unwrap().ep;
+        let (page, region) = self.disk_shared()?;
+        let memory = self.memory_of(Kind::Blk);
+        let mut console_frames = Vec::new();
+        let blk = self.create(
+            Kind::Blk,
+            BLK,
+            "blk",
+            &["blk"],
+            PRIO_BLK,
+            None,
+            (0, 0, 0),
+            memory,
+            |r, p| {
+                let owner = owner_of(p.index);
+                console_frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
+                p.mint(abi::CAP_DEVICES, devices_ep, ipc::badge(p.index as u64, 0))?;
+                let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                map_copies(r, owner, p.vspace, &[page], abi::blk::PAGE_AT)?;
+                map_copies(r, owner, p.vspace, &region, abi::DMA)
+            },
+        )?;
+        self.procs[blk].as_mut().unwrap().ui_frames = console_frames;
+        self.blk = Some(blk);
+        self.service_started(crate::services::Which::Blk, blk);
+        self.connect_blk()
+    }
+
+    /// `blk` and `fs` get send caps to each other's notification: `fs` rings the driver
+    /// (requests), the driver signals `fs` (done, or ready after a restart).
+    fn connect_blk(&mut self) -> Result<(), SpawnError> {
+        let (Some(blk), Some(fs)) = (self.blk, self.fs) else {
+            return Ok(());
+        };
+        let b = self.procs[blk].as_ref().unwrap();
+        let f = self.procs[fs].as_ref().unwrap();
+        let pairs = [
+            (f.cnode, b.ntfn, abi::blk::NOTIFY_REQ),
+            (b.cnode, f.ntfn, abi::blk::NOTIFY_DONE),
+        ];
+        for (cnode, ntfn, bit) in pairs {
+            let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
+            let s = slot_in(cnode, S, abi::blk::CAP_PEER);
+            let _ = s.delete();
+            s.mint(&abs(ntfn), CapRights::write_only(), abi::NOTIFY_BADGE | bit)
+                .map_err(kernel)?;
         }
         Ok(())
     }
@@ -1433,6 +1566,7 @@ impl Processes {
             Kind::Fs => Which::Fs,
             Kind::Net => Which::Net,
             Kind::Nic(i) => Which::Nic(i),
+            Kind::Blk => Which::Blk,
             Kind::Program => return None,
         };
         let s = self.services.iter().find(|s| s.which == which)?;
@@ -1447,6 +1581,7 @@ impl Processes {
             Kind::Fs => Which::Fs,
             Kind::Net => Which::Net,
             Kind::Nic(i) => Which::Nic(i),
+            Kind::Blk => Which::Blk,
             Kind::Program => Which::Login,
         };
         self.services
@@ -1522,6 +1657,7 @@ impl Processes {
             }),
             Which::Login => self.start_leader(self.leader_args).map(drop),
             Which::Nic(i) => self.start_nic(i as usize),
+            Which::Blk => self.start_blk(),
             Which::Svcmgr => self.start_svcmgr(),
             Which::Net => {
                 // Its image is on the disk: fs sends it (NET_IMAGE), which starts it. Until then
@@ -1680,10 +1816,12 @@ impl Processes {
         let devices = self.devices.ok_or(SpawnError::NoSuchProgram)?;
         let ep = self.procs[devices].as_ref().unwrap().ep;
         for (j, p) in self.procs.iter().enumerate() {
-            let Some(p) = p
-                .as_ref()
-                .filter(|p| matches!(p.kind, Kind::Program | Kind::Fs | Kind::Net | Kind::Nic(_)))
-            else {
+            let Some(p) = p.as_ref().filter(|p| {
+                matches!(
+                    p.kind,
+                    Kind::Program | Kind::Fs | Kind::Net | Kind::Nic(_) | Kind::Blk
+                )
+            }) else {
                 continue;
             };
             let s = slot_in(p.cnode, p.cnode_bits, abi::CAP_DEVICES);
@@ -2254,6 +2392,7 @@ impl Processes {
             Kind::Fs => Some(Which::Fs),
             Kind::Net => Some(Which::Net),
             Kind::Nic(i) => Some(Which::Nic(i)),
+            Kind::Blk => Some(Which::Blk),
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
@@ -2265,6 +2404,8 @@ impl Processes {
             Kind::Net => self.net = None,
             // It has no clients; net keeps its frames' region and goes on without the card.
             Kind::Nic(i) => self.nics[i as usize] = None,
+            // fs keeps its requests in the page; the next blk sends them again.
+            Kind::Blk => self.blk = None,
             Kind::Fs => self.fs = None,
         }
         if let Some(which) = which {

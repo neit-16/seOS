@@ -37,6 +37,7 @@ fn main(args: libos::Args) -> i64 {
             println!("fscrash: {:?}", fs.control(abi::fs::CRASH, 0));
             0
         }
+        "blkcrash" => blkcrash(),
         "grab" => grab(args.get(1).unwrap_or("")),
         "shrink" => shrink(),
         "membench" => membench(),
@@ -73,6 +74,63 @@ fn cpubench(only: &str) -> i64 {
 
 /// File system speed (it): `ls -l` of 1,000 files, open + read of a cached 4 KB file,
 /// and a sequential read of a file larger than the cache. Cleans up after itself.
+/// `blk` crashes while a 10 MiB file is written, and again
+/// while it is read back from the disk; the file must come back whole, with no error seen here.
+fn blkcrash() -> i64 {
+    use libos::fs;
+    const LEN: usize = 10 << 20;
+    const CHUNK: usize = 64 << 10;
+    let byte = |i: usize| (i ^ (i >> 11) ^ (i >> 19)) as u8;
+    let crash = || libos::Handle::from_slot(abi::CAP_FS).control(abi::fs::BLK_CRASH, 0);
+    let run = || -> libos::Result<()> {
+        let mut buf = alloc::vec![0u8; CHUNK];
+        let mut f = fs::File::create("/blkcrash")?;
+        for off in (0..LEN).step_by(CHUNK) {
+            if off == LEN / 2 {
+                crash()?;
+            }
+            for (k, b) in buf.iter_mut().enumerate() {
+                *b = byte(off + k);
+            }
+            f.write_all(&buf)?;
+        }
+        drop(f);
+        fs::sync()?;
+        // The cache holds the file's end: its start comes from the disk.
+        let mut f = fs::File::open("/blkcrash")?;
+        let mut off = 0;
+        loop {
+            if off == 1 << 20 {
+                crash()?;
+            }
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(k) = (0..n).find(|&k| buf[k] != byte(off + k)) {
+                eprintln!("blkcrash: byte {} differs", off + k);
+                return Err(libos::Error::BadRequest);
+            }
+            off += n;
+        }
+        if off != LEN {
+            eprintln!("blkcrash: read {off} bytes of {LEN}");
+            return Err(libos::Error::BadRequest);
+        }
+        fs::remove_file("/blkcrash")
+    };
+    match run() {
+        Ok(()) => {
+            println!("blkcrash: 10 MiB written and read back through 2 blk crashes: ok");
+            0
+        }
+        Err(e) => {
+            eprintln!("blkcrash: {e:?}");
+            1
+        }
+    }
+}
+
 fn fsbench() -> i64 {
     use libos::fs;
     let run = || -> libos::Result<()> {

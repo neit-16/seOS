@@ -80,32 +80,7 @@ impl Nvme {
     /// `regs` must map the controller's BAR 0 and `dma` at least `RESERVED` bytes of
     /// physically contiguous memory at `dma_pa`, both for as long as the value lives.
     pub unsafe fn new(regs: usize, dma: usize, dma_pa: u64) -> Result<Nvme, Error> {
-        let mut n = Nvme {
-            regs,
-            dma,
-            dma_pa,
-            stride: 0,
-            admin: Queue {
-                sq: ADMIN_SQ,
-                cq: ADMIN_CQ,
-                id: 0,
-                tail: 0,
-                head: 0,
-                phase: true,
-            },
-            io: Queue {
-                sq: IO_SQ,
-                cq: IO_CQ,
-                id: 1,
-                tail: 0,
-                head: 0,
-                phase: true,
-            },
-            in_flight: 0,
-            blocks: 0,
-            block_size: 0,
-            model: [b' '; 40],
-        };
+        let mut n = Self::at(regs, dma, dma_pa);
         let cap = n.read64(CAP);
         n.stride = 2 + ((cap >> 32) & 0xf) as usize;
         // Disable, wait for not ready, program the admin queues, enable, wait for ready.
@@ -165,6 +140,64 @@ impl Nvme {
         n.admin(cmd)?;
         n.write32(INTMC, 1);
         Ok(n)
+    }
+
+    fn at(regs: usize, dma: usize, dma_pa: u64) -> Nvme {
+        Nvme {
+            regs,
+            dma,
+            dma_pa,
+            stride: 0,
+            admin: Queue {
+                sq: ADMIN_SQ,
+                cq: ADMIN_CQ,
+                id: 0,
+                tail: 0,
+                head: 0,
+                phase: true,
+            },
+            io: Queue {
+                sq: IO_SQ,
+                cq: IO_CQ,
+                id: 1,
+                tail: 0,
+                head: 0,
+                phase: true,
+            },
+            in_flight: 0,
+            blocks: 0,
+            block_size: 0,
+            model: [b' '; 40],
+        }
+    }
+
+    /// Deletes the I/O queues a previous driver left on the controller (it ended, maybe with
+    /// commands in flight), before [`Nvme::new`] resets it. QEMU's reset forgets a queue's
+    /// unread completions without counting them out, and the INTx line then stays asserted for
+    /// good (ADR-48); deleting the queues counts them out. The previous driver's
+    /// admin queues are as `new` left them: four commands done, nothing in flight. Does nothing
+    /// if the controller is not running.
+    ///
+    /// # Safety
+    /// As `new`, with the DMA region as the previous driver left it.
+    pub unsafe fn release(regs: usize, dma: usize, dma_pa: u64) -> Result<(), Error> {
+        let mut n = Self::at(regs, dma, dma_pa);
+        let cap = n.read64(CAP);
+        n.stride = 2 + ((cap >> 32) & 0xf) as usize;
+        // Ready, even if failed (CFS: a completion it could not write while bus mastering was
+        // off): QEMU still runs admin commands then.
+        if n.read32(CC) & 1 == 0 || n.read32(CSTS) & 1 == 0 {
+            return Ok(());
+        }
+        (n.admin.tail, n.admin.head) = (4, 4);
+        // Delete I/O submission queue 1, then completion queue 1 (an SQ first, as required).
+        for opcode in [0x00, 0x04] {
+            let mut cmd = [0u32; 16];
+            cmd[0] = opcode;
+            cmd[10] = 1;
+            n.admin(cmd)?;
+        }
+        Ok(())
     }
 
     pub fn model(&self) -> &str {

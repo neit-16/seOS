@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod cache;
+mod disk;
 mod vfs;
 
 use alloc::collections::VecDeque;
@@ -23,7 +24,8 @@ use abi::fs as api;
 use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
 
-use cache::{Cache, dma, wait_disk};
+use cache::{Cache, dma};
+use disk::{Disk, wait_disk};
 use vfs::{Error, Kind, Owner, RamFs, Stat, Vfs};
 
 libos::entry!(main);
@@ -989,6 +991,10 @@ impl Fs {
             }
             api::SYNC => self.sync().map(|()| 0).map_err(to_status),
             api::CRASH if self.selftest => panic!("crash requested (test build)"),
+            api::BLK_CRASH if self.selftest => {
+                disk::page().crash.store(1, Ordering::Relaxed);
+                Ok(0)
+            }
             api::MKDIR | api::RMDIR | api::UNLINK => {
                 let p = path_at(shm, off, len)?;
                 let removing = req.handle != api::MKDIR;
@@ -1335,11 +1341,6 @@ impl Handler for Fs {
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
-        if bits & abi::NOTIFY_IRQ != 0 {
-            // No disk command in flight (wait_disk handles those): the line is shared with
-            // another device (ADR-24); say we are done with it.
-            cache::ack_irq();
-        }
         if bits & abi::NOTIFY_CLIENTS != 0 {
             self.close_ended(ctx);
         }
@@ -1470,13 +1471,7 @@ fn send_etc(fs: &mut Fs, path: &str, op: u64) {
 }
 
 /// A disk read or write through DMA pages at `at`, before the cache is in use.
-fn raw(
-    disk: &mut nvme::Nvme,
-    write: bool,
-    lba: u64,
-    len: usize,
-    at: usize,
-) -> Result<(), nvme::Error> {
+fn raw(disk: &mut Disk, write: bool, lba: u64, len: usize, at: usize) -> Result<(), disk::Error> {
     let pages: Vec<usize> = (0..len.div_ceil(nvme::PAGE))
         .map(|i| at + i * nvme::PAGE)
         .collect();
@@ -1486,7 +1481,7 @@ fn raw(
 }
 
 /// The ext2 partition from the GPT: (first byte, length in bytes).
-fn find_partition(disk: &mut nvme::Nvme) -> Result<Option<(u64, u64)>, nvme::Error> {
+fn find_partition(disk: &mut Disk) -> Result<Option<(u64, u64)>, disk::Error> {
     let bs = disk.block_size as u64;
     let buf = nvme::RESERVED;
     raw(disk, false, 1, bs as usize, buf)?;
@@ -1518,7 +1513,7 @@ fn find_partition(disk: &mut nvme::Nvme) -> Result<Option<(u64, u64)>, nvme::Err
 
 /// NVMe self-test (`--selftest`): read speed (at least 50 MB/s) with many 64 KiB
 /// commands in flight, and a write read back in the free sectors before the first partition.
-fn selftest(disk: &mut nvme::Nvme) -> Result<(), nvme::Error> {
+fn selftest(disk: &mut Disk) -> Result<(), disk::Error> {
     let bs = disk.block_size as u64;
     let slots = (cache::dma_len() - nvme::RESERVED) / nvme::MAX_IO;
     let len = (16usize << 20).min((disk.blocks * bs) as usize);
@@ -1557,49 +1552,21 @@ fn selftest(disk: &mut nvme::Nvme) -> Result<(), nvme::Error> {
     raw(disk, true, lba, nvme::PAGE, b)?;
     if !ok {
         eprintln!("fs: NVME SELFTEST: FAIL (read back differs)");
-        return Err(nvme::Error::BadRequest);
+        return Err(disk::Error::BadRequest);
     }
     println!("fs: NVME SELFTEST: PASS ({} MB/s)", len / us);
     Ok(())
 }
 
-fn start_disk() -> Result<nvme::Nvme, String> {
-    let mut list = [abi::PciInfo::default(); 32];
-    let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
-    let dev = list[..n]
-        .iter()
-        .find(|d| d.class >> 8 == 0x0108)
-        .ok_or_else(|| String::from("no NVMe controller on the PCIe bus"))?;
-    let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
-    let dma_pa =
-        libos::sys::dma_alloc(cache::dma_len()).map_err(|e| alloc::format!("DMA: {e:?}"))?;
-    libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
-    // SAFETY: init mapped BAR 0 at `regs` and the DMA region at abi::DMA for this process.
-    unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa) }.map_err(|e| alloc::format!("{e:?}"))
-}
-
 fn main(args: libos::Args) -> i64 {
-    // `dma_kib=<n>` (headless builds): a smaller DMA region, so a smaller cache.
-    if let Some(kib) = args
-        .iter()
-        .find_map(|a| a.strip_prefix("dma_kib="))
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        let len = (kib << 10).clamp(nvme::RESERVED + 64 * cache::BLOCK, abi::DMA_SIZE);
-        cache::DMA_LEN.store(
-            len.next_multiple_of(abi::PAGE),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    let mut disk = match start_disk() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("fs: no disk: {e}");
-            return 1;
-        }
-    };
+    // The disk region's size: init's (smaller on headless builds).
+    cache::DMA_LEN.store(
+        disk::page().dma_len.load(Ordering::Acquire) as usize,
+        Ordering::Relaxed,
+    );
+    let mut disk = Disk::new();
     println!(
-        "fs: NVMe {} ({} MiB, {} B blocks)",
+        "fs: disk {} ({} MiB, {} B blocks) through blk",
         disk.model(),
         (disk.blocks * disk.block_size as u64) >> 20,
         disk.block_size

@@ -679,6 +679,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("DEVICES_ELF", app_elf("devices"))
         .env("FS_ELF", app_elf("fs"))
         .env("NIC_ELF", app_elf("nic"))
+        .env("BLK_ELF", app_elf("blk"))
         .env("LOGIN_SHA256", digest("login").0)
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
@@ -747,6 +748,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "net",
             "-p",
             "nic",
+            "-p",
+            "blk",
             "-p",
             "fetch",
             "-p",
@@ -4105,6 +4108,12 @@ fn demo_steps<'a>(
         Step::Send("cat /docs/note.txt\r"),
         Step::Expect("xin chao"),
         Step::Expect("> "),
+        // ADR-48: the disk's driver crashes during a write and a read; blk starts
+        // again and sends what was in progress again, unseen by the program.
+        Step::Send("blkcrash\r"),
+        Step::Expect("blk: started again"),
+        Step::Expect("blkcrash: 10 MiB written and read back through 2 blk crashes: ok"),
+        Step::Expect("> "),
         // the editor, pipes, redirections, environment, programs from the disk.
         Step::Send("edit /home/hello.txt\r"),
         Step::Expect("^S Save"),
@@ -5186,7 +5195,7 @@ fn budget(save: bool) -> Result {
             .map_err(|e| format!("{}: {e}", p.display()))
     };
     // The root task embeds the servers (and, in this self-test build, `demo`).
-    let embedded: u64 = ["ui", "fs", "devices", "nic", "demo"]
+    let embedded: u64 = ["ui", "fs", "devices", "nic", "blk", "demo"]
         .iter()
         .map(|a| size(&app_elf(a)))
         .sum::<Result<u64>>()?;
@@ -6021,6 +6030,7 @@ const BENCH_COMMANDS: &[&str] = &[
     "membench",
     "ptytest",
     "fscrash",
+    "blkcrash",
     "mkbig",
     "netbench",
     "netcrash",

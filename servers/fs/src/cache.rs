@@ -1,4 +1,5 @@
-//! The block cache: fixed-size, in the DMA region, so the disk reads straight into it.
+//! The block cache: fixed-size, in the disk region (shared with `blk`, ADR-48), so the
+//! disk reads straight into it.
 //! Least recently used blocks are replaced. Sequential misses read ahead 128 KiB, doubled on
 //! each next one up to 512 KiB (a quarter of the cache at most), in commands the disk runs
 //! together; modified blocks stay in the cache until `flush` (on `sync`, when a dirty block must be
@@ -7,7 +8,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use libos::sel4::{seL4_IPCBuffer, seL4_Word};
+use crate::disk::{Disk, wait_disk};
 
 pub const BLOCK: usize = ext2::BLOCK;
 /// Blocks read ahead on a sequential miss: 128 KiB, then doubled up to 512 KiB. a
@@ -18,7 +19,7 @@ const READ_AHEAD_MAX: u64 = 128;
 const PER_IO: usize = nvme::MAX_IO / nvme::PAGE;
 
 pub struct Cache {
-    pub disk: nvme::Nvme,
+    pub disk: Disk,
     /// First disk block of the partition and disk blocks per cache block.
     start: u64,
     per_block: u64,
@@ -41,32 +42,6 @@ pub struct Cache {
     pub misses: u64,
 }
 
-fn ipc() -> &'static mut seL4_IPCBuffer {
-    // SAFETY: init maps the IPC buffer there; fs is single-threaded.
-    unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
-}
-
-/// Acknowledges the disk's interrupt line (on a shared line, tells `init` this driver is done).
-pub fn ack_irq() {
-    ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
-}
-
-/// Waits until the disk has no command in flight. Returns the first command error and the other
-/// signals that arrived meanwhile (timer, clients ended), which the caller must not lose.
-pub fn wait_disk(disk: &mut nvme::Nvme) -> (Result<(), nvme::Error>, u64) {
-    let (mut first, mut other) = (Ok(()), 0);
-    while disk.in_flight() != 0 {
-        let (_, bits) = ipc().seL4_Wait(abi::CAP_NOTIFICATION as seL4_Word);
-        let bits = bits & !abi::NOTIFY_BADGE;
-        if bits & abi::NOTIFY_IRQ != 0 {
-            disk.complete(|_, r| first = first.and(r));
-            ack_irq();
-        }
-        other |= bits & !abi::NOTIFY_IRQ;
-    }
-    (first, other)
-}
-
 /// DMA offset of cache slot `i`.
 fn slot_at(i: usize) -> usize {
     nvme::RESERVED + i * BLOCK
@@ -78,7 +53,7 @@ pub fn dma(off: usize, len: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((abi::DMA + off) as *mut u8, len) }
 }
 
-/// Bytes of the DMA region: `abi::DMA_SIZE`, or less from `dma_kib=` (headless builds).
+/// Bytes of the disk region: `BlkPage::dma_len`, which `init` sets (less on headless builds).
 pub static DMA_LEN: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(abi::DMA_SIZE);
 
@@ -93,7 +68,7 @@ pub fn max_slots() -> usize {
 
 impl Cache {
     /// A cache of `slots` blocks over the partition at disk byte `start` of `len` bytes.
-    pub fn new(disk: nvme::Nvme, start: u64, len: u64, slots: usize) -> Cache {
+    pub fn new(disk: Disk, start: u64, len: u64, slots: usize) -> Cache {
         let bs = disk.block_size as u64;
         let slots = slots.clamp(PER_IO * 2, max_slots());
         Cache {
