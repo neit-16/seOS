@@ -1,5 +1,13 @@
 # Changelog
 
+## the disk's driver as its own process
+
+- `blk` (ADR-48) is the NVMe driver, a built-in service started after `devices` and before `fs`. `fs` keeps the file system and its cache and loses the caps `pci-device`, `pci-irq` and `dma`. The two share `init`'s disk region (the driver's queues and `fs`'s cache, which the disk reads and writes directly) and a page of 31 requests (`abi::BlkPage`, `docs/ipc/blk.md`), with a doorbell each way.
+- When `blk` crashes, `init` starts it again at once and the new one sends again every request not yet done: programs see a delay, no error. When `fs` restarts, it waits for its old requests, and `blk` keeps running. Test: `bench blkcrash` writes and reads back 10 MiB through two `blk` crashes.
+- `nvme::Nvme::release` deletes a previous driver's I/O queues before the reset: QEMU 11.1.1's NVMe reset leaves its interrupt up (`patches/upstream/qemu-nvme-cq-pending`).
+- The kernel is a release build (no assertions) for every build: one IPC round trip 364 → 337 ns.
+- ADR-47's addendum: MCS's fastpath skips servers with their own scheduling context, which every seOS server has. Passive servers are.
+
 ## the MCS kernel
 
 - The kernel is MCS (ADR-47). Every thread runs on a scheduling context from `init`: a 10 ms round-robin slice by default. `services.conf` and `/etc/services` may cap a service's CPU with `cpu = budget/period` (µs); none is capped by default.
