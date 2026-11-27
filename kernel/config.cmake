@@ -9,6 +9,9 @@ set(QEMU_GIC_VERSION 3 CACHE STRING "")
 # Must match the RAM given to QEMU (xtask QEMU_MEM_MIB): the kernel's memory map comes from this DTB.
 set(QEMU_MEMORY 256 CACHE STRING "")
 set(KernelVerificationBuild OFF CACHE BOOL "")
+# no kernel assertions, as the verified configurations. With printing off a
+# failed assertion only stopped the machine silently; without them IPC is 8 % faster (ADR-47).
+set(KernelDebugBuild OFF CACHE BOOL "")
 # No kernel printing: the PL011 belongs to ui (console input and output). init prints
 # through ui; kernel fault messages are replaced by init's own fault reports.
 set(KernelPrinting OFF CACHE BOOL "")
