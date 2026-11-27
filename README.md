@@ -74,9 +74,10 @@ kernel/patches         seL4 patches for VirtualBox and Hypervisor.framework (ADR
 servers/init           root task: resources, process manager, init services
 servers/ui             console server (PL011, stdin/stdout/stderr)
 servers/devices        time, power and PCI server (sleep, wall clock, shutdown, reboot, power button, lspci)
-servers/fs             files: NVMe driver, block cache, ext2 at /, RAM files at /tmp (docs/ipc/fs.md)
+servers/fs             files: block cache, ext2 at /, RAM files at /tmp (docs/ipc/fs.md)
+servers/blk            the disk's driver (NVMe), a process of its own (ADR-48, docs/ipc/blk.md)
 drivers/pl011          UART driver (used by ui)
-drivers/nvme           NVMe driver (used by fs)
+drivers/nvme           NVMe driver (used by blk)
 apps/shell             the shell (docs/user-guide/shell.md)
 apps/coreutils         /bin/core: ls, cat, grep, ... and the editor (docs/user-guide/coreutils.md)
 apps/sample            a sample program installed by copying it into /bin

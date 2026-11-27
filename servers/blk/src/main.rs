@@ -166,6 +166,7 @@ fn main(_args: libos::Args) -> i64 {
         Ok(b) => b,
         Err(e) => {
             eprintln!("blk: {e}");
+            // 1 (not a crash): init leaves the restart to svcmgr's backoff.
             return 1;
         }
     };

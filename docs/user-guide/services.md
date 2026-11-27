@@ -20,12 +20,15 @@ It starts again at once. If it crashes again, the next start waits 100 ms, then 
 SERVICE    STATE         PID RESTARTS     MEMORY
 ui         running         1        0   2048 KiB
 devices    running         2        0   2048 KiB
+blk        running         3        0   1024 KiB
 fs         running        12        0   6144 KiB
 login      running        40        0  16384 KiB
 nic0       running         5        0   2048 KiB
 ```
 
 `nic0`, `nic1`... drive the network cards, one each; `net` keeps TCP/IP. `svc restart nic0` (or a crash) starts the card's driver again: open connections and SSH sessions carry on, and TCP sends again what was lost. A `[nic]` block in `/etc/services` sets them all.
+
+`blk` drives the disk; `fs` keeps the files and their cache. `svc restart blk` (or a crash) starts the disk's driver again: reads and writes in progress are sent to the disk again, and programs see only a short wait.
 
 ## `/etc/services`
 

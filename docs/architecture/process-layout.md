@@ -13,8 +13,8 @@ earlier, extended (sessions, servers), earlier (`fs`, driver services), earlier 
 | `0x20_0003_0000` (`SHM_FS`) | Session with `fs`: 64 KiB (paths, file data, directory records) | `RW` |
 | `0x20_0004_0000` (`SHM_NET`) | Session with `net`: 8 KiB (socket data; small so a process stays within 256 KiB) | `RW` |
 | `0x30_0000_0000` (`SESSIONS`) | Servers only: client `i`'s session region at `SESSIONS + i * 64 KiB` | `RW` |
-| `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`, `GPIO`), `devices`' view of PCIe bus 0 (`ECAM`, 1 MiB), `fs`'s page shared with `init` (`FS_PAGE`), `devices`' page shared with `init` (`DEV_PAGE`: `init`'s wake-up time, owed replies), the system log ring (`LOG`, 64 KiB, `fs`) | `RW` / device |
-| `0x50_0000_0000` (`DMA`) | Servers only: physically contiguous RAM from `DMA_ALLOC`: 2 MiB (one large page), or less in small pages (headless builds, `fs` 512 KiB, `net` 1 MiB; `devices` 32 KiB for a virtio-rng) | `RW` |
+| `0x40_0000_0000`… | Servers only: `ui`'s page shared with `init` (`UI_PAGE`), device registers (`UART`, `RTC`, `GPIO`), `devices`' view of PCIe bus 0 (`ECAM`, 1 MiB), `fs`'s page shared with `init` (`FS_PAGE`), `devices`' page shared with `init` (`DEV_PAGE`: `init`'s wake-up time, owed replies), the system log ring (`LOG`, 64 KiB, `fs`), the `BlkPage` (`blk::PAGE_AT`, `blk` and `fs`) | `RW` / device |
+| `0x50_0000_0000` (`DMA`) | Servers only: physically contiguous RAM from `DMA_ALLOC`: 2 MiB (one large page), or less in small pages (headless builds, `net` 1 MiB; `devices` 32 KiB for a virtio-rng). `blk` and `fs` (ADR-48): the disk region instead, `init`'s, 2 MiB (512 KiB headless), mapped in both | `RW` |
 | `0x51_0000_0000` (`MMIO`) | Servers only: PCI device registers from `MAP_PCI`, one BAR after another | device |
 | `0x10_0000_0000` (`HEAP_BASE`) upward | Heap, grown by `GROW` requests, at most 1 GiB | `RW` |
 | `0x7f_000f_0000`..`0x7f_0010_0000` | Stack, 64 KiB; `sp` starts at `STACK_TOP` = `0x7f_0010_0000` | `RW` |
@@ -33,14 +33,14 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | Slot | Cap |
 |---|---|
 | 1 `CAP_INIT` | Handle to `init` (process services), badge = process index |
-| 2 | Free since with MCS the fault endpoint (`init`'s, with `FAULT_BADGE` set, so `init` tells faults from requests) is copied into the TCB (ADR-47) |
+| 2 | Free since with MCS the fault endpoint (`init`'s, with `FAULT_BADGE` set, so `init` tells faults from requests) is copied into the TCB (ADR-47). earlier, `blk` and `fs` only: a send cap to the other's notification (`blk::CAP_PEER`, ADR-48) |
 | 3, 4, 5 | stdin, stdout, stderr: handles to `ui` (handles 0, 1, 2) |
 | 6 `CAP_DEVICES` | Handle to `devices` (time, randomness) |
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |
 | 8 `CAP_CONNECT` | Handle to the server given to `spawn(.., connect)` |
 | 9 `CAP_FS` | Handle to `fs` (files, docs/ipc/fs.md) |
 | 10 `CAP_NET` | Handle to `net` (sockets, docs/ipc/net.md) |
-| 16-25 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `fs`: the NVMe disk's INTx line), send cap to the bound notification (`devices`' timer thread signals it; `fs` waits on it for disk completions), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer), send cap to `net`'s notification (`devices`, `CAP_NET_ALARM`), the xHCI controller's IRQ handler (`ui`, `CAP_USB_IRQ`; `CAP_IRQ` is its UART's), send cap to `ui`'s notification (`devices`, `CAP_UI_ALARM`: key repeat); ADR-47, `devices` only: its timer thread's TCB (19), scheduling context (26), `SchedControl` (27) and arm notification (28) |
+| 16-25 | Servers only: IRQ handler (`ui`: UART; `devices`: GPIO power button; `blk`: the NVMe disk's INTx line), send cap to the bound notification (`devices`' timer thread signals it), SMC cap (`devices`, PSCI power off/reset, ADR-20), send cap to `fs`'s notification (`devices`, for `ALARM`), send cap to `init`'s notification (`devices`, `CAP_INIT_ALARM`: the service manager's restart timer), send cap to `net`'s notification (`devices`, `CAP_NET_ALARM`), the xHCI controller's IRQ handler (`ui`, `CAP_USB_IRQ`; `CAP_IRQ` is its UART's), send cap to `ui`'s notification (`devices`, `CAP_UI_ALARM`: key repeat); ADR-47, `devices` only: its timer thread's TCB (19), scheduling context (26), `SchedControl` (27) and arm notification (28) |
 | 32-63 | Reply objects (MCS, ADR-47): each request binds its caller to one, a deferred request keeps it. Services have theirs from the start; a program that serves asks for them (`init::REPLIES`). `init` keeps the originals |
 
 Servers have a notification bound to their thread; IRQs, timer wake-ups and `init`'s log signal arrive on the same wait as requests, with `NOTIFY_BADGE` set.

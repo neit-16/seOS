@@ -1607,8 +1607,11 @@ impl Processes {
 
     /// A system service ended. ADR-46: whether and when it starts again is
     /// `svcmgr`'s to say (`SVC_SET`); `init` keeps only what cannot wait for it: `devices` (the
-    /// timer `svcmgr` sleeps on) at once, `svcmgr` itself a second later, and the console's
-    /// login while there is no `svcmgr` to ask.
+    /// timer `svcmgr` sleeps on) and `blk` at once, `svcmgr` itself a second later, and the
+    /// console's login while there is no `svcmgr` to ask. `blk` (ADR-48): `fs` waits
+    /// for it, and `svcmgr` may wait for `fs`; and on VirtualBox a disk left with completions
+    /// unread holds its shared line up until a driver resets it, an interrupt loop that leaves
+    /// a program such as `svcmgr` no CPU.
     fn service_ended(&mut self, which: crate::services::Which, code: i64) {
         use crate::services::Which;
         let Some(i) = self.services.iter().position(|s| s.which == which) else {
@@ -1620,6 +1623,8 @@ impl Processes {
         }
         match which {
             Which::Devices => self.restart_service(which),
+            // 1: it found no disk at start; svcmgr's backoff and limit then, not a loop here.
+            Which::Blk if code != 1 => self.restart_service(which),
             Which::Svcmgr => {
                 log::warn!("svcmgr ended with {code}; starting it again in 1 s");
                 // Its backoffs died with it: down again, for the next one to start them.
@@ -2813,7 +2818,9 @@ impl Processes {
                     .map(|s| (s.which, s.index))
                 {
                     None => Response::err(Status::NotFound),
-                    Some((_, Some(_))) if req.len == abi::init::SVC_START => Response::ok(0),
+                    // Running: started again already (`devices`, `blk`: by `init`, at once), so
+                    // svcmgr's later decision about the one that ended does not apply.
+                    Some((_, Some(_))) => Response::ok(0),
                     Some((which, _)) => {
                         let s = &mut self.services[req.offset as usize];
                         match req.len {
