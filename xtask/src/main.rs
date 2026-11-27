@@ -3225,6 +3225,14 @@ fn check_file(path: &'static str, want: &'static str) -> Vec<Step<'static>> {
     vec![Step::Send(cmd), Step::Expect(want), Step::Expect("> ")]
 }
 
+/// headless builds run `usb` too; keys typed on the VM's USB keyboard reach the
+/// console's shell (no screen: `ui` gives them to the console).
+fn headless_usb_steps(t: Target) -> Vec<Step<'static>> {
+    let mut steps = vec![type_text(t, "id > /tmp/k1\n")];
+    steps.extend(check_file("/tmp/k1", "uid=0(root)"));
+    steps
+}
+
 /// it on QEMU: typing on the USB keyboard into a Terminal window (key repeat,
 /// unplugging), the tablet through QMP; then the desktop (`desktop_steps`).
 fn qemu_usb_steps() -> Vec<Step<'static>> {
@@ -4658,9 +4666,9 @@ fn test(verbose: bool) -> Result {
         &demo_steps(
             &typed,
             &junk,
-            // Headless: no keyboard, mouse or desktop; every other step the same.
+            // Headless: no desktop; every other step the same.
             if headless() {
-                Vec::new()
+                headless_usb_steps(Target::Qemu)
             } else {
                 qemu_usb_steps()
             },
@@ -6908,7 +6916,7 @@ fn vbox_test() -> Result {
             &typed,
             &junk,
             if headless() {
-                Vec::new()
+                headless_usb_steps(Target::Vbox)
             } else {
                 vbox_usb_steps()
             },

@@ -690,10 +690,8 @@ impl Processes {
         if let Err(e) = self.start_blk() {
             log::error!("blk: cannot start: {e:?}");
         }
-        // Headless: no USB keyboard or mouse (earlier changes this).
-        if !cfg!(feature = "headless")
-            && let Err(e) = self.start_usb()
-        {
+        // Headless too: a keyboard on the VM's xHCI types into the console.
+        if let Err(e) = self.start_usb() {
             log::error!("usb: cannot start: {e:?}");
         }
         self.start_fs()
