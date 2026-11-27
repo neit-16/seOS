@@ -99,6 +99,11 @@ impl Keyboard {
     }
 }
 
+/// The longest report read, in bits (8 KiB; a full-speed report is at most 64 bytes). Fields
+/// past it are ignored: a device's descriptor is untrusted (a `Report Count` of
+/// 2^32 with a size of 0 kept `parse` looping).
+const MAX_REPORT_BITS: u32 = 8 * 1024 * 8;
+
 /// Where a field is in a report: bit offset and width.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Field {
@@ -180,14 +185,18 @@ impl Pointer {
                         }
                     };
                     let constant = v & 1 != 0;
-                    for n in 0..count {
+                    for n in 0..count.min(MAX_REPORT_BITS) {
+                        if at.1 > MAX_REPORT_BITS {
+                            break;
+                        }
                         let usage = match (usages.get(n as usize), umin, umax) {
                             (Some(&u), _, _) => Some(u),
-                            (None, Some(lo), Some(hi)) if lo + n <= hi => Some(lo + n),
-                            _ => usages.last().copied(),
-                        };
+                            (None, Some(lo), Some(hi)) => lo.checked_add(n).filter(|&u| u <= hi),
+                            _ => None,
+                        }
+                        .or_else(|| usages.last().copied());
                         let f = Field { bit: at.1, size };
-                        at.1 += size;
+                        at.1 = at.1.saturating_add(size);
                         if constant {
                             continue;
                         }
@@ -233,8 +242,9 @@ impl Pointer {
         }
         let wheel = self.wheel.map_or(0, |f| {
             let v = f.read(r);
-            // Sign-extend the field.
-            ((v << (32 - f.size)) as i32 >> (32 - f.size)) as i8
+            // Sign-extend the field (as read: at most 32 bits; none is 0).
+            let shift = 32 - f.size.clamp(1, 32);
+            ((v << shift) as i32 >> shift) as i8
         });
         Some(Mouse {
             x: self.x.read(r),
@@ -320,5 +330,52 @@ mod tests {
         let p = Pointer::parse(&d).unwrap();
         assert!(p.report(&[1, 1, 0, 0, 0, 0, 0]).is_none());
         assert_eq!(p.report(&[2, 4, 1, 0, 2, 0, 0]).unwrap().buttons, 4);
+    }
+
+    /// The hang the fuzz test found: Usage X, Report Size 0, Report Count 2^32 - 1, Input.
+    #[test]
+    fn huge_report_count_ends() {
+        let d = [
+            0x05, 0x01, 0x09, 0x30, 0x75, 0x00, 0x97, 0xff, 0xff, 0xff, 0xff, 0x81, 0x02,
+        ];
+        let p = Pointer::parse(&d).unwrap();
+        assert_eq!(p.report(&[0xff; 8]).unwrap().x, 0);
+    }
+
+    /// what a device sends is untrusted. Descriptors mutated from a real one (or
+    /// random), and random reports of any length, never panic the parser or the readers.
+    #[test]
+    fn fuzz_descriptors_and_reports() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut k = Keyboard::default();
+        let mut out = Vec::new();
+        for round in 0..200_000 {
+            let mut d = if round % 4 == 0 {
+                (0..rand() % 96).map(|_| rand() as u8).collect()
+            } else {
+                TABLET.to_vec()
+            };
+            for _ in 0..rand() % 4 {
+                if !d.is_empty() {
+                    let i = rand() as usize % d.len();
+                    d[i] = rand() as u8;
+                }
+            }
+            d.truncate(rand() as usize % (d.len() + 1));
+            let r: Vec<u8> = (0..rand() % 24).map(|_| rand() as u8).collect();
+            if let Some(p) = Pointer::parse(&d) {
+                let _ = p.report(&r);
+            }
+            out.clear();
+            if let Some(key) = k.report(&r, &mut out) {
+                k.bytes(key, &mut out);
+            }
+        }
     }
 }

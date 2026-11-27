@@ -189,6 +189,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("ui_bytes", 512 << 10),
     ("fs_bytes", 512 << 10),
     ("devices_bytes", 512 << 10),
+    // the USB host, out of `ui`.
+    ("usb_bytes", 512 << 10),
     ("image_bytes", 32 << 20),
     // RAM used once booted, idle at the login screen: 16 MB in text mode (M1); 24 MB with the
     // graphical screen.
@@ -3233,6 +3235,73 @@ fn headless_usb_steps(t: Target) -> Vec<Step<'static>> {
     steps
 }
 
+/// `usb` started again by `svc restart`, then after a crash (`kill`,
+/// test builds); each time the keyboard types and the pointer moves again (`point`, read by
+/// `input-demo` as `seen`), within 2 s (`check_usb_ready`).
+fn usb_restart_steps(
+    t: Target,
+    point: [Step<'static>; 2],
+    seen: [&'static str; 2],
+) -> Vec<Step<'static>> {
+    let rounds = [
+        (
+            "svc restart usb\r",
+            "usb restarted",
+            "id > /tmp/k5\n",
+            "/tmp/k5",
+        ),
+        (
+            "kill usb\r",
+            "usb started again",
+            "id > /tmp/k6\n",
+            "/tmp/k6",
+        ),
+    ];
+    let mut steps = Vec::new();
+    for ((cmd, done, typed, file), (point, seen)) in
+        rounds.into_iter().zip(point.into_iter().zip(seen))
+    {
+        steps.extend([
+            Step::Send(cmd),
+            Step::Expect(done),
+            Step::Expect("usb: USB keyboard on port"),
+            // The prompt came before usb's lines: typing goes on at once.
+            Step::Expect("usb: ready in"),
+            type_text(t, typed),
+        ]);
+        steps.extend(check_file(file, "uid=0(root)"));
+        steps.extend([
+            Step::Send("input-demo 1\r"),
+            Step::Expect("input-demo: move the mouse"),
+            point,
+            Step::Expect(seen),
+            Step::Expect("> "),
+        ]);
+    }
+    steps
+}
+
+/// Every `usb: ready in N ms` (at boot, and after each restart) is within 2 s.
+fn check_usb_ready(out: &str) -> Result {
+    let times: Vec<u64> = out
+        .split("usb: ready in ")
+        .skip(1)
+        .filter_map(|r| r.split(' ').next()?.parse().ok())
+        .collect();
+    let worst = times
+        .iter()
+        .copied()
+        .max()
+        .ok_or("no `usb: ready in` line")?;
+    println!("METRIC usb_ready_ms={worst} ({} starts)", times.len());
+    if worst > 2000 {
+        return Err(format!(
+            "usb took {worst} ms to be ready (limit 2000): {times:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// it on QEMU: typing on the USB keyboard into a Terminal window (key repeat,
 /// unplugging), the tablet through QMP; then the desktop (`desktop_steps`).
 fn qemu_usb_steps() -> Vec<Step<'static>> {
@@ -3274,6 +3343,15 @@ fn qemu_usb_steps() -> Vec<Step<'static>> {
         Step::Expect("x=959 y=269 buttons=0 wheel=1"),
         Step::Expect("> "),
     ]);
+    // 16384 * 1919 / 32767 = 959; 8192 -> 479 and 269; 24576 -> 1439 and 809.
+    steps.extend(usb_restart_steps(
+        t,
+        [
+            input(r#"[{"type":"abs","data":{"axis":"x","value":8192}},{"type":"abs","data":{"axis":"y","value":16384}}]"#),
+            input(r#"[{"type":"abs","data":{"axis":"x","value":24576}},{"type":"abs","data":{"axis":"y","value":24576}}]"#),
+        ],
+        ["x=479 y=539", "x=1439 y=809"],
+    ));
     let at = |x: u32, y: u32| -> &'static str { Box::leak(qemu_at(x, y).into_boxed_str()) };
     let stroke = vec![
         input(at(760, 440)),
@@ -3453,6 +3531,13 @@ fn vbox_usb_steps() -> Vec<Step<'static>> {
         Step::Expect("x=319 y=239 buttons=0 wheel=1"),
         Step::Expect("> "),
     ]);
+    steps.extend(usb_restart_steps(
+        t,
+        [pointer(640, 480, 0, 0), pointer(960, 540, 0, 0)],
+        // VirtualBox's own scaling to the tablet's range moves the point by a pixel or two
+        // (640, 480 -> 638, 478): any event shows the pointer works again.
+        ["mouse x=", "mouse x="],
+    ));
     let stroke = vec![
         pointer(760, 440, 0, 0),
         pointer(760, 440, 0, 1),
@@ -4685,6 +4770,7 @@ fn test(verbose: bool) -> Result {
     }
     check_clock(&out)?;
     check_df(&out)?;
+    check_usb_ready(&out)?;
     check_keygen(&out)?;
     println!("boot test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The file written in the demo is on the disk, and the host's fsck finds no error.
@@ -5227,6 +5313,7 @@ fn budget(save: bool) -> Result {
         ("ui_bytes", size(&app_elf("ui"))?),
         ("fs_bytes", size(&app_elf("fs"))?),
         ("devices_bytes", size(&app_elf("devices"))?),
+        ("usb_bytes", size(&app_elf("usb"))?),
         // The elfloader image carries kernel, DTB and init.
         ("image_bytes", size(&loader)?),
         (
@@ -6930,6 +7017,7 @@ fn vbox_test() -> Result {
     }
     check_clock(&log)?;
     check_df(&log)?;
+    check_usb_ready(&log)?;
     check_keygen(&log)?;
     for (k, v) in metrics(&log) {
         println!("{k}={v}");
