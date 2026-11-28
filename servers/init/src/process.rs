@@ -221,6 +221,9 @@ struct Process {
     pci: Vec<usize>,
     /// ADR-51: its `dmaguard` window, if it drives a device through it.
     window: Option<usize>,
+    /// The pid of the `dmaguard` that opened it: only that one is asked to `DROP` it (a new
+    /// one, still starting, would be calling `init` while `init` waits on it).
+    window_guard: Pid,
     /// The frames of its `fs` and console sessions, to share again with a restarted server.
     fs_frames: Vec<Slot>,
     ui_frames: Vec<Slot>,
@@ -851,7 +854,7 @@ impl Processes {
             },
         )?;
         self.ui = Some(ui);
-        self.procs[ui].as_mut().unwrap().window = side.map(|g| g.window);
+        self.set_window(ui, side);
         self.ui_signal = signal;
         if let Some(signal) = signal {
             crate::console::hand_over(INIT_UI_PAGE, signal);
@@ -1048,7 +1051,7 @@ impl Processes {
             },
         )?;
         self.procs[devices].as_mut().unwrap().ui_frames = frames;
-        self.procs[devices].as_mut().unwrap().window = side.map(|g| g.window);
+        self.set_window(devices, side);
         self.devices = Some(devices);
         self.devices_started = true;
         self.ecam = ecam;
@@ -1445,7 +1448,7 @@ impl Processes {
                 map_copies(r, owner, p.vspace, &region, abi::DMA)
             },
         )?;
-        self.procs[blk].as_mut().unwrap().window = side.map(|g| g.window);
+        self.set_window(blk, side);
         self.procs[blk].as_mut().unwrap().ui_frames = console_frames;
         self.blk = Some(blk);
         self.service_started(crate::services::Which::Blk, blk);
@@ -1664,13 +1667,31 @@ impl Processes {
         })
     }
 
+    /// Process `index` drives a device through window `side` (if any) of the current
+    /// `dmaguard`.
+    fn set_window(&mut self, index: usize, side: Option<GuardSide>) {
+        let guard_pid = self
+            .guard
+            .and_then(|g| self.procs[g].as_ref())
+            .map_or(0, |g| g.pid);
+        let p = self.procs[index].as_mut().unwrap();
+        (p.window, p.window_guard) = (side.map(|g| g.window), guard_pid);
+    }
+
     /// Window `w`'s driver ends. The table says so first (`dmaguard` refuses its requests from
     /// then on), then `DROP` waits for any request of it `dmaguard` is still handling; its
-    /// frames, and their mappings in `dmaguard`, go with the driver afterwards.
-    fn drop_window(&mut self, w: usize) {
+    /// frames, and their mappings in `dmaguard`, go with the driver afterwards. A window a
+    /// previous `dmaguard` opened needs no `DROP` (it went with that one).
+    fn drop_window(&mut self, w: usize, opened_by: Pid) {
         let t = &guard_table().windows[w];
         t.client.store(0, Ordering::Release);
-        if let (Some(_), Some(call)) = (self.guard, self.guard_call) {
+        let current = self
+            .guard
+            .and_then(|g| self.procs[g].as_ref())
+            .map(|g| g.pid);
+        if let (Some(pid), Some(call)) = (current, self.guard_call)
+            && pid == opened_by
+        {
             let (label, words) = Request {
                 op: Op::Control,
                 handle: abi::dmaguard::DROP,
@@ -1776,7 +1797,7 @@ impl Processes {
                 map_copies(r, owner, p.vspace, &[page], abi::usb::PAGE_AT)
             },
         )?;
-        self.procs[usb].as_mut().unwrap().window = side.map(|g| g.window);
+        self.set_window(usb, side);
         self.procs[usb].as_mut().unwrap().ui_frames = console_frames;
         self.usb = Some(usb);
         self.usb_signal = signal;
@@ -1960,7 +1981,7 @@ impl Processes {
             },
         )?;
         self.procs[nic].as_mut().unwrap().ui_frames = console_frames;
-        self.procs[nic].as_mut().unwrap().window = side.map(|g| g.window);
+        self.set_window(nic, side);
         self.nics[i] = Some(nic);
         let which = crate::services::Which::Nic(i as u8);
         if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
@@ -2798,6 +2819,7 @@ impl Processes {
             usb_frames: Vec::new(),
             pci: Vec::new(),
             window: None,
+            window_guard: 0,
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
             exec_piece: None,
@@ -2905,7 +2927,7 @@ impl Processes {
         // ADR-51: its window first, while the device may still reach memory:
         // dmaguard may tidy up through it (NVMe: the I/O queues deleted).
         if let Some(w) = p.window {
-            self.drop_window(w);
+            self.drop_window(w, p.window_guard);
         }
         // Its devices stop before its memory is freed: no more DMA into frames that go to
         // others next (a NIC keeps receiving), and no interrupt nobody will clear.
