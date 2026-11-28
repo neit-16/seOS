@@ -2617,16 +2617,6 @@ fn firewall_steps() -> Vec<Step<'static>> {
         Step::Send("kill httpd\r"),
         Step::Expect("svcmgr: httpd ended (killed)"),
         Step::Expect("svcmgr: started httpd"),
-        // a svcmgr that died between a daemon's start and saving its pid (here: its
-        // state file gone): the next one adopts its children by program, and starts no second.
-        Step::Send("sleep 1; rm /tmp/svcmgr.state; kill svcmgr\r"),
-        Step::Expect("svcmgr ended"),
-        Step::Expect("svcmgr: took over httpd"),
-        Step::Expect("not saved)"),
-        // One httpd: the line count right after the echoed command.
-        Step::Send("ps | grep httpd | wc -l\r"),
-        Step::Expect("wc -l\r\n1\r\n"),
-        Step::Expect("> "),
         // one restart's backoff does not hold another's. httpd's second crash
         // waits 100 ms; sshd's first starts it again at once, so before httpd.
         Step::Send("kill httpd; kill sshd\r"),
@@ -2637,6 +2627,16 @@ fn firewall_steps() -> Vec<Step<'static>> {
             "sleep 1; fetch --cacert /etc/ssl/httpd.pem https://localhost:8443/ | grep Hello\r",
         ),
         Step::Expect("<h1>Hello from seOS</h1>"),
+        // a svcmgr that died between a daemon's start and saving its pid (here: its
+        // state file gone): the next one adopts its children by program, and starts no second.
+        Step::Send("sleep 1; rm /tmp/svcmgr.state; kill svcmgr\r"),
+        Step::Expect("svcmgr ended"),
+        Step::Expect("svcmgr: took over httpd"),
+        Step::Expect("not saved)"),
+        // One httpd: the line count right after the echoed command.
+        Step::Send("ps | grep httpd | wc -l\r"),
+        Step::Expect("wc -l\r\n1\r\n"),
+        Step::Expect("> "),
         Step::Send("ls -l /etc/ssl\r"),
         Step::Expect("-rw------- root"),
         Step::Expect("httpd.key"),
