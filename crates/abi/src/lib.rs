@@ -727,6 +727,16 @@ pub mod dmaguard {
     pub const CONTROL: usize = 0x53_0000_0000;
     pub const CONTROL_SIZE: usize = 256 << 10;
 
+    /// The control zone a class needs (a power of two, at most `CONTROL_SIZE`): virtio's queues
+    /// and NVMe's take a few pages, xHCI's four objects a device and its scratchpad more.
+    pub const fn control_size(class: u64) -> usize {
+        match class {
+            XHCI => CONTROL_SIZE,
+            RAMFB => super::PAGE,
+            _ => 32 << 10,
+        }
+    }
+
     /// `dmaguard`: `init`'s `Table` (read-only), and the `Reports` page it writes for `init`.
     pub const TABLE_AT: usize = 0x40_000a_0000;
     pub const REPORTS_AT: usize = 0x40_000b_0000;
@@ -788,6 +798,8 @@ pub mod dmaguard {
         pub data_pa: AtomicU64,
         pub data_len: AtomicU64,
         pub control_pa: AtomicU64,
+        /// Its length (`control_size` of the class).
+        pub control_len: AtomicU64,
         /// Physical address and length of each mapped BAR slot (0: not mapped). `BAR_MMIO`: the
         /// page is mapped; `bar_pa` is the transport's address in it.
         pub bar_pa: [AtomicU64; BARS],

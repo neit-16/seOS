@@ -170,7 +170,8 @@ impl Guard {
         let (len, shadow) = (len & 0xffff_ffff, (len >> 32).checked_sub(1));
         let s = &mut self.slots[i];
         let pages = (len as usize).div_ceil(abi::PAGE);
-        if len == 0 || s.next + pages * abi::PAGE > g::CONTROL_SIZE || s.objects.len() >= 64 {
+        let zone = table().windows[i].control_len.load(Relaxed) as usize;
+        if len == 0 || s.next + pages * abi::PAGE > zone || s.objects.len() >= 64 {
             return Err(Refused(Denied::Field, len));
         }
         let off = s.next;

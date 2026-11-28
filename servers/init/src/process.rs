@@ -4992,10 +4992,10 @@ fn open_window(
     let ut = r.alloc(
         owner,
         ObjectBlueprint::Untyped {
-            size_bits: d::CONTROL_SIZE.trailing_zeros() as usize,
+            size_bits: d::control_size(class).trailing_zeros() as usize,
         },
     )?;
-    for k in 0..d::CONTROL_SIZE / PAGE {
+    for k in 0..d::control_size(class) / PAGE {
         let frame = r.alloc_copy(owner)?;
         cap::<sel4::cap_type::Untyped>(ut)
             .untyped_retype(
@@ -5016,6 +5016,8 @@ fn open_window(
         r.paddr(ut).ok_or(SpawnError::NoSuchProgram)?,
         Ordering::Relaxed,
     );
+    w.control_len
+        .store(d::control_size(class) as u64, Ordering::Relaxed);
     w.data_len.store(0, Ordering::Relaxed);
     w.config.store(0, Ordering::Relaxed);
     for b in 0..d::BARS {
