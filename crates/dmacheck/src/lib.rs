@@ -256,6 +256,8 @@ pub mod xhci {
     pub const DCBAA: u8 = 25;
     pub const ERST: u8 = 26;
     pub const SCRATCH: u8 = 27;
+    /// A scratchpad page: listed by the `SCRATCH` array, never named by a register or TRB.
+    pub const SCRATCH_PAGE: u8 = 28;
 
     const NORMAL: u32 = 1;
     const SETUP: u32 = 2;

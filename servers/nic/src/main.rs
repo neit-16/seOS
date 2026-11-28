@@ -119,6 +119,10 @@ impl Handler for Nic {
     }
 
     fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
+        // Test builds: the "bad driver"; dmaguard refuses, init ends nic.
+        if bits & abi::nic::NOTIFY_ATTACK != 0 {
+            virtio_net::attack(1, page().attack.load(Acquire));
+        }
         if bits & abi::NOTIFY_IRQ != 0 {
             // Clear the card's interrupt before acknowledging the line (it may be shared).
             let status = self.card.ack_interrupt();

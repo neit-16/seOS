@@ -11,6 +11,12 @@
 //! Commands and control transfers are synchronous: the caller passes `wait`, which blocks until
 //! the controller's interrupt (or a timeout) and returns; reports and port changes that arrive
 //! meanwhile are kept for `take_events`.
+//!
+//! ADR-51: the controller goes through `dmaguard` ([`Guard`]). Registers are read
+//! here, written there. Rings, input contexts and the device context base address array are
+//! shadows in the DMA region, shown to the controller by `Guard::sync`; output contexts and the
+//! event ring are control objects read in place; `dmaguard` makes the event ring segment table
+//! and the scratchpad. Control objects are kept and reused (the control zone is small).
 #![no_std]
 
 extern crate alloc;
@@ -20,6 +26,23 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 
 const PAGE: usize = 4096;
+
+/// How the driver reaches the controller through `dmaguard` (ADR-51).
+pub trait Guard {
+    /// Writes 4 bytes of `value` to the register at offset `reg` of BAR 0.
+    fn write(&self, reg: usize, value: u32);
+    /// A control object of `kind` (`dmacheck::xhci`) and `bytes`, with the driver's shadow of
+    /// it at DMA region offset `shadow`, if any: its offset in the control zone. `SCRATCH`:
+    /// `bytes` scratchpad pages, and the array listing them.
+    fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize;
+    /// Shows `count` entries from `from` of the shadowed object at control offset `obj` to the
+    /// controller; `clear`: the object is zeroed first (a reused ring).
+    fn sync(&self, obj: usize, from: usize, count: usize, clear: bool);
+    /// The control zone: where it is mapped here (read-only), its physical address.
+    fn control(&self) -> (usize, u64);
+}
+
+use dmacheck::xhci as kind;
 /// TRBs per ring (one page); the last is the link TRB back to the start.
 const RING: usize = PAGE / 16;
 /// Devices handled at once.
@@ -133,7 +156,9 @@ pub struct Device {
     dci: u8,
     max_packet: u16,
     int_in: Ring,
+    /// Its data pages (`free_pages` when it goes) and control objects (`objs`).
     pages: Vec<usize>,
+    objs: Vec<usize>,
     report_buf: (usize, u64),
 }
 
@@ -154,19 +179,37 @@ pub enum Event {
 
 /// A producer ring (command or transfer): TRBs and the cycle bit.
 struct Ring {
+    /// The shadow (written here), the real ring's physical address and its control offset.
     va: usize,
     pa: u64,
+    obj: usize,
     next: usize,
     cycle: bool,
+    /// TRBs written since the last `flush`, from `start`; a reused ring is cleared first.
+    start: usize,
+    pending: usize,
+    clear: bool,
 }
 
 impl Ring {
-    fn new((va, pa): (usize, u64)) -> Ring {
+    fn new((va, pa, obj, clear): (usize, u64, usize, bool)) -> Ring {
         Ring {
             va,
             pa,
+            obj,
             next: 0,
             cycle: true,
+            start: 0,
+            pending: 0,
+            clear,
+        }
+    }
+
+    /// Shows the TRBs written since the last flush to the controller (before a doorbell).
+    fn flush(&mut self, g: &dyn Guard) {
+        if self.pending > 0 || self.clear {
+            g.sync(self.obj, self.start, self.pending, self.clear);
+            (self.start, self.pending, self.clear) = (self.next, 0, false);
         }
     }
 
@@ -179,6 +222,7 @@ impl Ring {
             control | self.cycle as u32,
         );
         self.next += 1;
+        self.pending += 1;
         if self.next == RING - 1 {
             // Toggle Cycle (bit 1), pointing back to the start.
             let link = self.va + (RING - 1) * 16;
@@ -188,6 +232,7 @@ impl Ring {
                 0,
                 TRB_LINK << 10 | 1 << 1 | self.cycle as u32,
             );
+            self.pending += 1;
             self.next = 0;
             self.cycle = !self.cycle;
         }
@@ -211,7 +256,21 @@ fn w32_at(at: usize, v: u32) {
     unsafe { write_volatile(at as *mut u32, v) }
 }
 
+/// A control object: kind, control offset, shadow (DMA offset), free for reuse.
+struct Obj {
+    kind: u8,
+    ctl: usize,
+    shadow: Option<usize>,
+    free: bool,
+}
+
 pub struct Xhci {
+    g: &'static dyn Guard,
+    mmio: usize,
+    control: usize,
+    control_pa: u64,
+    objs: Vec<Obj>,
+    dcbaa_obj: usize,
     op: usize,
     rt: usize,
     db: usize,
@@ -244,8 +303,68 @@ impl Xhci {
     }
 
     fn w32(&self, at: usize, v: u32) {
-        // SAFETY: as above.
-        unsafe { write_volatile(at as *mut u32, v) }
+        self.g.write(at - self.mmio, v);
+    }
+
+    /// A control object of `kind` with a shadow page: (shadow address, physical address of
+    /// the real one, control offset, reused). A free one of the kind is reused.
+    fn shadowed(&mut self, k: u8) -> Result<(usize, u64, usize, bool), Error> {
+        if let Some(o) = self.objs.iter_mut().find(|o| o.free && o.kind == k) {
+            o.free = false;
+            let (ctl, shadow) = (o.ctl, o.shadow.unwrap_or(0));
+            // SAFETY: the object's shadow page, in the DMA region.
+            unsafe { core::ptr::write_bytes((self.dma_va + shadow) as *mut u8, 0, PAGE) };
+            return Ok((
+                self.dma_va + shadow,
+                self.control_pa + ctl as u64,
+                ctl,
+                true,
+            ));
+        }
+        let (va, _) = self.page()?;
+        let shadow = va - self.dma_va;
+        let ctl = self.g.object(k, PAGE, Some(shadow));
+        self.objs.push(Obj {
+            kind: k,
+            ctl,
+            shadow: Some(shadow),
+            free: false,
+        });
+        Ok((va, self.control_pa + ctl as u64, ctl, false))
+    }
+
+    /// A control object of `kind` the controller writes: (address here, physical address).
+    fn unshadowed(&mut self, k: u8) -> (usize, u64) {
+        let ctl = match self.objs.iter_mut().find(|o| o.free && o.kind == k) {
+            Some(o) => {
+                o.free = false;
+                o.ctl
+            }
+            None => {
+                let ctl = self.g.object(k, PAGE, None);
+                self.objs.push(Obj {
+                    kind: k,
+                    ctl,
+                    shadow: None,
+                    free: false,
+                });
+                ctl
+            }
+        };
+        (self.control + ctl, self.control_pa + ctl as u64)
+    }
+
+    /// The index in `objs` of the object at control offset `ctl`.
+    fn obj_of(&self, ctl: usize) -> usize {
+        self.objs.iter().position(|o| o.ctl == ctl).unwrap_or(0)
+    }
+
+    /// Sets DCBAA entry `slot` (shadow, then shown to the controller).
+    fn set_dcbaa(&mut self, slot: usize, pa: u64) {
+        // SAFETY: the DCBAA's shadow page has an entry per slot.
+        unsafe { write_volatile((self.dcbaa + 8 * slot) as *mut u64, pa) };
+        let obj = self.objs[self.dcbaa_obj].ctl;
+        self.g.sync(obj, slot, 1, false);
     }
 
     fn w64(&self, at: usize, v: u64) {
@@ -316,18 +435,27 @@ impl Xhci {
     /// Resets and starts the controller. `delay(ms)` sleeps.
     ///
     /// # Safety
-    /// `mmio` must map the controller's BAR 0 (device memory), `dma_va` map `dma_len` bytes
-    /// of RAM physically contiguous from `dma_pa`, for as long as the value lives.
+    /// `mmio` must map the controller's BAR 0 (device memory, read-only), `dma_va` map
+    /// `dma_len` bytes of RAM physically contiguous from `dma_pa`, and `g`'s control zone stay
+    /// mapped, for as long as the value lives.
     pub unsafe fn new(
         mmio: usize,
         dma_va: usize,
         dma_pa: u64,
         dma_len: usize,
+        g: &'static dyn Guard,
         delay: &mut dyn FnMut(u32),
     ) -> Result<Xhci, Error> {
         // SAFETY: the caller's contract; CAPLENGTH is the first byte.
         let caplen = unsafe { read_volatile(mmio as *const u8) } as usize;
+        let (control, control_pa) = g.control();
         let mut x = Xhci {
+            g,
+            mmio,
+            control,
+            control_pa,
+            objs: Vec::new(),
+            dcbaa_obj: 0,
             op: mmio + caplen,
             rt: 0,
             db: 0,
@@ -339,7 +467,7 @@ impl Xhci {
             next_page: 0,
             free_pages: Vec::new(),
             dcbaa: 0,
-            cmd: Ring::new((0, 0)),
+            cmd: Ring::new((0, 0, 0, false)),
             event: (0, 0),
             event_next: 0,
             event_cycle: true,
@@ -367,30 +495,20 @@ impl Xhci {
         x.settle(delay, |x| x.r32(x.op + 0x04) & (1 << 11) == 0)?;
         x.w32(x.op + 0x38, slots);
         // Device context base addresses, and scratchpad buffers if the controller wants some.
-        let (dcbaa, dcbaa_pa) = x.page()?;
-        x.dcbaa = dcbaa;
+        let (dcbaa, dcbaa_pa, _, _) = x.shadowed(kind::DCBAA)?;
+        (x.dcbaa, x.dcbaa_obj) = (dcbaa, x.objs.len() - 1);
         let scratch = ((hcs2 >> 21) & 0x1f) << 5 | (hcs2 >> 27);
         if scratch > 0 {
-            let (array, array_pa) = x.page()?;
-            for i in 0..scratch.min(PAGE as u32 / 8) as usize {
-                let (_, pa) = x.page()?;
-                // SAFETY: the array page is ours; 8 bytes per entry.
-                unsafe { write_volatile((array + 8 * i) as *mut u64, pa) };
-            }
-            // SAFETY: entry 0 of the DCBAA points at the scratchpad array.
-            unsafe { write_volatile(dcbaa as *mut u64, array_pa) };
+            // dmaguard makes the pages and the array that lists them.
+            let array = g.object(kind::SCRATCH, scratch.min(64) as usize, None);
+            x.set_dcbaa(0, control_pa + array as u64);
         }
         x.w64(x.op + 0x30, dcbaa_pa);
-        x.cmd = Ring::new(x.page()?);
+        x.cmd = Ring::new(x.shadowed(kind::COMMAND_RING)?);
         x.w64(x.op + 0x18, x.cmd.pa | 1);
-        // Interrupter 0: one event ring segment.
-        x.event = x.page()?;
-        let (erst, erst_pa) = x.page()?;
-        // SAFETY: the segment table page is ours: base address, then the size in TRBs.
-        unsafe {
-            write_volatile(erst as *mut u64, x.event.1);
-            write_volatile((erst + 8) as *mut u32, RING as u32);
-        }
+        // Interrupter 0: one event ring segment (its table is dmaguard's).
+        x.event = x.unshadowed(kind::EVENT_RING);
+        let erst_pa = control_pa + g.object(kind::ERST, 16, None) as u64;
         let ir = x.rt + 0x20;
         x.w32(ir + 0x08, 1);
         x.w64(ir + 0x18, x.event.1);
@@ -648,6 +766,7 @@ impl Xhci {
         p.ring
             .push(p.buf.1, len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
         p.busy = Some(len);
+        p.ring.flush(self.g);
         let dci = p.dci;
         self.w32(self.db + 4 * slot as usize, dci as u32);
         Ok(())
@@ -671,6 +790,7 @@ impl Xhci {
     fn command(&mut self, param: u64, control: u32, wait: &mut dyn FnMut()) -> Result<u8, Error> {
         self.done = None;
         self.cmd.push(param, 0, control);
+        self.cmd.flush(self.g);
         self.w32(self.db, 0);
         let step = match (control >> 10) & 0x3f {
             TRB_ENABLE_SLOT => "enable slot",
@@ -712,6 +832,7 @@ impl Xhci {
         let status_in = len == 0 || !input;
         ep0.push(0, 0, TRB_STATUS << 10 | (status_in as u32) << 16 | 1 << 5);
         self.done = None;
+        ep0.flush(self.g);
         self.w32(self.db + 4 * slot as usize, 1);
         let step = match (setup[1], setup[3]) {
             (6, 1) => "device descriptor",
@@ -782,16 +903,20 @@ impl Xhci {
         delay: &mut dyn FnMut(u32),
     ) -> Result<Device, Error> {
         let ctx = self.ctx;
-        let (out_ctx, out_pa) = self.page()?;
-        let (input, input_pa) = self.page()?;
-        let ep0_page = self.page()?;
+        let (_, out_pa) = self.unshadowed(kind::OUTPUT_CONTEXT);
+        let (input, input_pa, _, _) = self.shadowed(kind::INPUT_CONTEXT)?;
+        let ep0_ring = self.shadowed(kind::TRANSFER_RING)?;
         let (ctrl, ctrl_pa) = self.page()?;
-        let int_page = self.page()?;
+        let int_ring = self.shadowed(kind::TRANSFER_RING)?;
         let report_buf = self.page()?;
-        let pages = vec![out_ctx, input, ep0_page.0, ctrl, int_page.0, report_buf.0];
-        let mut ep0 = Ring::new(ep0_page);
-        // SAFETY: the DCBAA has an entry per enabled slot.
-        unsafe { write_volatile((self.dcbaa + 8 * slot as usize) as *mut u64, out_pa) };
+        let pages = vec![ctrl, report_buf.0];
+        // The objects taken, to give back with the device.
+        let objs: Vec<usize> = [out_pa, input_pa, ep0_ring.1, int_ring.1]
+            .iter()
+            .map(|&pa| self.obj_of((pa - self.control_pa) as usize))
+            .collect();
+        let mut ep0 = Ring::new(ep0_ring);
+        self.set_dcbaa(slot as usize, out_pa);
         // Address Device: slot context and endpoint 0 (control).
         let mps0: u32 = match speed {
             4.. => 512,
@@ -853,12 +978,12 @@ impl Xhci {
         let Some(hid) = parse_config(&config) else {
             let other = parse_other(&config).ok_or(Error::Unsupported)?;
             read(self, &mut ep0, [0x00, 9, other.config, 0, 0, 0, 0, 0], wait)?;
-            let mut pages = pages;
+            let (mut pages, mut objs) = (pages, objs);
             let pipes = self.configure_pipes(
                 (slot, port, speed),
                 (input, input_pa),
                 &other.endpoints,
-                &mut pages,
+                (&mut pages, &mut objs),
                 wait,
             )?;
             return Ok(Device {
@@ -876,8 +1001,9 @@ impl Xhci {
                 ctrl_pa,
                 dci: 0,
                 max_packet: 0,
-                int_in: Ring::new(int_page),
+                int_in: Ring::new(int_ring),
                 pages,
+                objs,
                 report_buf,
             });
         };
@@ -909,7 +1035,7 @@ impl Xhci {
         };
         // Configure Endpoint: the interrupt-in endpoint.
         let dci = hid.endpoint * 2 + 1;
-        let int_in = Ring::new(int_page);
+        let int_in = Ring::new(int_ring);
         // SAFETY: a fresh input context.
         unsafe { core::ptr::write_bytes(input as *mut u8, 0, PAGE) };
         w32_at(input + 4, 1 | 1 << dci);
@@ -951,6 +1077,7 @@ impl Xhci {
             max_packet: hid.max_packet,
             int_in,
             pages,
+            objs,
             report_buf,
         })
     }
@@ -962,7 +1089,7 @@ impl Xhci {
         (slot, port, speed): (u8, u8, u32),
         (input, input_pa): (usize, u64),
         endpoints: &[Endpoint],
-        pages: &mut Vec<usize>,
+        (pages, objs): (&mut Vec<usize>, &mut Vec<usize>),
         wait: &mut dyn FnMut(),
     ) -> Result<Vec<Pipe>, Error> {
         let ctx = self.ctx;
@@ -973,8 +1100,9 @@ impl Xhci {
             } else {
                 1
             };
-            let (ring, buf) = (self.page()?, self.chunk(n)?);
-            pages.push(ring.0);
+            let ring = self.shadowed(kind::TRANSFER_RING)?;
+            objs.push(self.obj_of(ring.2));
+            let buf = self.chunk(n)?;
             pages.extend((0..n).map(|k| buf.0 + k * PAGE));
             let dci = (e.address & 0xf) * 2 + (e.address >> 7);
             pipes.push(Pipe {
@@ -1027,6 +1155,7 @@ impl Xhci {
             d.max_packet as u32,
             TRB_NORMAL << 10 | 1 << 5 | 1 << 2,
         );
+        d.int_in.flush(self.g);
         let (slot, dci) = (d.slot, d.dci);
         self.w32(self.db + 4 * slot as usize, dci as u32);
     }
@@ -1038,6 +1167,9 @@ impl Xhci {
             let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24, wait);
             for va in d.pages {
                 self.free_pages.push(va - self.dma_va);
+            }
+            for k in d.objs {
+                self.objs[k].free = true;
             }
         }
     }

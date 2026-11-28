@@ -58,7 +58,15 @@ fn caps_of(which: Which) -> &'static [&'static str] {
         ],
         // ADR-48: the disk through `blk`, in the region they share.
         Which::Fs => &["console", "devices", "fs-page", "disk"],
-        Which::Blk => &["console", "devices", "pci-device", "pci-irq", "disk"],
+        // ADR-51: `dmaguard` for every driver.
+        Which::Blk => &[
+            "console",
+            "devices",
+            "pci-device",
+            "pci-irq",
+            "disk",
+            "dmaguard",
+        ],
         Which::Usb => &[
             "console",
             "devices",
@@ -66,6 +74,7 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "pci-irq",
             "dma",
             "hid-page",
+            "dmaguard",
         ],
         Which::Net => &["console", "devices", "net-page", "nic-ports"],
         Which::Nic(_) => &[
@@ -279,7 +288,8 @@ pub fn check() {
     assert!(apply(&mut list, "memory = 1024\n", false).is_err());
     assert!(apply(&mut list, "[ui]\nmemory = 1\n", false).is_err());
     assert!(apply(&mut list, "[ui]\ncpu = 600/2000\n", false).is_ok());
-    assert!(list[0].cpu == Some((600, 2000)));
+    let ui = list.iter().position(|s| s.which == Which::Ui).unwrap();
+    assert!(list[ui].cpu == Some((600, 2000)));
     assert!(apply(&mut list, "[ui]\ncpu = 3000/2000\n", false).is_err());
     assert!(apply(&mut list, "[ui]\ncpu = 30%\n", false).is_err());
     log::info!("services: policy self-check passed");

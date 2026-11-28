@@ -459,6 +459,9 @@ pub struct Processes {
     guard: Option<usize>,
     guard_call: Option<Slot>,
     guard_pages: Option<(Slot, Slot)>,
+    /// the page of the "bad driver" test and its checksum.
+    #[cfg(feature = "selftest")]
+    dma_victim: Option<(Slot, u64)>,
     disk_region: Vec<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
@@ -549,6 +552,8 @@ impl Processes {
             guard: None,
             guard_call: None,
             guard_pages: None,
+            #[cfg(feature = "selftest")]
+            dma_victim: None,
             disk_region: Vec::new(),
             hw: None,
             ui_page: None,
@@ -1560,6 +1565,65 @@ impl Processes {
         Ok(())
     }
 
+    /// a page of init's with a pattern; the first
+    /// card's `nic` is told to have its card send from it, which dmaguard must refuse.
+    #[cfg(feature = "selftest")]
+    fn dma_test(&mut self) -> Result<(), SpawnError> {
+        let i = (0..self.nics.len())
+            .find(|&i| self.nics[i].is_some())
+            .ok_or(SpawnError::NoSuchProgram)?;
+        let nic = self.nics[i].unwrap();
+        let ntfn = self.procs[nic]
+            .as_ref()
+            .and_then(|p| p.ntfn)
+            .ok_or(SpawnError::NoSuchProgram)?;
+        let (victim, pa) = res::with(|r| -> Result<(Slot, u64), SpawnError> {
+            let frame = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            Ok((frame, r.paddr(frame).ok_or(SpawnError::NoSuchProgram)?))
+        })?;
+        let sum = on_device_page(victim, |va| {
+            for k in 0..PAGE / 8 {
+                // SAFETY: the victim page, mapped at `va` for this call.
+                unsafe {
+                    ((va + 8 * k) as *mut u64).write_volatile(0x9e37_79b9_7f4a_7c15 ^ k as u64)
+                };
+            }
+            page_sum(va)
+        })?;
+        on_device_page(self.nic_regions[i][0], |va| {
+            // SAFETY: the card's NicPage (the region's first page); all atomics.
+            unsafe { &*(va as *const abi::NicPage) }
+                .attack
+                .store(pa, Ordering::Release)
+        })?;
+        res::with(|r| -> Result<(), SpawnError> {
+            let send = r.alloc_copy(ROOT)?;
+            abs(send)
+                .mint(
+                    &abs(ntfn),
+                    CapRights::write_only(),
+                    abi::NOTIFY_BADGE | abi::nic::NOTIFY_ATTACK,
+                )
+                .map_err(kernel)?;
+            cap::<sel4::cap_type::Notification>(send).signal();
+            r.free(send)?;
+            Ok(())
+        })?;
+        self.dma_victim = Some((victim, sum));
+        Ok(())
+    }
+
+    /// `init::DMA_CHECK`: whether the victim page is as `dma_test` left it; frees it.
+    #[cfg(feature = "selftest")]
+    fn dma_check(&mut self) -> bool {
+        let Some((victim, sum)) = self.dma_victim.take() else {
+            return false;
+        };
+        let now = on_device_page(victim, page_sum).ok();
+        let _ = res::with(|r| r.free(victim));
+        now == Some(sum)
+    }
+
     fn guard_ended(&mut self) {
         self.guard = None;
     }
@@ -1671,6 +1735,7 @@ impl Processes {
             let _ = res::delete(old); // its notification died with the old usb
         }
         let mut signal = None;
+        let side = self.free_window();
         let usb = self.create(
             Kind::Usb,
             USB,
@@ -1695,9 +1760,14 @@ impl Processes {
                     )
                     .map_err(kernel)?;
                 signal = Some(send);
+                // ADR-51: the controller goes through dmaguard.
+                if let Some(g) = side {
+                    open_window(r, p, g, abi::dmaguard::XHCI)?;
+                }
                 map_copies(r, owner, p.vspace, &[page], abi::usb::PAGE_AT)
             },
         )?;
+        self.procs[usb].as_mut().unwrap().window = side.map(|g| g.window);
         self.procs[usb].as_mut().unwrap().ui_frames = console_frames;
         self.usb = Some(usb);
         self.usb_signal = signal;
@@ -3511,6 +3581,14 @@ impl Processes {
                 0 => Response::err(Status::NoMemory),
                 start => Response::ok(start as u64),
             },
+            // ADR-51, test builds: the "bad driver".
+            #[cfg(feature = "selftest")]
+            abi::init::DMA_TEST if p.uid == 0 => match self.dma_test() {
+                Ok(()) => Response::ok(0),
+                Err(_) => Response::err(Status::NotFound),
+            },
+            #[cfg(feature = "selftest")]
+            abi::init::DMA_CHECK if p.uid == 0 => Response::ok(self.dma_check() as u64),
             // A process may end its own user's programs; root, any program.
             abi::init::KILL => match self.find(req.offset) {
                 Some(i)
@@ -4849,6 +4927,16 @@ fn find_mmio_nics(
         }
     }
     Ok(cards)
+}
+
+/// A page's checksum (the earlier victim page).
+#[cfg(feature = "selftest")]
+fn page_sum(va: usize) -> u64 {
+    (0..PAGE / 8).fold(0u64, |h, k| {
+        // SAFETY: the caller maps a page at `va`.
+        let w = unsafe { ((va + 8 * k) as *const u64).read_volatile() };
+        h.rotate_left(5) ^ w
+    })
 }
 
 /// ADR-51: `init`'s table of driver windows, which `dmaguard` reads.

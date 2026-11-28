@@ -297,6 +297,12 @@ pub mod init {
     /// its endpoint the kernel takes the context off the thread (`maybeReturnSchedContext`):
     /// requests then run on their callers' (MCS's fastpath), its signals on its own.
     pub const PASSIVE: u64 = 37;
+    /// ADR-51, test builds, root: the "bad driver". `init` makes a page of its
+    /// own (a pattern), then has `nic0` ask its card, through `dmaguard`, to send from it
+    /// (`NicPage::attack`, `nic::NOTIFY_ATTACK`). Reply: 0 asked; then `DMA_CHECK`: 1 if the
+    /// page is as it was (and frees it).
+    pub const DMA_TEST: u64 = 38;
+    pub const DMA_CHECK: u64 = 39;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
@@ -560,6 +566,8 @@ pub mod nic {
     pub const NOTIFY_FIRST: u64 = 256;
     /// `nic`'s notification bit: frames to send.
     pub const NOTIFY_TX: u64 = 256;
+    /// Test builds: send from `NicPage::attack`, outside the card's zone.
+    pub const NOTIFY_ATTACK: u64 = 512;
     /// In `net`: a send cap to card `i`'s `nic` notification at `CAP_FIRST + i`.
     pub const CAP_FIRST: usize = 26;
     /// In `nic`: a send cap to `net`'s notification (its card's bit).
@@ -639,6 +647,9 @@ pub struct NicPage {
     pub tx_full: core::sync::atomic::AtomicU32,
     pub rx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
     pub tx_len: [core::sync::atomic::AtomicU16; nic::SLOTS as usize],
+    /// Test builds (`init::DMA_TEST`): a physical address `nic` asks its card to
+    /// send from, which `dmaguard` must refuse.
+    pub attack: core::sync::atomic::AtomicU64,
 }
 
 /// ADR-49: the USB host's process (`usb`: xHCI, HID) hands keyboard and pointer

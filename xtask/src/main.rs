@@ -4422,6 +4422,17 @@ fn demo_steps<'a>(
         Step::Send("ping -c 3 10.0.2.2\r"),
         Step::Expect("reply from 10.0.2.2"),
         Step::Expect("> "),
+        // ADR-51: the "bad driver". nic0 asks its card to send from a page of
+        // init's: dmaguard refuses, init ends nic0 and starts it again, the page is unchanged,
+        // and the network works again.
+        Step::Send("dmatest\r"),
+        Step::Expect("DMA request refused"),
+        Step::Expect("nic0 started again"),
+        Step::Expect("dmatest: PASS"),
+        Step::Expect("> "),
+        Step::Send("ping -c 3 10.0.2.2\r"),
+        Step::Expect("reply from 10.0.2.2"),
+        Step::Expect("> "),
         Step::Online("ping -c 6 8.8.8.8\r", "reply from 8.8.8.8"),
         Step::Expect("ping statistics"),
         Step::Expect("> "),

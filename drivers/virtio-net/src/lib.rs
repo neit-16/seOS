@@ -43,6 +43,7 @@ const QUEUES: usize = 4;
 #[derive(Clone, Copy)]
 struct Queue {
     index: u16,
+    size: u16,
     object: u64,
     shadow: u64,
 }
@@ -91,6 +92,7 @@ static STATE: Global = Global(UnsafeCell::new(State {
     nshadows: 0,
     queues: [Queue {
         index: 0,
+        size: 0,
         object: 0,
         shadow: 0,
     }; QUEUES],
@@ -153,6 +155,32 @@ pub fn sync() {
     for q in &s.queues[..s.nqueues] {
         guard(g::SYNC, q.object, q.shadow);
     }
+}
+
+/// Test builds (the "bad driver"): puts a descriptor for 64 bytes at physical
+/// address `pa` (outside the DMA region) on queue `queue` and asks `dmaguard` to show it. It
+/// refuses, and this process is ended; the queue's shadow is left as it is.
+pub fn attack(queue: u16, pa: u64) {
+    let s = state();
+    let Some(q) = s.queues[..s.nqueues]
+        .iter()
+        .find(|q| q.index == queue)
+        .copied()
+    else {
+        return;
+    };
+    let (n, sh) = (q.size as usize, s.va + q.shadow as usize);
+    // SAFETY: the queue's shadow (descriptors, then the available ring) in the DMA region.
+    unsafe {
+        let d = sh as *mut u8;
+        core::ptr::copy_nonoverlapping(pa.to_le_bytes().as_ptr(), d, 8);
+        core::ptr::write_volatile((sh + 8) as *mut u32, 64);
+        core::ptr::write_volatile((sh + 12) as *mut u32, 0);
+        let idx = core::ptr::read_volatile((sh + 16 * n + 2) as *const u16);
+        core::ptr::write_volatile((sh + 16 * n + 4 + 2 * (idx as usize % n)) as *mut u16, 0);
+        core::ptr::write_volatile((sh + 16 * n + 2) as *mut u16, idx.wrapping_add(1));
+    }
+    guard(g::SYNC, q.object, q.shadow);
 }
 
 pub struct Hal;
@@ -508,6 +536,7 @@ impl T for Bus {
         {
             s.queues[s.nqueues] = Queue {
                 index: queue,
+                size: size as u16,
                 object,
                 shadow,
             };

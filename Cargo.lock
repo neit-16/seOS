@@ -2982,6 +2982,9 @@ dependencies = [
 [[package]]
 name = "xhci"
 version = "0.2.0"
+dependencies = [
+ "dmacheck",
+]
 
 [[package]]
 name = "xml"

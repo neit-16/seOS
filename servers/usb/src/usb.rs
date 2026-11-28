@@ -20,6 +20,45 @@ pub fn now_us() -> u64 {
     libos::now().as_micros() as u64
 }
 
+/// ADR-51: the controller through `dmaguard`. A refusal means this driver asked
+/// for what it must not (`init` is ending it): stop here.
+fn guard(code: u64, offset: u64, len: u64) -> u64 {
+    libos::Handle::from_slot(abi::dmaguard::CAP_GUARD)
+        .call(ipc::Op::Control, code, offset, len)
+        .expect("dmaguard refused a request")
+}
+
+struct Guarded;
+
+static GUARD: Guarded = Guarded;
+
+impl xhci::Guard for Guarded {
+    fn write(&self, reg: usize, value: u32) {
+        guard(abi::dmaguard::REG | 4 << 8, reg as u64, value as u64);
+    }
+
+    fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize {
+        let shadow = shadow.map_or(0, |s| s as u64 + 1);
+        guard(
+            abi::dmaguard::OBJECT,
+            kind as u64,
+            bytes as u64 | shadow << 32,
+        ) as usize
+    }
+
+    fn sync(&self, obj: usize, from: usize, count: usize, clear: bool) {
+        let arg = (clear as u64) << 32 | (from as u64) << 16 | count as u64;
+        guard(abi::dmaguard::SYNC, obj as u64, arg);
+    }
+
+    fn control(&self) -> (usize, u64) {
+        (
+            abi::dmaguard::CONTROL,
+            guard(abi::dmaguard::CONTROL_PA, 0, 0),
+        )
+    }
+}
+
 fn ipc() -> &'static mut sys::seL4_IPCBuffer {
     // SAFETY: init maps the IPC buffer there; usb is single-threaded.
     unsafe { &mut *(abi::IPC_BUFFER as *mut sys::seL4_IPCBuffer) }
@@ -85,8 +124,9 @@ impl Usb {
         let mut delay = |ms: u32| {
             let _ = libos::sleep(Duration::from_millis(ms as u64));
         };
-        // SAFETY: init mapped BAR 0 at `mmio` and the DMA region at abi::DMA for usb.
-        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, DMA_LEN, &mut delay) }
+        // SAFETY: init mapped BAR 0 at `mmio` (read-only), the DMA region at abi::DMA and the
+        // control zone at CONTROL for usb.
+        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, DMA_LEN, &GUARD, &mut delay) }
             .map_err(|e| format!("controller: {e:?}"))?;
         log(&format!(
             "usb: xHCI {:04x}:{:04x}, {} ports, irq {}",

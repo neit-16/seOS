@@ -17,6 +17,7 @@ extern crate alloc;
 mod nvme;
 mod ramfb;
 mod virtio;
+mod xhci;
 
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
@@ -60,6 +61,7 @@ pub struct Slot {
     /// Class state.
     pub virtio: virtio::State,
     pub nvme: nvme::State,
+    pub xhci: xhci::State,
 }
 
 impl Slot {
@@ -194,7 +196,14 @@ impl Guard {
         let class = table().windows[i].class.load(Relaxed);
         match req.handle & 0xff {
             g::CONTROL_PA => Ok(table().windows[i].control_pa.load(Relaxed)),
-            g::OBJECT => self.object(i, req.offset as u8, req.len),
+            g::OBJECT => {
+                if class == g::XHCI
+                    && let Some(off) = xhci::object(self, i, req.offset as u8, req.len)?
+                {
+                    return Ok(off);
+                }
+                self.object(i, req.offset as u8, req.len)
+            }
             g::REG => {
                 let (bar, off, width) = (
                     (req.offset >> 32) as usize,
@@ -203,6 +212,9 @@ impl Guard {
                 );
                 if !matches!(width, 1 | 2 | 4 | 8) || off % width.min(4) != 0 {
                     return Err(Refused(Denied::Field, off));
+                }
+                if class == g::XHCI {
+                    return xhci::reg(self, i, bar, off, width, req.len).map(|()| 0);
                 }
                 let va = reg_va(i, bar, off, width)
                     .ok_or(Refused(Denied::Field, 3 << 48 | (bar as u64) << 32 | off))?;
@@ -221,6 +233,7 @@ impl Guard {
             g::SYNC => match class {
                 g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
                 g::NVME => nvme::sync(self, i, req.offset, req.len),
+                g::XHCI => xhci::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
             _ => Err(Refused(Denied::Kind, req.handle)),
