@@ -270,6 +270,9 @@ enum Step<'a> {
     /// after `ping`, its `round trip min/avg/max` line: fails if the max is over
     /// the limit (µs).
     PingMax(u64),
+    /// sends the command until its output has the text (`.1`), every 250 ms for
+    /// up to 5 s: a line typed into a Terminal whose shell is still starting runs late.
+    Poll(&'a str, &'a str),
 }
 
 fn main() {
@@ -3269,7 +3272,7 @@ fn open_app(t: Target, i: u32) -> Vec<Step<'static>> {
 /// The serial shell shows what a file holds.
 fn check_file(path: &'static str, want: &'static str) -> Vec<Step<'static>> {
     let cmd: &'static str = Box::leak(format!("cat {path}\r").into_boxed_str());
-    vec![Step::Send(cmd), Step::Expect(want), Step::Expect("> ")]
+    vec![Step::Poll(cmd, want), Step::Expect("> ")]
 }
 
 /// headless builds run `usb` too; keys typed on the VM's USB keyboard reach the
@@ -3967,6 +3970,32 @@ fn drive(
                         if let Ok(chunk) = rx.recv_timeout(Duration::from_secs(1)) {
                             take(&mut out, chunk);
                         }
+                    }
+                }
+            }
+            Step::Poll(send, want) => {
+                let give_up = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Err(e) = input
+                        .write_all(send.as_bytes())
+                        .and_then(|()| input.flush())
+                    {
+                        result = Err(format!("writing to the console: {e}"));
+                        break 'steps;
+                    }
+                    let next = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < next {
+                        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+                            take(&mut out, chunk);
+                        }
+                    }
+                    if let Some(pos) = out[cursor..].find(want) {
+                        cursor += pos + want.len();
+                        break;
+                    }
+                    if Instant::now() >= give_up.min(deadline) {
+                        result = Err(format!("no {want:?} within 5 s of sending {send:?}"));
+                        break 'steps;
                     }
                 }
             }
@@ -5280,12 +5309,14 @@ fn check() -> Result {
     sh(cargo_app("clippy").args(["--", "-D", "warnings"]))?;
     sh(cargo_sel4("clippy").args(["--", "-D", "warnings"]))?;
     sh(cargo().arg("test"))?;
-    // ADR-39: Kani proves init's admission of program memory (`resource::admit`).
+    // ADR-39: Kani proves init's admission of program memory (`resource::admit`);
+    // ADR-51: and dmaguard's checks (`dmacheck`).
     if Command::new("cargo-kani").arg("--version").output().is_ok() {
-        sh(cargo().args(["kani", "-p", "resource"]))
+        sh(cargo().args(["kani", "-p", "resource"]))?;
+        sh(cargo().args(["kani", "-p", "dmacheck"]))
     } else {
         println!(
-            "WARNING: Kani is not installed: `resource::admit` NOT proven (cargo install --locked kani-verifier && cargo kani setup)"
+            "WARNING: Kani is not installed: `resource::admit` and `dmacheck` NOT proven (cargo install --locked kani-verifier && cargo kani setup)"
         );
         Ok(())
     }
@@ -7042,6 +7073,7 @@ fn vbox_run(release: bool, kind: Option<&str>, selftest: bool) -> Result {
         vbox_quiet(&["modifyvm", VM, "--natpf1", "delete", name]);
         vbox(&["modifyvm", VM, "--natpf1", rule])?;
     }
+    nic_trace(true)?;
     vbox(&["startvm", VM, "--type", kind.unwrap_or("gui")])?;
     println!("serial console: nc 127.0.0.1 {VBOX_SERIAL_PORT}");
     Ok(())
@@ -7317,6 +7349,7 @@ fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<Stri
     if let Some(selftest) = rebuild {
         vbox_run(false, Some("headless"), selftest)?;
     } else {
+        nic_trace(true)?;
         vbox(&["startvm", VM, "--type", "headless"])?;
     }
     let booted = Instant::now();
@@ -7355,7 +7388,27 @@ fn vbox_session(log: &str, rebuild: Option<bool>, steps: &[Step]) -> Result<Stri
             log_dir().join(format!("{log}-VBox.log")),
         );
     }
+    // The card's traffic is evidence for a failure only (a full run writes hundreds of MB).
+    let trace = log_dir().join("vbox-nic.pcap");
+    if result.is_ok() {
+        let _ = fs::remove_file(&trace);
+    } else if trace.exists() {
+        let _ = fs::rename(&trace, log_dir().join(format!("{log}-nic.pcap")));
+    }
+    nic_trace(false)?;
     result
+}
+
+/// VirtualBox records the first card's frames on the host side (`vbox-nic.pcap`
+/// in the log directory), to tell a fetch that never reached the host (2 runs in 47, nothing in
+/// `host-server.log`) from a guest that never sent it. Off again once the session ends.
+fn nic_trace(on: bool) -> Result {
+    let file = log_dir().join("vbox-nic.pcap").display().to_string();
+    let mut args = vec!["modifyvm", VM, "--nictrace1", if on { "on" } else { "off" }];
+    if on {
+        args.extend(["--nictracefile1", &file]);
+    }
+    vbox(&args)
 }
 
 #[cfg(test)]
