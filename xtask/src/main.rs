@@ -4459,10 +4459,10 @@ fn demo_steps<'a>(
         // dmaguard itself crashes: it starts again, every driver it guarded starts
         // again with a new window, and the network and the disk work (chaos found init waiting
         // on the new dmaguard while it called init).
-        Step::Send("kill dmaguard; sleep 2; ping -c 1 10.0.2.2; ls /etc/fs\r"),
+        Step::Send("kill dmaguard; sleep 2; ping -c 1 10.0.2.2; cat /etc/fs\r"),
         Step::Expect("dmaguard started again"),
         Step::Expect("reply from 10.0.2.2"),
-        Step::Expect("/etc/fs"),
+        Step::Expect("cache_kib="),
         Step::Expect("> "),
         Step::Send("ping -c 3 10.0.2.2\r"),
         Step::Expect("reply from 10.0.2.2"),
