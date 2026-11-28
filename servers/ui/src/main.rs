@@ -1873,5 +1873,5 @@ fn main(args: libos::Args) -> i64 {
         }
     }
     ui.drain_log();
-    server::run(&mut ui)
+    server::run_passive(&mut ui)
 }

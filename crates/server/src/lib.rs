@@ -100,6 +100,17 @@ fn ipc_buffer() -> &'static mut seL4_IPCBuffer {
 
 /// Runs the server forever.
 pub fn run(handler: &mut impl Handler) -> ! {
+    serve(handler, false)
+}
+
+/// `run` for a passive server (ADR-50): `init` binds its scheduling context to its notification
+/// too (`init::PASSIVE`); the kernel takes it off the thread when the thread next waits on its
+/// endpoint, so the server never loses it while it runs.
+pub fn run_passive(handler: &mut impl Handler) -> ! {
+    serve(handler, true)
+}
+
+fn serve(handler: &mut impl Handler, passive: bool) -> ! {
     let ep = abi::CAP_SERVE as seL4_Word;
     let mut ctx = Ctx {
         used: 0,
@@ -110,6 +121,11 @@ pub fn run(handler: &mut impl Handler) -> ! {
         .control(abi::init::REPLIES, 0)
         .expect("server: no reply objects");
     let ipc = ipc_buffer();
+    if passive {
+        libos::Handle::from_slot(abi::CAP_INIT)
+            .control(abi::init::PASSIVE, 0)
+            .expect("server: cannot become passive");
+    }
     let (mut info, mut badge) = ipc.seL4_Recv(ep, reply_slot(ctx.current));
     loop {
         let reply = if badge & abi::NOTIFY_BADGE != 0 {

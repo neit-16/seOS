@@ -1588,5 +1588,5 @@ fn main(args: libos::Args) -> i64 {
             fs.tmp.limit() >> 10
         );
     }
-    server::run(&mut fs)
+    server::run_passive(&mut fs)
 }

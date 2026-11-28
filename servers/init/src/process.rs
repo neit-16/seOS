@@ -184,6 +184,9 @@ struct Process {
     kind: Kind,
     name: [u8; 16],
     tcb: Slot,
+    /// Its scheduling context; a passive server's is bound to its notification (ADR-50).
+    sc: Slot,
+    passive: bool,
     vspace: Slot,
     /// The process's own endpoint (`CAP_SERVE`): where its clients send.
     ep: Slot,
@@ -2416,6 +2419,8 @@ impl Processes {
             kind,
             name: stored,
             tcb: b.tcb,
+            sc: b.sc,
+            passive: false,
             vspace: b.vspace_slot,
             ep: b.ep,
             cnode: b.cnode,
@@ -2466,8 +2471,68 @@ impl Processes {
         }
     }
 
+    /// `init::PASSIVE` from server `index` (ADR-50): its scheduling context is bound to its
+    /// notification as well as its thread. The kernel takes it off the thread when the thread
+    /// next waits on its endpoint (and lends it again for each signal), never while it runs:
+    /// unbinding it here could catch the server running (a signal already pending makes its
+    /// wait return at once) and stop it for good.
+    fn make_passive(&mut self, index: usize) -> Result<(), ()> {
+        let p = self.procs[index].as_mut().unwrap();
+        // A program has no bound notification: one of its own, for its context to rest on.
+        if p.ntfn.is_none() {
+            let (owner, tcb) = (owner_of(index), p.tcb);
+            let ntfn =
+                res::with(|r| r.alloc(owner, ObjectBlueprint::Notification)).map_err(drop)?;
+            cap::<sel4::cap_type::Tcb>(tcb)
+                .tcb_bind_notification(cap(ntfn))
+                .map_err(drop)?;
+            p.ntfn = Some(ntfn);
+        }
+        let ntfn = p.ntfn.ok_or(())?;
+        let sc = p.sc as sel4::Word;
+        let r = sel4::with_ipc_buffer_mut(|b| {
+            b.inner_mut().seL4_SchedContext_Bind(sc, ntfn as sel4::Word)
+        });
+        if r != 0 {
+            log::error!("cannot make process {index} passive: error {r}");
+            return Err(());
+        }
+        p.passive = true;
+        Ok(())
+    }
+
+    /// A program is ending: a passive server running on its scheduling context (in the middle
+    /// of its request) would stop for good once that context is freed. The one holding it, if
+    /// any, gets its own (its notification's) until it waits again (ADR-50).
+    fn rescue_servers(&self, sc: Slot) {
+        for (j, q) in self.procs.iter().enumerate() {
+            let Some(q) = q.as_ref().filter(|q| q.passive) else {
+                continue;
+            };
+            let (tcb, own) = (q.tcb as sel4::Word, q.sc as sel4::Word);
+            let r = sel4::with_ipc_buffer_mut(|b| {
+                let b = b.inner_mut();
+                // Fails unless this server holds it.
+                match b.seL4_SchedContext_UnbindObject(sc as sel4::Word, tcb) {
+                    0 => b.seL4_SchedContext_Bind(own, tcb),
+                    e => e,
+                }
+            });
+            if r == 0 {
+                log::warn!("process {j} ran on an ending program's time: on its own now");
+                return;
+            }
+        }
+    }
+
     /// Frees process `index`, wakes whoever waits for it, and keeps its exit code otherwise.
     fn end(&mut self, index: usize, code: i64) {
+        if self.procs[index]
+            .as_ref()
+            .is_some_and(|p| p.kind == Kind::Program)
+        {
+            self.rescue_servers(self.procs[index].as_ref().unwrap().sc);
+        }
         let p = self.procs[index].take().expect("live process");
         self.svcmgr_orphans.retain(|&i| i != index);
         // Its devices stop before its memory is freed: no more DMA into frames that go to
@@ -2932,6 +2997,19 @@ impl Processes {
                 }
             }
             abi::init::GETPID => Response::ok(p.pid),
+            // ADR-50.
+            // Programs that serve (`server::run_passive`) too.
+            abi::init::PASSIVE
+                if matches!(
+                    p.kind,
+                    Kind::Ui | Kind::Fs | Kind::Net | Kind::Usb | Kind::Program
+                ) =>
+            {
+                match self.make_passive(index) {
+                    Ok(()) => Response::ok(0),
+                    Err(()) => Response::err(Status::NotPermitted),
+                }
+            }
             // ADR-49: USB pipes, for root's programs.
             abi::init::USB_CONNECT if p.kind == Kind::Program => {
                 if p.uid != 0 {
@@ -4197,6 +4275,8 @@ struct Built {
     ntfn: Option<Slot>,
     ready: Option<(Slot, Slot)>,
     replies: [Slot; abi::CAP_REPLY_COUNT],
+    /// Its scheduling context (MCS, ADR-47).
+    sc: Slot,
 }
 
 /// Slot `slot` of a process's CNode (`cnode` is its slot in init) of `2^bits` slots: programs
@@ -4628,8 +4708,9 @@ fn build(
         )?;
         let ep = r.alloc(owner, ObjectBlueprint::Endpoint)?;
         let tcb = r.alloc(owner, ObjectBlueprint::Tcb)?;
-        let built = Built {
+        let mut built = Built {
             index,
+            sc: 0,
             tcb,
             vspace_slot,
             vspace,
@@ -4662,7 +4743,7 @@ fn build(
             .map_err(kernel)?;
         // MCS (ADR-47): its `cpu` budget, else a 10 ms round-robin slice as before.
         let (budget, period) = cpu.unwrap_or((10_000, 10_000));
-        res::schedule_in(r, tcb, owner, priority, budget, period, Some(fault))?;
+        built.sc = res::schedule_in(r, tcb, owner, priority, budget, period, Some(fault))?;
         let mut ctx = sel4::UserContext::default();
         *ctx.pc_mut() = elf.entry as sel4::Word;
         *ctx.sp_mut() = abi::STACK_TOP as sel4::Word;

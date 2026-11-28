@@ -360,7 +360,7 @@ fn main(_args: libos::Args) -> i64 {
     // After a crash init starts usb at once: this is how long keys and the pointer were gone
     // (at most 2 s, checked by the tests).
     println!("usb: ready in {} ms", (libos::now() - t0).as_millis());
-    server::run(&mut Host {
+    server::run_passive(&mut Host {
         usb,
         jobs: alloc::vec::Vec::new(),
     })

@@ -42,7 +42,7 @@ fn main(args: libos::Args) -> i64 {
             let _ = libos::wait(libos::getpid());
             1
         }
-        "ipc-server" => server::run(&mut Echo),
+        "ipc-server" => server::run_passive(&mut Echo),
         "ipc-client" => ipc_client(),
         "greet" => greet(),
         "typing" => typing(),

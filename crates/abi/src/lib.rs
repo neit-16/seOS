@@ -292,6 +292,11 @@ pub mod init {
     /// ADR-49, root only: a handle to `usb` at `CAP_USB` and a session at
     /// `SHM_USB`, kept when `usb` starts again. Asking again does nothing.
     pub const USB_CONNECT: u64 = 36;
+    /// ADR-50, from `ui`, `fs`, `net`, `usb` before their first wait: `init` binds
+    /// the server's scheduling context to its notification as well. When the server waits on
+    /// its endpoint the kernel takes the context off the thread (`maybeReturnSchedContext`):
+    /// requests then run on their callers' (MCS's fastpath), its signals on its own.
+    pub const PASSIVE: u64 = 37;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;
     /// The system services as `ServiceInfo` records in the session page; reply: how many.
