@@ -1,5 +1,13 @@
 # Changelog
 
+## a journal, crashes on purpose, `chaos`
+
+- The system partition is ext3 (ADR-52): `fs` writes metadata through a JBD2 journal (ordered data: file contents first), one transaction per flush, and `mount` replays a committed one. `e2fsck` and Linux replay what seOS writes and the other way round. An ext2 partition still mounts, without crash safety. `fs` prints `fs: / is ext3`.
+- A power cut in the middle of writes leaves `e2fsck` clean and a `sync`ed file whole: three cuts during `fsload`, a step of the QEMU and VirtualBox suites. `fsync`: `File::sync_all`, WASI `fd_sync` and `fd_datasync`.
+- `cargo xtask chaos <hours>`: a soak with a random service, driver or Wasm module killed every 5 minutes (`bench soak <s> <seed> chaos`). Test builds let root `kill` any service. `svcmgr` adopts daemons a dead `svcmgr` started but had not saved. `libos::net::TcpStream::connect_retry`.
+- `dmaguard`'s `BATCH`: a USB interrupt costs two requests (was about six); a key on VirtualBox reaches a reader in 214–568 µs (was 291–842). `dmatest blk` and `dmatest usb`.
+- Fixed: a `dmaguard` crash deadlocked `init` (a `DROP` to the new guard); on the desktop, the drivers could not start again after one (`ui` ended first).
+
 ## `dmaguard`, DMA confined without an IOMMU
 
 - Only `dmaguard` programs DMA (ADR-51), a 10th system process started first. `nic`, `blk`, `usb`, `devices`' virtio-rng and `ui`'s ramfb map their devices' registers read-only. They ask `dmaguard` for every write that can start or aim DMA (`abi::dmaguard`: `REG`, `CONFIG`, `OBJECT`, `SYNC`, `RAMFB_SHOW`).

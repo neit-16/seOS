@@ -318,9 +318,16 @@ fn fsbench() -> i64 {
     use libos::fs;
     let run = || -> libos::Result<()> {
         let _ = fs::create_dir("/bench");
+        // metadata through the journal (each block written twice), synced.
+        let start = libos::now();
         for i in 0..1000 {
             fs::File::create(&alloc::format!("/bench/f{i:04}"))?;
         }
+        fs::sync()?;
+        println!(
+            "METRIC fs_create_1000_us={}",
+            (libos::now() - start).as_micros()
+        );
         let start = libos::now();
         let n = fs::read_dir("/bench")?.len();
         let ls = (libos::now() - start).as_micros();
@@ -341,12 +348,15 @@ fn fsbench() -> i64 {
         );
         // 8 MiB: four times the cache, so most of it comes from the disk.
         let chunk = alloc::vec![0xa5u8; 64 << 10];
+        let start = libos::now();
         let mut f = fs::File::create("/bench/big")?;
         for _ in 0..128 {
             f.write_all(&chunk)?;
         }
         drop(f);
         fs::sync()?;
+        let us = (libos::now() - start).as_micros().max(1) as usize;
+        println!("METRIC fs_write_mbps={}", (128 << 16) / us);
         let mut big = alloc::vec![0u8; 64 << 10];
         let start = libos::now();
         let mut total = 0;
