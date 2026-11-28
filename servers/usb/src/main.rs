@@ -313,6 +313,10 @@ impl Handler for Host {
     }
 
     fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
+        // Test builds: the "bad driver"; dmaguard refuses, init ends usb.
+        if bits & abi::NOTIFY_ATTACK != 0 {
+            self.usb.attack(page().attack.load(Acquire));
+        }
         // Clients that ended: their transfers are given up, and nothing is written into their
         // sessions, which are gone. Looked at on every signal: a synchronous wait may have
         // taken `NOTIFY_CLIENTS`.

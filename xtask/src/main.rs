@@ -4432,6 +4432,18 @@ fn demo_steps<'a>(
         Step::Expect("nic0 started again"),
         Step::Expect("dmatest: PASS"),
         Step::Expect("> "),
+        // the disk's and the USB controller's drivers too. blk sends the requests
+        // in progress again; usb finds its devices again.
+        Step::Send("dmatest blk\r"),
+        Step::Expect("DMA request refused"),
+        Step::Expect("blk started again"),
+        Step::Expect("dmatest: PASS"),
+        Step::Expect("> "),
+        Step::Send("dmatest usb\r"),
+        Step::Expect("DMA request refused"),
+        Step::Expect("usb started again"),
+        Step::Expect("dmatest: PASS"),
+        Step::Expect("> "),
         Step::Send("ping -c 3 10.0.2.2\r"),
         Step::Expect("reply from 10.0.2.2"),
         Step::Expect("> "),

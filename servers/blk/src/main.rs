@@ -138,6 +138,10 @@ impl Handler for Blk {
     }
 
     fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
+        // Test builds: the "bad driver"; dmaguard refuses, init ends blk.
+        if bits & abi::NOTIFY_ATTACK != 0 {
+            self.disk.attack(page().attack.load(Acquire));
+        }
         let mut finished = false;
         if bits & abi::NOTIFY_IRQ != 0 {
             let mut done = [(0u16, Ok(())); nvme::QUEUE];

@@ -237,8 +237,37 @@ impl Guard {
                 g::XHCI => xhci::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
+            g::BATCH => self.batch(i, req.offset, req.len),
             _ => Err(Refused(Denied::Kind, req.handle)),
         }
+    }
+
+    /// `BATCH`: each entry copied once from the data zone, then handled as a request of its
+    /// own (`REG` and `SYNC` only).
+    fn batch(&mut self, i: usize, at: u64, count: u64) -> Result<u64, Refused> {
+        let bytes = count * g::BATCH_ENTRY as u64;
+        let data = self.slots[i].data(i);
+        if count as usize > g::BATCH_MAX || !data.holds(data.start.saturating_add(at), bytes) {
+            return Err(Refused(Denied::Buffer, at));
+        }
+        let base = window(i) + g::W_DATA + at as usize;
+        for k in 0..count as usize {
+            // SAFETY: inside the data zone (checked above), mapped here; read once.
+            let word = |w: usize| unsafe {
+                core::ptr::read_volatile((base + k * g::BATCH_ENTRY + 8 * w) as *const u64)
+            };
+            let req = Request {
+                op: Op::Control,
+                handle: word(0),
+                offset: word(1),
+                len: word(2),
+            };
+            if !matches!(req.handle & 0xff, g::REG | g::SYNC) {
+                return Err(Refused(Denied::Kind, req.handle));
+            }
+            self.handle(i, &req)?;
+        }
+        Ok(count)
     }
 }
 

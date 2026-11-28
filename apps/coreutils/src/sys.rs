@@ -86,19 +86,29 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             Err(e) => fail("free", "memory", e),
         },
         "ps" => ps(),
-        // ADR-51, test builds: the "bad driver". nic0 asks its card to send
-        // from a page of init's; dmaguard must refuse, init end nic0, the page stay as it was.
+        //.6, 38.0 (ADR-51), test builds: the "bad driver". A driver (nic0, blk or
+        // usb) asks its device to reach a page of init's; dmaguard must refuse, init end the
+        // driver, the page stay as it was.
         "dmatest" => {
+            let (name, target) = match args {
+                [] | ["nic"] => ("nic0", 0),
+                ["blk"] => ("blk", 1),
+                ["usb"] => ("usb", 2),
+                _ => {
+                    eprintln!("usage: dmatest [nic|blk|usb]");
+                    return 2;
+                }
+            };
             let init = libos::Handle::from_slot(abi::CAP_INIT);
-            if let Err(e) = init.control(abi::init::DMA_TEST, 0) {
-                return fail("dmatest", "nic0", e);
+            if let Err(e) = init.control(abi::init::DMA_TEST, target) {
+                return fail("dmatest", name, e);
             }
             let _ = libos::sleep(core::time::Duration::from_secs(2));
             if init.control(abi::init::DMA_CHECK, 0) == Ok(1) {
-                println!("dmatest: PASS (the page outside nic0's zone is unchanged)");
+                println!("dmatest: PASS (the page outside {name}'s zone is unchanged)");
                 0
             } else {
-                eprintln!("dmatest: FAIL (the page outside nic0's zone changed)");
+                eprintln!("dmatest: FAIL (the page outside {name}'s zone changed)");
                 1
             }
         }

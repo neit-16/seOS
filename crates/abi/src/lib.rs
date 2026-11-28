@@ -164,6 +164,9 @@ pub const CAP_USB_ALARM: usize = 24;
 pub const CAP_UI_ALARM: usize = 25;
 /// `ui` only: `usb` put input events in the `HidPage`.
 pub const NOTIFY_USB: u64 = 64;
+/// Test builds (38.0): a driver (`nic`, `blk`, `usb`) is told to have its device
+/// reach the address in its shared page, outside its zone (`init::DMA_TEST`).
+pub const NOTIFY_ATTACK: u64 = 512;
 /// `init`'s own notification: PCIe INTx line `i` fired while several drivers share it
 ///; `init` signals each of them.
 pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
@@ -298,9 +301,10 @@ pub mod init {
     /// requests then run on their callers' (MCS's fastpath), its signals on its own.
     pub const PASSIVE: u64 = 37;
     /// ADR-51, test builds, root: the "bad driver". `init` makes a page of its
-    /// own (a pattern), then has `nic0` ask its card, through `dmaguard`, to send from it
-    /// (`NicPage::attack`, `nic::NOTIFY_ATTACK`). Reply: 0 asked; then `DMA_CHECK`: 1 if the
-    /// page is as it was (and frees it).
+    /// own (a pattern), then has a driver ask its device, through `dmaguard`, to reach it:
+    /// `offset` 0 `nic0` (`NicPage::attack`), 1 `blk` (`BlkPage::attack`), 2 `usb`
+    /// (`HidPage::attack`); `NOTIFY_ATTACK`. Reply: 0 asked; then `DMA_CHECK`: 1 if the page is
+    /// as it was (and frees it).
     pub const DMA_TEST: u64 = 38;
     pub const DMA_CHECK: u64 = 39;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
@@ -567,7 +571,7 @@ pub mod nic {
     /// `nic`'s notification bit: frames to send.
     pub const NOTIFY_TX: u64 = 256;
     /// Test builds: send from `NicPage::attack`, outside the card's zone.
-    pub const NOTIFY_ATTACK: u64 = 512;
+    pub const NOTIFY_ATTACK: u64 = super::NOTIFY_ATTACK;
     /// In `net`: a send cap to card `i`'s `nic` notification at `CAP_FIRST + i`.
     pub const CAP_FIRST: usize = 26;
     /// In `nic`: a send cap to `net`'s notification (its card's bit).
@@ -625,6 +629,9 @@ pub struct BlkPage {
     pub done: core::sync::atomic::AtomicU32,
     /// Test builds: `fs` asks `blk` to crash (`fs::BLK_CRASH`).
     pub crash: core::sync::atomic::AtomicU32,
+    /// Test builds (`init::DMA_TEST`): a physical address `blk` asks its disk to
+    /// read into, which `dmaguard` must refuse (`NOTIFY_ATTACK`).
+    pub attack: core::sync::atomic::AtomicU64,
     pub reqs: [BlkReq; blk::REQS],
 }
 
@@ -709,6 +716,9 @@ pub struct HidPage {
     /// Set by `init`: programs connected to `usb` that ended (bit = process
     /// index), with a `NOTIFY_CLIENTS` signal to `usb`.
     pub ended: [core::sync::atomic::AtomicU64; 4],
+    /// Test builds (`init::DMA_TEST`): a physical address `usb` asks its
+    /// controller to read into, which `dmaguard` must refuse (`NOTIFY_ATTACK`).
+    pub attack: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<HidPage>() <= PAGE);
@@ -781,6 +791,13 @@ pub mod dmaguard {
     pub const RAMFB_SHOW: u64 = 6;
     /// `init` only: driver window `offset` ends; `dmaguard` forgets it before `init` unmaps it.
     pub const DROP: u64 = 7;
+    /// several `REG` and `SYNC` requests in one, in order: `BATCH_MAX` entries at
+    /// most at `offset` in the driver's data zone (`len` of them), each `BATCH_ENTRY` bytes:
+    /// the request's `handle`, `offset` and `len`. Each is checked as if sent alone; the first
+    /// refused stops the batch.
+    pub const BATCH: u64 = 8;
+    pub const BATCH_ENTRY: usize = 24;
+    pub const BATCH_MAX: usize = 128;
 
     /// `dmaguard`: its send cap to `init`'s notification, badged `NOTIFY_REPORT`.
     pub const CAP_REPORT: usize = 15;

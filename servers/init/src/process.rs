@@ -1565,15 +1565,20 @@ impl Processes {
         Ok(())
     }
 
-    /// a page of init's with a pattern; the first
-    /// card's `nic` is told to have its card send from it, which dmaguard must refuse.
+    ///.6, 38.0 (test builds, `init::DMA_TEST`): a page of init's with a pattern; a
+    /// driver (0 the first card's `nic`, 1 `blk`, 2 `usb`) is told to have its device reach
+    /// it, which dmaguard must refuse.
     #[cfg(feature = "selftest")]
-    fn dma_test(&mut self) -> Result<(), SpawnError> {
-        let i = (0..self.nics.len())
-            .find(|&i| self.nics[i].is_some())
-            .ok_or(SpawnError::NoSuchProgram)?;
-        let nic = self.nics[i].unwrap();
-        let ntfn = self.procs[nic]
+    fn dma_test(&mut self, target: u64) -> Result<(), SpawnError> {
+        let card = (0..self.nics.len()).find(|&i| self.nics[i].is_some());
+        let driver = match target {
+            0 => card.and_then(|i| self.nics[i]),
+            1 => self.blk,
+            2 => self.usb,
+            _ => None,
+        }
+        .ok_or(SpawnError::NoSuchProgram)?;
+        let ntfn = self.procs[driver]
             .as_ref()
             .and_then(|p| p.ntfn)
             .ok_or(SpawnError::NoSuchProgram)?;
@@ -1590,19 +1595,23 @@ impl Processes {
             }
             page_sum(va)
         })?;
-        on_device_page(self.nic_regions[i][0], |va| {
-            // SAFETY: the card's NicPage (the region's first page); all atomics.
-            unsafe { &*(va as *const abi::NicPage) }
-                .attack
-                .store(pa, Ordering::Release)
-        })?;
+        match (target, card) {
+            (0, Some(i)) => on_device_page(self.nic_regions[i][0], |va| {
+                // SAFETY: the card's NicPage (the region's first page); all atomics.
+                unsafe { &*(va as *const abi::NicPage) }
+                    .attack
+                    .store(pa, Ordering::Release)
+            })?,
+            (1, _) => blk_page().attack.store(pa, Ordering::Release),
+            _ => hid_page().attack.store(pa, Ordering::Release),
+        }
         res::with(|r| -> Result<(), SpawnError> {
             let send = r.alloc_copy(ROOT)?;
             abs(send)
                 .mint(
                     &abs(ntfn),
                     CapRights::write_only(),
-                    abi::NOTIFY_BADGE | abi::nic::NOTIFY_ATTACK,
+                    abi::NOTIFY_BADGE | abi::NOTIFY_ATTACK,
                 )
                 .map_err(kernel)?;
             cap::<sel4::cap_type::Notification>(send).signal();
@@ -3583,7 +3592,7 @@ impl Processes {
             },
             // ADR-51, test builds: the "bad driver".
             #[cfg(feature = "selftest")]
-            abi::init::DMA_TEST if p.uid == 0 => match self.dma_test() {
+            abi::init::DMA_TEST if p.uid == 0 => match self.dma_test(req.offset) {
                 Ok(()) => Response::ok(0),
                 Err(_) => Response::err(Status::NotFound),
             },

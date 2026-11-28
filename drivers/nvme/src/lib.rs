@@ -316,6 +316,18 @@ impl Nvme {
         n
     }
 
+    /// Test builds (the "bad driver"): a one-block read into physical address
+    /// `pa` (outside the DMA region), shown to the controller through `dmaguard`, which
+    /// refuses it; this process is ended.
+    pub fn attack(&mut self, pa: u64) {
+        let mut cmd = [0u32; 16];
+        cmd[0] = 0x02 | ((QUEUE - 2) as u32) << 16;
+        cmd[1] = 1;
+        (cmd[6], cmd[7]) = (pa as u32, (pa >> 32) as u32);
+        self.push(true, cmd);
+        self.flush();
+    }
+
     /// Shows the I/O commands queued since the last flush to the controller (one `SYNC` for
     /// all of them). Call after a batch of [`Nvme::submit`].
     pub fn flush(&mut self) {

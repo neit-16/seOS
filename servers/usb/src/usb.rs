@@ -28,13 +28,61 @@ fn guard(code: u64, offset: u64, len: u64) -> u64 {
         .expect("dmaguard refused a request")
 }
 
-struct Guarded;
+/// requests gathered between `begin` and `end` (a USB interrupt's writes), sent as
+/// one `BATCH` from the last page of the DMA region.
+struct Guarded {
+    /// Gathering, and how many entries so far.
+    batch: core::cell::Cell<Option<usize>>,
+}
 
-static GUARD: Guarded = Guarded;
+// SAFETY: usb is single-threaded; GUARD is only touched from its one thread.
+unsafe impl Sync for Guarded {}
+
+static GUARD: Guarded = Guarded {
+    batch: core::cell::Cell::new(None),
+};
+
+/// The batch page: the DMA region's last (xhci is given the rest).
+const BATCH_AT: usize = DMA_LEN - abi::PAGE;
+
+impl Guarded {
+    /// One request, or one more entry of the batch being gathered.
+    fn ask(&self, code: u64, offset: u64, len: u64) {
+        let Some(n) = self.batch.get() else {
+            guard(code, offset, len);
+            return;
+        };
+        let at = abi::DMA + BATCH_AT + n * abi::dmaguard::BATCH_ENTRY;
+        for (k, w) in [code, offset, len].into_iter().enumerate() {
+            // SAFETY: the batch page, the DMA region's last, which xhci never uses.
+            unsafe { core::ptr::write_volatile((at + 8 * k) as *mut u64, w) };
+        }
+        self.batch.set(Some(n + 1));
+        if n + 1 == abi::dmaguard::BATCH_MAX {
+            self.send();
+        }
+    }
+
+    fn send(&self) {
+        if let Some(n @ 1..) = self.batch.get() {
+            guard(abi::dmaguard::BATCH, BATCH_AT as u64, n as u64);
+            self.batch.set(Some(0));
+        }
+    }
+}
 
 impl xhci::Guard for Guarded {
     fn write(&self, reg: usize, value: u32) {
-        guard(abi::dmaguard::REG | 4 << 8, reg as u64, value as u64);
+        self.ask(abi::dmaguard::REG | 4 << 8, reg as u64, value as u64);
+    }
+
+    fn begin(&self) {
+        self.batch.set(Some(0));
+    }
+
+    fn end(&self) {
+        self.send();
+        self.batch.set(None);
     }
 
     fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize {
@@ -48,7 +96,7 @@ impl xhci::Guard for Guarded {
 
     fn sync(&self, obj: usize, from: usize, count: usize, clear: bool) {
         let arg = (clear as u64) << 32 | (from as u64) << 16 | count as u64;
-        guard(abi::dmaguard::SYNC, obj as u64, arg);
+        self.ask(abi::dmaguard::SYNC, obj as u64, arg);
     }
 
     fn control(&self) -> (usize, u64) {
@@ -126,7 +174,7 @@ impl Usb {
         };
         // SAFETY: init mapped BAR 0 at `mmio` (read-only), the DMA region at abi::DMA and the
         // control zone at CONTROL for usb.
-        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, DMA_LEN, &GUARD, &mut delay) }
+        let xhci = unsafe { Xhci::new(mmio, abi::DMA, dma_pa, BATCH_AT, &GUARD, &mut delay) }
             .map_err(|e| format!("controller: {e:?}"))?;
         log(&format!(
             "usb: xHCI {:04x}:{:04x}, {} ports, irq {}",
@@ -282,6 +330,11 @@ impl Usb {
     }
 
     /// Ends a pipe's transfer in flight (its caller's timeout passed).
+    /// Test builds: the "bad driver" (`xhci::Xhci::attack`).
+    pub fn attack(&mut self, pa: u64) {
+        self.xhci.attack(pa);
+    }
+
     pub fn cancel(&mut self, slot: u8, ep: u8) -> Result<(), xhci::Error> {
         let r = self.xhci.cancel(slot, ep, &mut wait);
         // `wait` acknowledges an interrupt before the next: the last one is acknowledged here,

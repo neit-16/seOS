@@ -40,6 +40,10 @@ pub trait Guard {
     fn sync(&self, obj: usize, from: usize, count: usize, clear: bool);
     /// The control zone: where it is mapped here (read-only), its physical address.
     fn control(&self) -> (usize, u64);
+    /// `write`s and `sync`s until `end` may be sent to `dmaguard` together (one
+    /// request instead of one each), in order.
+    fn begin(&self) {}
+    fn end(&self) {}
 }
 
 use dmacheck::xhci as kind;
@@ -556,8 +560,10 @@ impl Xhci {
     /// after each interrupt.
     pub fn handle_interrupt(&mut self) {
         let ir = self.rt + 0x20;
+        self.g.begin();
         self.w32(self.op + 0x04, 1 << 3); // EINT
         self.w32(ir, self.r32(ir) | 1); // IP
+        self.g.end();
         self.drain_events();
     }
 
@@ -566,7 +572,21 @@ impl Xhci {
         core::mem::take(&mut self.events)
     }
 
+    /// the writes it makes (port changes, the next reports asked for, the dequeue
+    /// pointer once at the end) go to `dmaguard` together.
     fn drain_events(&mut self) {
+        self.g.begin();
+        let start = self.event_next;
+        let cycle = self.event_cycle;
+        self.drain();
+        if (self.event_next, self.event_cycle) != (start, cycle) {
+            let dequeue = self.event.1 + (self.event_next * 16) as u64;
+            self.w64(self.rt + 0x20 + 0x18, dequeue | 1 << 3); // and clear EHB
+        }
+        self.g.end();
+    }
+
+    fn drain(&mut self) {
         loop {
             let at = self.event.0 + self.event_next * 16;
             // SAFETY: an event TRB in the event ring page.
@@ -585,8 +605,6 @@ impl Xhci {
                 self.event_next = 0;
                 self.event_cycle = !self.event_cycle;
             }
-            let dequeue = self.event.1 + (self.event_next * 16) as u64;
-            self.w64(self.rt + 0x20 + 0x18, dequeue | 1 << 3); // and clear EHB
             let code = status >> 24;
             match (control >> 10) & 0x3f {
                 TRB_COMMAND_COMPLETION => self.done = Some((code, (control >> 24) as u8)),
@@ -1158,6 +1176,17 @@ impl Xhci {
         d.int_in.flush(self.g);
         let (slot, dci) = (d.slot, d.dci);
         self.w32(self.db + 4 * slot as usize, dci as u32);
+    }
+
+    /// Test builds (the "bad driver"): a Normal TRB that has the controller write
+    /// 64 bytes at physical address `pa` (outside the DMA region) on the first HID device's
+    /// interrupt ring, shown through `dmaguard`, which refuses it; this process is ended.
+    pub fn attack(&mut self, pa: u64) {
+        let g = self.g;
+        if let Some(d) = self.devices.iter_mut().find(|d| d.dci != 0) {
+            d.int_in.push(pa, 64, TRB_NORMAL << 10 | 1 << 5);
+            d.int_in.flush(g);
+        }
     }
 
     /// Forgets the device on `port` (unplugged): its slot is disabled, its pages reused.
