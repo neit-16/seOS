@@ -1,5 +1,14 @@
 # Changelog
 
+## `dmaguard`, DMA confined without an IOMMU
+
+- Only `dmaguard` programs DMA (ADR-51), a 10th system process started first. `nic`, `blk`, `usb`, `devices`' virtio-rng and `ui`'s ramfb map their devices' registers read-only. They ask `dmaguard` for every write that can start or aim DMA (`abi::dmaguard`: `REG`, `CONFIG`, `OBJECT`, `SYNC`, `RAMFB_SHOW`).
+- Each driver has a **data zone** (buffers, and shadows of its rings) and a **control zone** (the real rings, contexts, PRP lists, DCBAA), which only `dmaguard` writes. An entry is copied once from the shadow, checked (`crates/dmacheck`, proven with Kani in `check`), then shown to the device. A refusal is logged by `init`, which ends the driver; it starts again.
+- `dmatest` (test builds, root) has `nic0` ask its card to send from a page of `init`'s: refused, `nic0` restarted, the page unchanged. A step of the QEMU and VirtualBox suites. `lspci` says `DMA: confined by dmaguard (no IOMMU)`.
+- QEMU's virtio-mmio card runs as version 2. `nvme` and `xhci` take a `Guard` (`blk` and `usb` implement it). `Nvme::release` is gone: `dmaguard` deletes a dead `blk`'s queues. `resource` counts cap copies per owner.
+- `fs_read_mbps` 2,051 → 1,799 (−12 %), `net_tcp_mbps` 95 → 141. A USB key on VirtualBox takes 291–842 µs to reach a reader (was 104–239).
+- The VirtualBox test of a typed line no longer races the Terminal's shell starting (`Step::Poll`). VirtualBox records the card's frames when a session fails.
+
 ## passive servers (MCS's fastpath back)
 
 - `ui`, `fs`, `net`, `usb` and programs that serve are passive (ADR-50): a server calls `init::PASSIVE` (`server::run_passive`) and its requests run on their callers' scheduling contexts; its own runs only its interrupts, doorbells and timers. Requests take MCS's fastpath again: one IPC round trip (`read_0_ns`) 336 → 242 ns, a ping to the gateway 138 → 48 µs. `devices` stays active.
