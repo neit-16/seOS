@@ -48,7 +48,7 @@ fn main(args: libos::Args) -> i64 {
         "soak" => soak(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
             args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1),
-            args.get(3) == Some(&"chaos"),
+            args.get(3) == Some("chaos"),
         ),
         "fuzz" => fuzz(
             args.get(1).unwrap_or(""),
