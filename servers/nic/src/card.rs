@@ -103,6 +103,8 @@ impl Card {
     pub fn can_send(&mut self) -> bool {
         self.reclaim();
         if !self.raw.can_send() && self.tx.iter().any(Option::is_some) {
+            // The frames in flight must be the device's to finish (ADR-51).
+            virtio_net::sync();
             while self.raw.poll_transmit().is_none() {
                 core::hint::spin_loop();
             }

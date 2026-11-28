@@ -17,6 +17,8 @@ pub enum Rights {
     RX,
     /// Device registers (MMIO): read-write, uncached, never executable.
     Device,
+    /// ADR-51: device registers a driver reads; its writes go through `dmaguard`.
+    DeviceRO,
 }
 
 #[cfg(feature = "selftest")]
@@ -55,6 +57,7 @@ pub fn map(
         Rights::RW => (CapRights::read_write(), VmAttributes::DEFAULT | xn),
         Rights::RX => (CapRights::read_only(), VmAttributes::DEFAULT),
         Rights::Device => (CapRights::read_write(), VmAttributes::NONE | xn),
+        Rights::DeviceRO => (CapRights::read_only(), VmAttributes::NONE | xn),
     };
     let frame = cap::<sel4::cap_type::UnspecifiedPage>(frame);
     loop {

@@ -104,6 +104,8 @@ impl Nic {
         if took && p.tx_full.swap(0, AcqRel) != 0 {
             wake = true;
         }
+        // ADR-51: the device sees new entries only once dmaguard copies them.
+        virtio_net::sync();
         if wake {
             signal_net();
         }
@@ -146,45 +148,46 @@ fn start_card(bdf: u16) -> Result<(Card, usize), String> {
         if dev.bar_len[bar] != 0
             && let Ok(va) = libos::sys::map_pci(dev.bdf, bar as u8)
         {
-            virtio_net::add_bar(dev.bar[bar], va);
+            virtio_net::add_bar(bar as u8, dev.bar[bar], va);
             *slot = va;
         }
     }
     let dma_pa =
         libos::sys::dma_alloc(virtio_net::DRIVER_AREA).map_err(|e| alloc::format!("DMA: {e:?}"))?;
     virtio_net::init_dma(abi::DMA, dma_pa, virtio_net::DRIVER_AREA);
-    let mut root = PciRoot::new(virtio_net::Config { va: config });
+    let mut root = PciRoot::new(virtio_net::Config::new(config, dev.bar_len));
     let function = DeviceFunction {
         bus: 0,
         device: (dev.bdf >> 3) as u8,
         function: (dev.bdf & 7) as u8,
     };
-    let (bar, offset) = virtio_net::common_cfg(&virtio_net::Config { va: config })
+    let (bar, offset) = virtio_net::common_cfg(&virtio_net::Config::new(config, dev.bar_len))
         .ok_or_else(|| String::from("virtio: no common configuration"))?;
     let common = bar_va
         .get(bar as usize)
         .filter(|&&va| va != 0)
         .ok_or_else(|| String::from("virtio: common configuration in an unmapped BAR"))?
         + offset as usize;
-    let device_cfg = virtio_net::device_cfg(&virtio_net::Config { va: config })
+    let device_cfg = virtio_net::device_cfg(&virtio_net::Config::new(config, dev.bar_len))
         .and_then(|(bar, off)| {
             Some(*bar_va.get(bar as usize).filter(|&&va| va != 0)? + off as usize)
         })
         .unwrap_or(0);
-    let mut transport = virtio_net::Transport {
-        inner: PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
-            .map_err(|e| alloc::format!("virtio: {e:?}"))?,
+    let mut bus = Bus::Pci(virtio_net::Transport {
+        inner: core::mem::ManuallyDrop::new(
+            PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
+                .map_err(|e| alloc::format!("virtio: {e:?}"))?,
+        ),
         common,
-    };
+    });
     // The status means something only if the card offers VIRTIO_NET_F_STATUS (bit 16):
     // VirtualBox's does not (its field reads 0), so without it the link is always up.
-    let has_status = transport.read_device_features() & (1 << 16) != 0;
+    let has_status = bus.read_device_features() & (1 << 16) != 0;
     let device_cfg = if has_status { device_cfg } else { 0 };
     // The line first, then the card's queues: once the card can interrupt, its driver must be
     // there to answer (the line may be shared with the disk, ADR-24).
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
-    let card =
-        Card::new(Bus::Pci(transport), card::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
+    let card = Card::new(bus, card::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
     Ok((card, device_cfg))
 }
 
@@ -198,13 +201,19 @@ fn start_mmio(pa: u64) -> Result<(Card, usize), String> {
     let header = core::ptr::NonNull::new(va as *mut VirtIOHeader).ok_or("no MMIO address")?;
     // SAFETY: init mapped the transport's page (device memory) for nic's whole life; the
     // transport and its configuration are MMIO_SIZE bytes from `va`, inside that page.
-    let mut transport = unsafe { MmioTransport::new(header, abi::nic::MMIO_SIZE) }
+    let transport = unsafe { MmioTransport::new(header, abi::nic::MMIO_SIZE) }
         .map_err(|e| alloc::format!("virtio-mmio: {e:?}"))?;
-    let has_status = transport.read_device_features() & (1 << 16) != 0;
+    // ADR-51: its writes go through dmaguard, its page as BAR slot BAR_MMIO.
+    virtio_net::add_bar(
+        abi::dmaguard::BAR_MMIO as u8,
+        pa & !(abi::PAGE as u64 - 1),
+        abi::nic::MMIO,
+    );
+    let mut bus = Bus::Mmio(core::mem::ManuallyDrop::new(transport), va);
+    let has_status = bus.read_device_features() & (1 << 16) != 0;
     // The device configuration follows the registers at 0x100 (MAC, then the status at +6).
     let device_cfg = if has_status { va + 0x100 } else { 0 };
-    let card =
-        Card::new(Bus::Mmio(transport), card::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
+    let card = Card::new(bus, card::BUF_LEN).map_err(|e| alloc::format!("{e:?}"))?;
     Ok((card, device_cfg))
 }
 

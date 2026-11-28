@@ -932,6 +932,9 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             "user,id=n1,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:2223-:22"
         })
         .args(["-device", "virtio-net-device,netdev=n1"])
+        // ADR-51: version 2 (not legacy): its queues in separate areas, which
+        // dmaguard checks.
+        .args(["-global", "virtio-mmio.force-legacy=false"])
         // the host's random generator (`devices` mixes 64 bytes in at start).
         .args(["-device", "virtio-rng-pci,addr=0x4"])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).

@@ -22,14 +22,14 @@ pub fn read(devices: &[PciInfo]) -> Result<[u8; 64], &'static str> {
         if dev.bar_len[bar] != 0
             && let Ok(va) = libos::sys::map_pci(dev.bdf, bar as u8)
         {
-            virtio_net::add_bar(dev.bar[bar], va);
+            virtio_net::add_bar(bar as u8, dev.bar[bar], va);
             *slot = va;
         }
     }
     let pa = libos::sys::dma_alloc(DMA_LEN).map_err(|_| "DMA")?;
     virtio_net::init_dma(abi::DMA, pa, DMA_LEN);
-    let (bar, offset) =
-        virtio_net::common_cfg(&virtio_net::Config { va: config }).ok_or("no common config")?;
+    let (bar, offset) = virtio_net::common_cfg(&virtio_net::Config::new(config, dev.bar_len))
+        .ok_or("no common config")?;
     let common = bar_va
         .get(bar as usize)
         .filter(|&&va| va != 0)
@@ -40,13 +40,16 @@ pub fn read(devices: &[PciInfo]) -> Result<[u8; 64], &'static str> {
         device: (dev.bdf >> 3) as u8,
         function: (dev.bdf & 7) as u8,
     };
-    let mut root = PciRoot::new(virtio_net::Config { va: config });
+    let mut root = PciRoot::new(virtio_net::Config::new(config, dev.bar_len));
     let transport = virtio_net::Transport {
-        inner: PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
-            .map_err(|_| "transport")?,
+        inner: core::mem::ManuallyDrop::new(
+            PciTransport::new::<virtio_net::Hal, _>(&mut root, function)
+                .map_err(|_| "transport")?,
+        ),
         common,
     };
-    let mut rng = VirtIORng::<virtio_net::Hal, _>::new(transport).map_err(|_| "setup")?;
+    let mut rng = VirtIORng::<virtio_net::Hal, _>::new(virtio_net::Bus::Pci(transport))
+        .map_err(|_| "setup")?;
     let mut out = [0u8; 64];
     let mut got = 0;
     // A device may return fewer bytes than asked: ask again (a few times at most).

@@ -26,9 +26,6 @@ use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 
 libos::entry!(main);
 
-/// `init`'s notification, badged `NOTIFY_REPORT`.
-const CAP_REPORT: usize = 15;
-
 fn ipc() -> &'static mut seL4_IPCBuffer {
     // SAFETY: init maps the IPC buffer there; dmaguard is single-threaded.
     unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
@@ -192,7 +189,8 @@ impl Guard {
                 if !matches!(width, 1 | 2 | 4 | 8) || off % width.min(4) != 0 {
                     return Err(Refused(Denied::Field, off));
                 }
-                let va = reg_va(i, bar, off, width).ok_or(Refused(Denied::Field, off))?;
+                let va = reg_va(i, bar, off, width)
+                    .ok_or(Refused(Denied::Field, 3 << 48 | (bar as u64) << 32 | off))?;
                 match class {
                     g::VIRTIO_PCI | g::VIRTIO_MMIO => {
                         virtio::reg(self, i, bar, off, width, req.len)?
@@ -241,7 +239,7 @@ fn report(i: usize, r: &Refused) {
     rec.what.store(r.0 as u32, Relaxed);
     rec.value.store(r.1, Relaxed);
     p.head.store(head.wrapping_add(1), Release);
-    ipc().seL4_Signal(CAP_REPORT as seL4_Word);
+    ipc().seL4_Signal(g::CAP_REPORT as seL4_Word);
 }
 
 impl Handler for Guard {

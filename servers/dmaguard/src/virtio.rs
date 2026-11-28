@@ -104,6 +104,11 @@ impl State {
     }
 }
 
+/// A virtio-mmio transport's offset in its page.
+fn mmio_base(i: usize) -> u64 {
+    table().windows[i].bar_pa[g::BAR_MMIO].load(Relaxed) & (abi::PAGE as u64 - 1)
+}
+
 fn inside(p: Place, bar: usize, off: u64) -> Option<u64> {
     (p.bar == bar && off >= p.off && off - p.off < p.len).then(|| off - p.off)
 }
@@ -114,11 +119,17 @@ fn field(s: &mut State, i: usize, mmio: bool, bar: usize, off: u64) -> Option<Fi
         if bar != g::BAR_MMIO {
             return None;
         }
-        if off >= 0x100 {
-            return Some(Field::Free); // device configuration
+        // The transport's registers start at its address within the page; 0x100 of them,
+        // then 0x100 of device configuration.
+        let rel = off.checked_sub(mmio_base(i))?;
+        if rel >= 0x200 {
+            return None;
+        }
+        if rel >= 0x100 {
+            return Some(Field::Free);
         }
         (
-            off,
+            rel,
             &[
                 (0x14, Field::Free),
                 (0x20, Field::Feature),
@@ -176,7 +187,7 @@ pub fn reg(
 ) -> Result<(), Refused> {
     let mmio = table().windows[i].class.load(Relaxed) == g::VIRTIO_MMIO;
     let s = &mut guard.slots[i].virtio;
-    let f = field(s, i, mmio, bar, off).ok_or(Refused(Denied::Field, off))?;
+    let f = field(s, i, mmio, bar, off).ok_or(Refused(Denied::Field, 1 << 48 | off))?;
     let selected = s.queue_select as usize;
     let disabled = |s: &State| selected < QUEUES && !s.queues[selected].enabled;
     match f {
@@ -221,7 +232,7 @@ pub fn reg(
             let q = &mut guard.slots[i].virtio.queues[selected];
             (q.enabled, q.seen, q.notify) = (true, 0, notify);
         }
-        _ => return Err(Refused(Denied::Field, off)),
+        _ => return Err(Refused(Denied::Field, 2 << 48 | s.queue_select << 32 | off)),
     }
     Ok(())
 }
@@ -229,7 +240,7 @@ pub fn reg(
 /// Where queue `q`'s notifications go.
 fn notify(s: &mut State, i: usize, mmio: bool, q: usize) -> Result<(usize, u64), Refused> {
     if mmio {
-        return Ok((g::BAR_MMIO, 0x50));
+        return Ok((g::BAR_MMIO, mmio_base(i) + 0x50));
     }
     let common = s.places(i).ok_or(Refused(Denied::Field, 0))?;
     // queue_notify_off of the selected queue (it is selected: `dmaguard` wrote the select).

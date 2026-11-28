@@ -31,6 +31,7 @@ static NIC: &[u8] = include_bytes!(env!("NIC_ELF"));
 static BLK: &[u8] = include_bytes!(env!("BLK_ELF"));
 /// The USB host: xHCI and HID (ADR-49).
 static USB: &[u8] = include_bytes!(env!("USB_ELF"));
+static DMAGUARD: &[u8] = include_bytes!(env!("DMAGUARD_ELF"));
 /// Test builds: the sample programs (ADR-11) for the process self-tests, which run before
 /// any disk access.
 #[cfg(feature = "selftest")]
@@ -92,6 +93,9 @@ const INIT_NET_PAGE: usize = 0x62_0000_3000;
 const INIT_BLK_PAGE: usize = 0x62_0000_4000;
 /// `init`'s mapping of the `HidPage`: it marks the ended clients of `usb` there.
 const INIT_HID_PAGE: usize = 0x62_0000_5000;
+/// ADR-51: the window table `dmaguard` reads, and the reports it writes.
+const INIT_GUARD_TABLE: usize = 0x62_0000_6000;
+const INIT_GUARD_REPORTS: usize = 0x62_0000_7000;
 
 /// Passive servers given their own scheduling context back when a program ended under them
 /// (ADR-50), for the self-test.
@@ -129,6 +133,8 @@ const PRIO_BLK: u8 = PRIO_FS;
 /// The USB host: the same, as it may share a line with them (ADR-24). Its doorbell
 /// wakes `ui`, above it, at once.
 const PRIO_USB: u8 = PRIO_FS;
+/// `dmaguard`, passive (ADR-50), runs at the priority of its highest caller.
+const PRIO_GUARD: u8 = PRIO_UI;
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in logs
@@ -182,6 +188,8 @@ enum Kind {
     Blk,
     /// The USB host (ADR-49).
     Usb,
+    /// ADR-51: the DMA guard.
+    Dmaguard,
 }
 
 struct Process {
@@ -211,6 +219,8 @@ struct Process {
     mmio_next: usize,
     /// Servers: the PCI functions it maps (`MAP_PCI`), whose INTx is disabled when it ends.
     pci: Vec<usize>,
+    /// ADR-51: its `dmaguard` window, if it drives a device through it.
+    window: Option<usize>,
     /// The frames of its `fs` and console sessions, to share again with a restarted server.
     fs_frames: Vec<Slot>,
     ui_frames: Vec<Slot>,
@@ -444,6 +454,11 @@ pub struct Processes {
     hid_page: Option<Slot>,
     /// Send cap to `usb`'s notification with `NOTIFY_CLIENTS`.
     usb_signal: Option<Slot>,
+    /// ADR-51: `dmaguard`, init's own cap to it (badge handle 1: `DROP`), and the
+    /// table and reports pages (init's, kept for good).
+    guard: Option<usize>,
+    guard_call: Option<Slot>,
+    guard_pages: Option<(Slot, Slot)>,
     disk_region: Vec<Slot>,
     /// The hardware the servers drive, from the DTB, for restarts.
     hw: Option<Hw>,
@@ -531,6 +546,9 @@ impl Processes {
             usb: None,
             hid_page: None,
             usb_signal: None,
+            guard: None,
+            guard_call: None,
+            guard_pages: None,
             disk_region: Vec::new(),
             hw: None,
             ui_page: None,
@@ -706,6 +724,8 @@ impl Processes {
         (self.init_ntfn, self.dev_page) = (Some(ntfn), Some(page));
         self.hw = Some(hw);
         self.start_ui()?;
+        // Before every driver: they call it from their start.
+        self.start_dmaguard()?;
         self.start_devices()?;
         if let Err(e) = self.start_blk() {
             log::error!("blk: cannot start: {e:?}");
@@ -888,6 +908,7 @@ impl Processes {
         let memory = self.memory_of(Kind::Devices);
         let (mut ecam, mut frames, mut signal) = (Vec::new(), Vec::new(), None);
         let init_ep = self.ep;
+        let side = self.free_window();
         let devices = self.create(
             Kind::Devices,
             DEVICES,
@@ -901,6 +922,10 @@ impl Processes {
                 let owner = owner_of(p.index);
                 // A console, for its messages (the entropy measurement at start).
                 frames = console(r, p, ui, ui_ep, ui_vspace, (0, 0, false))?;
+                // ADR-51: its virtio-rng goes through dmaguard.
+                if let Some(g) = side {
+                    open_window(r, p, g, abi::dmaguard::VIRTIO_PCI)?;
+                }
                 let device = FrameObjectType::GRANULE.blueprint();
                 let frame = r.alloc_device(owner, device, hw.rtc)?;
                 vspace::map(r, owner, p.vspace, frame, abi::RTC, Rights::Device)?;
@@ -1002,6 +1027,7 @@ impl Processes {
             },
         )?;
         self.procs[devices].as_mut().unwrap().ui_frames = frames;
+        self.procs[devices].as_mut().unwrap().window = side.map(|g| g.window);
         self.devices = Some(devices);
         self.devices_started = true;
         self.ecam = ecam;
@@ -1417,6 +1443,176 @@ impl Processes {
         Ok(page)
     }
 
+    /// ADR-51: the window table and the reports page, made once and kept.
+    fn guard_pages(&mut self) -> Result<(Slot, Slot), SpawnError> {
+        if let Some(pages) = self.guard_pages {
+            return Ok(pages);
+        }
+        let pages = res::with(|r| -> Result<(Slot, Slot), SpawnError> {
+            let table = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            vspace::map(r, ROOT, VSPACE.cap(), table, INIT_GUARD_TABLE, Rights::RW)?;
+            let reports = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
+            vspace::map(
+                r,
+                ROOT,
+                VSPACE.cap(),
+                reports,
+                INIT_GUARD_REPORTS,
+                Rights::RW,
+            )?;
+            Ok((table, reports))
+        })?;
+        self.guard_pages = Some(pages);
+        Ok(pages)
+    }
+
+    /// Starts `dmaguard` (ADR-51): the table read-only, the reports page, a send cap to init's
+    /// notification. A new one knows no window: `service_ended` ends the drivers of the last.
+    fn start_dmaguard(&mut self) -> Result<(), SpawnError> {
+        let (table, reports) = self.guard_pages()?;
+        let init_ntfn = self.init_ntfn.ok_or(SpawnError::NoSuchProgram)?;
+        let memory = self.memory_of(Kind::Dmaguard);
+        let guard = self.create(
+            Kind::Dmaguard,
+            DMAGUARD,
+            "dmaguard",
+            &["dmaguard"],
+            PRIO_GUARD,
+            None,
+            (0, 0, 0),
+            memory,
+            |r, p| {
+                let owner = owner_of(p.index);
+                let ntfn = bind_notification(r, owner, p)?;
+                p.copy(abi::CAP_NOTIFICATION, ntfn)?;
+                let copy = r.alloc_copy(owner)?;
+                abs(copy)
+                    .copy(&abs(table), CapRights::read_only())
+                    .map_err(kernel)?;
+                vspace::map(r, owner, p.vspace, copy, abi::dmaguard::TABLE_AT, Rights::R)?;
+                map_copies(r, owner, p.vspace, &[reports], abi::dmaguard::REPORTS_AT)?;
+                let send = r.alloc_copy(owner)?;
+                abs(send)
+                    .mint(
+                        &abs(init_ntfn),
+                        CapRights::write_only(),
+                        abi::NOTIFY_BADGE | abi::dmaguard::NOTIFY_REPORT,
+                    )
+                    .map_err(kernel)?;
+                p.copy(abi::dmaguard::CAP_REPORT, send)
+            },
+        )?;
+        let ep = self.procs[guard].as_ref().unwrap().ep;
+        if let Some(old) = self.guard_call.take() {
+            let _ = res::delete(old);
+        }
+        let call = res::with(|r| -> Result<Slot, SpawnError> {
+            let call = r.alloc_copy(ROOT)?;
+            abs(call)
+                .mint(&abs(ep), CapRights::all(), ipc::badge(0, 1))
+                .map_err(kernel)?;
+            Ok(call)
+        })?;
+        self.guard_call = Some(call);
+        self.guard = Some(guard);
+        self.service_started(crate::services::Which::Dmaguard, guard);
+        Ok(())
+    }
+
+    fn guard_ended(&mut self) {
+        self.guard = None;
+    }
+
+    /// A free window, for a driver about to be built (`open_window`).
+    fn free_window(&self) -> Option<GuardSide> {
+        let g = self.guard?;
+        let gp = self.procs[g].as_ref()?;
+        let window = (0..abi::dmaguard::DRIVERS)
+            .find(|&w| guard_table().windows[w].client.load(Ordering::Acquire) == 0)?;
+        Some(GuardSide {
+            ep: gp.ep,
+            vspace: gp.vspace,
+            owner: owner_of(g),
+            window,
+        })
+    }
+
+    /// Process `index`'s window, for mapping more of it into `dmaguard`.
+    fn guard_side(&self, index: usize) -> Option<GuardSide> {
+        let window = self.procs[index].as_ref()?.window?;
+        let g = self.guard?;
+        let gp = self.procs[g].as_ref()?;
+        Some(GuardSide {
+            ep: gp.ep,
+            vspace: gp.vspace,
+            owner: owner_of(g),
+            window,
+        })
+    }
+
+    /// Window `w`'s driver ends. The table says so first (`dmaguard` refuses its requests from
+    /// then on), then `DROP` waits for any request of it `dmaguard` is still handling; its
+    /// frames, and their mappings in `dmaguard`, go with the driver afterwards.
+    fn drop_window(&mut self, w: usize) {
+        let t = &guard_table().windows[w];
+        t.client.store(0, Ordering::Release);
+        if let (Some(_), Some(call)) = (self.guard, self.guard_call) {
+            let (label, words) = Request {
+                op: Op::Control,
+                handle: abi::dmaguard::DROP,
+                offset: w as u64,
+                len: 0,
+            }
+            .encode();
+            cap::<sel4::cap_type::Endpoint>(call)
+                .call_with_mrs(sel4::MessageInfo::new(label, 0, 0, words.len()), words);
+        }
+        for b in 0..abi::dmaguard::BARS {
+            t.bar_pa[b].store(0, Ordering::Relaxed);
+            t.bar_len[b].store(0, Ordering::Relaxed);
+        }
+        t.config.store(0, Ordering::Relaxed);
+        t.data_len.store(0, Ordering::Relaxed);
+    }
+
+    /// `dmaguard` refused a driver's request (`NOTIFY_REPORT`): the driver ends, and starts
+    /// again as after a crash.
+    fn guard_reports(&mut self) {
+        const WHAT: [&str; 4] = [
+            "a buffer outside its zone",
+            "not one of its control objects",
+            "a kind not allowed",
+            "a field out of range",
+        ];
+        let rp = guard_reports();
+        loop {
+            let tail = rp.tail.load(Ordering::Relaxed);
+            if tail == rp.head.load(Ordering::Acquire) {
+                break;
+            }
+            let rec = &rp.records[tail as usize % abi::dmaguard::REPORTS];
+            let (w, what, value) = (
+                rec.window.load(Ordering::Relaxed) as usize,
+                rec.what.load(Ordering::Relaxed) as usize,
+                rec.value.load(Ordering::Relaxed),
+            );
+            rp.tail.store(tail.wrapping_add(1), Ordering::Release);
+            let Some(i) = (0..self.procs.len())
+                .find(|&i| self.procs[i].as_ref().is_some_and(|p| p.window == Some(w)))
+            else {
+                continue;
+            };
+            let p = self.procs[i].as_ref().unwrap();
+            log::warn!(
+                "dmaguard: pid {} ({}): DMA request refused ({}, {value:#x}); killed",
+                p.pid,
+                p.name(),
+                WHAT.get(what).copied().unwrap_or("?")
+            );
+            self.end(i, abi::init::KILLED);
+        }
+    }
+
     /// Starts `usb` (ADR-49): the console, a handle to `devices` (the PCI list,
     /// sleeps, its alarm), the controller itself (`MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`), and the
     /// `HidPage` at `abi::usb::PAGE_AT`.
@@ -1573,6 +1769,11 @@ impl Processes {
         let frames = self.nic_regions[i].clone();
         let memory = self.memory_of(Kind::Nic(i as u8));
         let mut console_frames = Vec::new();
+        let side = self.free_window();
+        let class = match card {
+            NicCard::Pci(_) => abi::dmaguard::VIRTIO_PCI,
+            NicCard::Mmio { .. } => abi::dmaguard::VIRTIO_MMIO,
+        };
         let nic = self.create(
             Kind::Nic(i as u8),
             NIC,
@@ -1589,13 +1790,37 @@ impl Processes {
                 let ntfn = bind_notification(r, owner, p)?;
                 p.copy(abi::CAP_NOTIFICATION, ntfn)?;
                 map_copies(r, owner, p.vspace, &frames, abi::nic::REGION)?;
-                if let NicCard::Mmio { page, irq, .. } = card {
+                // ADR-51: the card goes through dmaguard.
+                if let Some(g) = side {
+                    open_window(r, p, g, class)?;
+                }
+                if let NicCard::Mmio { pa, page, irq, .. } = card {
                     // Its registers, and its interrupt line (one per transport, not shared).
                     let regs = r.alloc_copy(owner)?;
                     abs(regs)
                         .copy(&abs(page), CapRights::all())
                         .map_err(kernel)?;
-                    vspace::map(r, owner, p.vspace, regs, abi::nic::MMIO, Rights::Device)?;
+                    let rights = if side.is_some() {
+                        Rights::DeviceRO
+                    } else {
+                        Rights::Device
+                    };
+                    vspace::map(r, owner, p.vspace, regs, abi::nic::MMIO, rights)?;
+                    if let Some(g) = side {
+                        use abi::dmaguard as d;
+                        guard_map(
+                            r,
+                            owner,
+                            g,
+                            page,
+                            d::W_BAR + d::BAR_MMIO * d::BAR_SPAN,
+                            Rights::Device,
+                        )?;
+                        let w = &guard_table().windows[g.window];
+                        // The transport's own address: its registers start there in the page.
+                        w.bar_pa[d::BAR_MMIO].store(pa, Ordering::Relaxed);
+                        w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
+                    }
                     let send = r.alloc_copy(owner)?;
                     abs(send)
                         .mint(
@@ -1615,6 +1840,7 @@ impl Processes {
             },
         )?;
         self.procs[nic].as_mut().unwrap().ui_frames = console_frames;
+        self.procs[nic].as_mut().unwrap().window = side.map(|g| g.window);
         self.nics[i] = Some(nic);
         let which = crate::services::Which::Nic(i as u8);
         if let Some(s) = self.services.iter_mut().find(|s| s.which == which) {
@@ -1740,6 +1966,7 @@ impl Processes {
             Kind::Nic(i) => Which::Nic(i),
             Kind::Blk => Which::Blk,
             Kind::Usb => Which::Usb,
+            Kind::Dmaguard => Which::Dmaguard,
             Kind::Program => return None,
         };
         let s = self.services.iter().find(|s| s.which == which)?;
@@ -1756,6 +1983,7 @@ impl Processes {
             Kind::Nic(i) => Which::Nic(i),
             Kind::Blk => Which::Blk,
             Kind::Usb => Which::Usb,
+            Kind::Dmaguard => Which::Dmaguard,
             Kind::Program => Which::Login,
         };
         self.services
@@ -1809,6 +2037,16 @@ impl Processes {
             Which::Devices => self.restart_service(which),
             // 1: it found no disk or card at start; svcmgr's backoff and limit then, not a loop.
             Which::Blk | Which::Nic(_) | Which::Usb if code != 1 => self.restart_service(which),
+            // Its drivers' windows went with it: they end, and start again with new ones.
+            Which::Dmaguard => {
+                self.restart_service(which);
+                let guarded: Vec<usize> = (0..self.procs.len())
+                    .filter(|&j| self.procs[j].as_ref().is_some_and(|p| p.window.is_some()))
+                    .collect();
+                for j in guarded {
+                    self.end(j, abi::init::KILLED);
+                }
+            }
             Which::Svcmgr => {
                 log::warn!("svcmgr ended with {code}; starting it again in 1 s");
                 // Its backoffs died with it: down again, for the next one to start them.
@@ -1848,6 +2086,7 @@ impl Processes {
             Which::Nic(i) => self.start_nic(i as usize),
             Which::Blk => self.start_blk(),
             Which::Usb => self.start_usb(),
+            Which::Dmaguard => self.start_dmaguard(),
             Which::Svcmgr => self.start_svcmgr(),
             Which::Net => {
                 // Its image is on the disk: fs sends it (NET_IMAGE), which starts it. Until then
@@ -2438,6 +2677,7 @@ impl Processes {
             net_frames: Vec::new(),
             usb_frames: Vec::new(),
             pci: Vec::new(),
+            window: None,
             ui_frames: Vec::new(),
             exec_frames: Vec::new(),
             exec_piece: None,
@@ -2581,6 +2821,9 @@ impl Processes {
         }
         // Deleting the TCB stops the thread; the VSpace takes its ASID back with it. Its session
         // frames go too, so servers stop seeing them.
+        if let Some(w) = p.window {
+            self.drop_window(w);
+        }
         res::with(|r| r.free_owner(owner_of(index))).expect("free process");
         // Its own pending WAITs: their reply objects (unbound when its TCB went).
         let (mine, rest): (Vec<Waiter>, Vec<Waiter>) =
@@ -2654,6 +2897,7 @@ impl Processes {
             Kind::Nic(i) => Some(Which::Nic(i)),
             Kind::Blk => Some(Which::Blk),
             Kind::Usb => Some(Which::Usb),
+            Kind::Dmaguard => Some(Which::Dmaguard),
         };
         match p.kind {
             Kind::Program => self.client_ended(index),
@@ -2669,6 +2913,7 @@ impl Processes {
             Kind::Blk => self.blk = None,
             // ui keeps the events already in the page; the next usb finds the devices again.
             Kind::Usb => self.usb = None,
+            Kind::Dmaguard => self.guard_ended(),
             Kind::Fs => self.fs = None,
         }
         if let Some(which) = which {
@@ -2808,6 +3053,9 @@ impl Processes {
             }
             if badge & abi::NOTIFY_TIMER != 0 {
                 self.timer_fired();
+            }
+            if badge & abi::dmaguard::NOTIFY_REPORT != 0 {
+                self.guard_reports();
             }
             return;
         }
@@ -3009,7 +3257,7 @@ impl Processes {
             abi::init::PASSIVE
                 if matches!(
                     p.kind,
-                    Kind::Ui | Kind::Fs | Kind::Net | Kind::Usb | Kind::Program
+                    Kind::Ui | Kind::Fs | Kind::Net | Kind::Usb | Kind::Dmaguard | Kind::Program
                 ) =>
             {
                 match self.make_passive(index) {
@@ -3377,6 +3625,14 @@ impl Processes {
     fn map_pci(&mut self, index: usize, arg: u64) -> Result<usize, SpawnError> {
         let (bdf, bar) = ((arg & 0xff) as usize, (arg >> 8) as usize);
         let page = *self.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
+        // ADR-51: a driver with a window maps its registers read-only; dmaguard
+        // maps them read-write in the window and writes for it.
+        let side = self.guard_side(index);
+        let rights = if side.is_some() {
+            Rights::DeviceRO
+        } else {
+            Rights::Device
+        };
         // Its driver: DMA allowed again (stopped when a previous driver ended); INTx comes
         // back on when it takes its line (`PCI_IRQ`).
         if !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
@@ -3385,7 +3641,7 @@ impl Processes {
         }
         if bar == abi::init::PCI_CONFIG_BAR as usize {
             // The function's configuration page, for drivers that find their registers through
-            // PCI capabilities (virtio). Drivers are trusted (they program DMA anyway).
+            // PCI capabilities (virtio).
             let p = self.procs[index].as_ref().unwrap();
             let (owner, vspace, va) = (owner_of(index), p.vspace, p.mmio_next);
             res::with(|r| -> Result<(), SpawnError> {
@@ -3393,7 +3649,18 @@ impl Processes {
                 abs(copy)
                     .copy(&abs(page), CapRights::all())
                     .map_err(kernel)?;
-                vspace::map(r, owner, cap(vspace), copy, va, Rights::Device)?;
+                vspace::map(r, owner, cap(vspace), copy, va, rights)?;
+                if let Some(g) = side.filter(|g| {
+                    guard_table().windows[g.window]
+                        .config
+                        .load(Ordering::Relaxed)
+                        == 0
+                }) {
+                    guard_map(r, owner, g, page, abi::dmaguard::W_CONFIG, Rights::Device)?;
+                    guard_table().windows[g.window]
+                        .config
+                        .store(1, Ordering::Release);
+                }
                 Ok(())
             })?;
             self.procs[index].as_mut().unwrap().mmio_next += PAGE;
@@ -3439,7 +3706,7 @@ impl Processes {
             };
             Ok((((hi as u64) << 32 | lo as u64) & !0xf, len))
         })?;
-        if paddr == 0 || len == 0 {
+        if paddr == 0 || len == 0 || side.is_some() && len > abi::dmaguard::BAR_SPAN as u64 {
             return Err(SpawnError::NoSuchProgram);
         }
         let p = self.procs[index].as_ref().unwrap();
@@ -3451,10 +3718,26 @@ impl Processes {
                     FrameObjectType::GRANULE.blueprint(),
                     paddr + off as u64,
                 )?;
-                vspace::map(r, owner, cap(vspace), frame, va + off, Rights::Device)?;
+                vspace::map(r, owner, cap(vspace), frame, va + off, rights)?;
+                if let Some(g) = side {
+                    use abi::dmaguard as d;
+                    guard_map(
+                        r,
+                        owner,
+                        g,
+                        frame,
+                        d::W_BAR + bar * d::BAR_SPAN + off,
+                        Rights::Device,
+                    )?;
+                }
             }
             Ok(())
         })?;
+        if let Some(g) = side {
+            let w = &guard_table().windows[g.window];
+            w.bar_pa[bar].store(paddr, Ordering::Relaxed);
+            w.bar_len[bar].store(len, Ordering::Release);
+        }
         self.procs[index].as_mut().unwrap().mmio_next += (len as usize).next_multiple_of(PAGE);
         Ok(va)
     }
@@ -3652,12 +3935,26 @@ impl Processes {
         let p = self.procs[index].as_ref().unwrap();
         let (owner, vspace) = (owner_of(index), p.vspace);
         let len = (len as usize).next_multiple_of(PAGE);
+        // ADR-51: a driver with a window: its data zone, mapped in dmaguard too.
+        let side = self.guard_side(index);
+        let note = |pa: u64, len: usize| {
+            if let Some(g) = side {
+                let w = &guard_table().windows[g.window];
+                w.data_pa.store(pa, Ordering::Relaxed);
+                w.data_len.store(len as u64, Ordering::Release);
+            }
+            pa
+        };
         if len > LARGE / 2 {
             return res::with(|r| {
                 let frame = r.alloc(owner, FrameObjectType::LargePage.blueprint())?;
                 vspace::map(r, owner, cap(vspace), frame, abi::DMA, Rights::RW)?;
+                if let Some(g) = side {
+                    guard_map(r, owner, g, frame, abi::dmaguard::W_DATA, Rights::RW)?;
+                }
                 r.paddr(frame).ok_or(SpawnError::NoSuchProgram)
-            });
+            })
+            .map(|pa| note(pa, LARGE));
         }
         let bits = len.next_power_of_two().trailing_zeros() as usize;
         res::with(|r| -> Result<u64, SpawnError> {
@@ -3682,9 +3979,20 @@ impl Processes {
                     abi::DMA + k * PAGE,
                     Rights::RW,
                 )?;
+                if let Some(g) = side {
+                    guard_map(
+                        r,
+                        owner,
+                        g,
+                        frame,
+                        abi::dmaguard::W_DATA + k * PAGE,
+                        Rights::RW,
+                    )?;
+                }
             }
             r.paddr(ut).ok_or(SpawnError::NoSuchProgram)
         })
+        .map(|pa| note(pa, len))
     }
 
     /// `FRAMEBUFFER`: one untyped piece retyped into large pages, so the framebuffer is
@@ -4491,6 +4799,93 @@ fn find_mmio_nics(
         }
     }
     Ok(cards)
+}
+
+/// ADR-51: `init`'s table of driver windows, which `dmaguard` reads.
+fn guard_table() -> &'static abi::dmaguard::Table {
+    // SAFETY: mapped in `guard_pages` before any window is used; all atomics.
+    unsafe { &*(INIT_GUARD_TABLE as *const abi::dmaguard::Table) }
+}
+
+fn guard_reports() -> &'static abi::dmaguard::Reports {
+    // SAFETY: as `guard_table`.
+    unsafe { &*(INIT_GUARD_REPORTS as *const abi::dmaguard::Reports) }
+}
+
+/// `dmaguard`'s side of a driver's window.
+#[derive(Clone, Copy)]
+struct GuardSide {
+    ep: Slot,
+    vspace: Slot,
+    owner: Owner,
+    window: usize,
+}
+
+/// Maps a copy of `src` (owned by the driver `owner`: it goes when the driver goes) at `at` in
+/// `dmaguard`'s window `g.window`; page tables are `dmaguard`'s.
+fn guard_map(
+    r: &mut Allocator<Sel4>,
+    owner: Owner,
+    g: GuardSide,
+    src: Slot,
+    at: usize,
+    rights: Rights,
+) -> Result<(), SpawnError> {
+    let copy = r.alloc_copy(owner)?;
+    abs(copy)
+        .copy(&abs(src), CapRights::all())
+        .map_err(kernel)?;
+    let va = abi::dmaguard::WINDOWS + g.window * abi::dmaguard::WINDOW + at;
+    vspace::map(r, g.owner, cap(g.vspace), copy, va, rights)?;
+    Ok(())
+}
+
+/// Opens window `g.window` for driver `p` while it is built: its `CAP_GUARD`, and its control
+/// zone (read-write in `dmaguard`, read-only in the driver at `CONTROL`).
+fn open_window(
+    r: &mut Allocator<Sel4>,
+    p: &Built,
+    g: GuardSide,
+    class: u64,
+) -> Result<(), SpawnError> {
+    use abi::dmaguard as d;
+    let owner = owner_of(p.index);
+    p.mint(d::CAP_GUARD, g.ep, ipc::badge(p.index as u64, 0))?;
+    let ut = r.alloc(
+        owner,
+        ObjectBlueprint::Untyped {
+            size_bits: d::CONTROL_SIZE.trailing_zeros() as usize,
+        },
+    )?;
+    for k in 0..d::CONTROL_SIZE / PAGE {
+        let frame = r.alloc_copy(owner)?;
+        cap::<sel4::cap_type::Untyped>(ut)
+            .untyped_retype(
+                &FrameObjectType::GRANULE.blueprint(),
+                &sel4::init_thread::slot::CNODE
+                    .cap()
+                    .absolute_cptr_for_self(),
+                frame as usize,
+                1,
+            )
+            .map_err(kernel)?;
+        vspace::map(r, owner, p.vspace, frame, d::CONTROL + k * PAGE, Rights::R)?;
+        guard_map(r, owner, g, frame, d::W_CONTROL + k * PAGE, Rights::RW)?;
+    }
+    let w = &guard_table().windows[g.window];
+    w.class.store(class, Ordering::Relaxed);
+    w.control_pa.store(
+        r.paddr(ut).ok_or(SpawnError::NoSuchProgram)?,
+        Ordering::Relaxed,
+    );
+    w.data_len.store(0, Ordering::Relaxed);
+    w.config.store(0, Ordering::Relaxed);
+    for b in 0..d::BARS {
+        w.bar_len[b].store(0, Ordering::Relaxed);
+    }
+    w.generation.fetch_add(1, Ordering::Relaxed);
+    w.client.store(p.index as u64 + 1, Ordering::Release);
+    Ok(())
 }
 
 fn map_copies(

@@ -2468,6 +2468,10 @@ dependencies = [
 name = "virtio-net"
 version = "0.2.0"
 dependencies = [
+ "abi",
+ "dmacheck",
+ "ipc",
+ "libos",
  "virtio-drivers",
  "zerocopy",
 ]

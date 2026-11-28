@@ -760,6 +760,8 @@ pub mod dmaguard {
     /// `init` only: driver window `offset` ends; `dmaguard` forgets it before `init` unmaps it.
     pub const DROP: u64 = 7;
 
+    /// `dmaguard`: its send cap to `init`'s notification, badged `NOTIFY_REPORT`.
+    pub const CAP_REPORT: usize = 15;
     /// `init`'s signal bit (its own notification): a new record in `Reports`.
     pub const NOTIFY_REPORT: u64 = 1 << 48;
 
@@ -774,7 +776,8 @@ pub mod dmaguard {
         pub data_pa: AtomicU64,
         pub data_len: AtomicU64,
         pub control_pa: AtomicU64,
-        /// Physical address and length of each mapped BAR slot (0: not mapped).
+        /// Physical address and length of each mapped BAR slot (0: not mapped). `BAR_MMIO`: the
+        /// page is mapped; `bar_pa` is the transport's address in it.
         pub bar_pa: [AtomicU64; BARS],
         pub bar_len: [AtomicU64; BARS],
         /// The PCI configuration page is mapped at `W_CONFIG`.

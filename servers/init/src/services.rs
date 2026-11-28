@@ -23,6 +23,8 @@ pub enum Which {
     Blk,
     /// ADR-49: the USB host.
     Usb,
+    /// ADR-51: the DMA guard.
+    Dmaguard,
 }
 
 /// The caps `init`'s code gives each service; the configuration must say the same.
@@ -51,6 +53,8 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             // a virtio-rng, when the machine has one.
             "pci-device",
             "dma",
+            // ADR-51: which goes through dmaguard.
+            "dmaguard",
         ],
         // ADR-48: the disk through `blk`, in the region they share.
         Which::Fs => &["console", "devices", "fs-page", "disk"],
@@ -73,7 +77,11 @@ fn caps_of(which: Which) -> &'static [&'static str] {
             "nic-region",
             // a virtio-mmio card's registers and interrupt instead of PCI's.
             "virtio-mmio",
+            // ADR-51: the card goes through dmaguard.
+            "dmaguard",
         ],
+        // ADR-51: init's window table (read-only), its reports page, a signal to init.
+        Which::Dmaguard => &["guard-table", "guard-reports", "init-signal"],
         Which::Login | Which::Svcmgr => &["console", "devices", "fs", "net", "set-user"],
     }
 }
@@ -103,6 +111,7 @@ pub struct Service {
 pub fn table() -> Vec<Service> {
     let mut list: Vec<Service> = [
         ("ui", Which::Ui),
+        ("dmaguard", Which::Dmaguard),
         ("devices", Which::Devices),
         ("blk", Which::Blk),
         ("usb", Which::Usb),
