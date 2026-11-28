@@ -46,7 +46,7 @@ cpu = 3000/10000     # at most 3 ms of CPU every 10 ms (µs); earlier
 
 Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory or CPU change applies when the service next starts.
 
-`cpu` (`ui`, `devices`, `fs`, `net`, `nic`) caps a service's CPU time: at most `budget` µs every `period` µs (500 µs ≤ budget ≤ period ≤ 1 s), even when the CPU is otherwise idle, so a service that loops cannot take the CPU from the services below it. Without it (the default), a service has no limit, as before.
+`cpu` (`ui`, `devices`, `fs`, `net`, `nic`) caps a service's CPU time: at most `budget` µs every `period` µs (500 µs ≤ budget ≤ period ≤ 1 s), even when the CPU is otherwise idle, so a service that loops cannot take the CPU from the services below it. Without it (the default), a service has no limit, as before. Since ADR-50 `ui`, `fs`, `net` and `usb` are passive: a request runs on its caller's time (counted in the caller's budget), so their `cpu` caps only the work their interrupts, doorbells and timers wake them for.
 
 ## Daemons
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## passive servers (MCS's fastpath back)
+
+- `ui`, `fs`, `net`, `usb` and programs that serve are passive (ADR-50): a server calls `init::PASSIVE` (`server::run_passive`) and its requests run on their callers' scheduling contexts; its own runs only its interrupts, doorbells and timers. Requests take MCS's fastpath again: one IPC round trip (`read_0_ns`) 336 → 242 ns, a ping to the gateway 138 → 48 µs. `devices` stays active.
+- A call that must wait is answered `ipc::Status::Pending`; the server signals the client's ready notification and `libos::Handle::call` asks again. Programs see no change. Pipes, USB transfers, `net`'s waits and `ui`'s reads and events work this way.
+- A client killed in the middle of a passive server's request leaves no server stopped: `init` binds the server's own scheduling context back before freeing the client (process self-test `rescue`).
+- With passive servers, a service's `cpu` cap limits only the work its interrupts, doorbells and timers wake (`docs/user-guide/services.md`).
+- `init_ram_bytes`' budget is 3 MiB. The release OVA's screen references are made again (English UI, the line thanking the seL4 developers). `sftp_big` crashes `nic` in the middle of a 48 MiB download.
+
 ## the USB host as its own process, and USB pipes
 
 - `usb` (ADR-49) is the xHCI driver and the HID keyboards and pointers, a built-in service started after `blk`, on desktop and headless builds. `ui` reads keys and pointer events from a page `usb` fills (`abi::HidPage`, `docs/ipc/usb.md`), each event with the time of its interrupt; `ui` loses the caps `xhci`, `usb-irq` and `dma`. Key repeat moved with the keyboard.

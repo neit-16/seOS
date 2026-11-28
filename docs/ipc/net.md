@@ -45,7 +45,7 @@ Addresses are `abi::SockAddr`s in the session region: `family` 4 or 6, `port`, `
 
 Reusing a port that was just closed is always allowed (`SO_REUSEADDR` is always on). A TCP socket is readable when data arrived or the peer closed its side, writable when its send buffer has room; a listening socket is readable when a connection is ready to `ACCEPT`; a UDP socket when a datagram waits.
 
-Calls that wait use deferred replies (`crates/server`): at most 32 at a time for all clients (`WouldBlock` beyond). Calls made before the address is known (DHCP still running) wait for it within their timeout.
+Calls that wait (ADR-50) are answered `Pending`: the call becomes the client's one waiting call, `net` works on it, signals the client's ready notification when it is done, and gives the result to the same request asked again (`libos` does this; programs see a call that waits). Another request from the client gives the waiting one up. Calls made before the address is known (DHCP still running) wait for it within their timeout.
 
 Errors: `BadHandle`, `NotPermitted` (low port, or the firewall's `out` rules:), `Exists`, `NoMemory` (no socket or TCP buffer left), `TooLarge`, `TimedOut`, `Refused`, `Closed`, `NotFound` (no network card, unknown host).
 

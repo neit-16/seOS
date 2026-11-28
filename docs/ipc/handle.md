@@ -22,7 +22,7 @@ A request is the IPC label plus three words, so it always fits the four fast mes
 | 5 | `close` | 0 | 0 | 0 | — |
 | 6 | `open` | resource selector | offset | length | the new handle |
 
-A reply is a status in the label plus one value. Status codes: `0 Ok`, `1 BadRequest`, `2 BadHandle`, `3 NotPermitted`, `4 NotFound`, `5 WouldBlock`, `6 Closed`, `7 TooLarge`, `8 NoMemory`, and for files `9 Exists`, `10 NotDir`, `11 IsDir`, `12 NotEmpty`, `13 NoSpace`. An unknown label or out-of-range offset gets an error reply; servers never panic on input.
+A reply is a status in the label plus one value. Status codes: `0 Ok`, `1 BadRequest`, `2 BadHandle`, `3 NotPermitted`, `4 NotFound`, `5 WouldBlock`, `6 Closed`, `7 TooLarge`, `8 NoMemory`, for files `9 Exists`, `10 NotDir`, `11 IsDir`, `12 NotEmpty`, `13 NoSpace`, for the network `14 TimedOut`, `15 Refused`, then `16 Loop` (ADR-41), `17 Stalled` (a USB endpoint) and `18 Pending` (ADR-50: not yet; the server signals the caller's ready notification when it may ask the same request again; `libos::Handle::call` waits and asks again, so programs never see it). An unknown label or out-of-range offset gets an error reply; servers never panic on input.
 
 A request may be answered later (a console read waits for a line, `sleep` for time): the server saves the caller's reply cap and the caller simply stays blocked in `seL4_Call`.
 
