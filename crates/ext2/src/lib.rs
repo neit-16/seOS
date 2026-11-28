@@ -1,10 +1,13 @@
 //! ext2, read and write, over any block cache
 //! (`Blocks`). Written for 4 KiB blocks (what `mke2fs -b 4096` makes); the host tests run it
 //! against `mke2fs` images and check them with `e2fsck`. No htree directories (`dir_index`),
-//! no extended attributes, no journal: plain revision-1 ext2.
+//! no extended attributes. ADR-52: an ext3 journal if the file system has one
+//! (`journal`): metadata goes through it, file data before it; the caller writes (`Plan`).
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+
+pub mod journal;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,8 +41,13 @@ pub enum Error {
 pub trait Blocks {
     /// Block `n`, read if not cached; valid until the next call.
     fn get(&mut self, n: u64) -> Result<&mut [u8], Error>;
-    /// Block `n` (the last one returned by `get`) was modified.
+    /// Block `n` (the last one returned by `get`) was modified: metadata (journaled).
     fn dirty(&mut self, n: u64);
+    /// Block `n` was modified: file data, written before the metadata that points at it and
+    /// never journaled (ordered mode). Also replayed blocks (already committed).
+    fn dirty_data(&mut self, n: u64) {
+        self.dirty(n);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,18 +197,48 @@ pub struct Ext2<B: Blocks> {
     groups: Vec<Group>,
     /// Superblock or group descriptors changed; written back by `sync`.
     meta_dirty: bool,
+    /// the journal, if the file system has one.
+    journal: Option<journal::Journal>,
 }
 
 impl<B: Blocks> Ext2<B> {
-    /// Reads the superblock and group descriptors.
-    pub fn mount(mut blocks: B) -> Result<Ext2<B>, Error> {
+    /// Reads the superblock and group descriptors; with a journal, replays it first.
+    pub fn mount(blocks: B) -> Result<Ext2<B>, Error> {
+        let (mut fs, journal_inode) = Self::load(blocks)?;
+        let Some(ino) = journal_inode else {
+            return Ok(fs);
+        };
+        if fs.open_journal(ino)? {
+            // The superblock and group descriptors may be among the blocks replayed.
+            let journal = fs.journal.take();
+            let Ext2 { blocks, .. } = fs;
+            fs = Self::load(blocks)?.0;
+            fs.journal = journal;
+        }
+        // Using the journal, as Linux marks it while mounted (`needs_recovery`).
+        let sb = fs.blocks.get(0)?;
+        let incompat = u32_at(&sb[1024..], 96);
+        if incompat & 0x0004 == 0 {
+            put32(sb, 1024 + 96, incompat | 0x0004);
+            fs.blocks.dirty(0);
+        }
+        Ok(fs)
+    }
+
+    /// The superblock and group descriptors, and the journal's inode if there is one.
+    fn load(mut blocks: B) -> Result<(Ext2<B>, Option<u32>), Error> {
         let sb = blocks.get(0)?;
         let sb = &sb[1024..2048];
         if u16_at(sb, 56) != SUPERBLOCK_MAGIC || u32_at(sb, 24) != 2 {
             return Err(Error::Corrupt); // not ext2, or not 4 KiB blocks
         }
-        if u32_at(sb, 96) & !0x0002 != 0 {
-            return Err(Error::Corrupt); // incompatible features other than `filetype`
+        // Incompatible features other than `filetype` and (with a journal) `needs_recovery`.
+        if u32_at(sb, 96) & !(0x0002 | 0x0004) != 0 {
+            return Err(Error::Corrupt);
+        }
+        let journal_inode = (u32_at(sb, 92) & 0x0004 != 0).then(|| u32_at(sb, 224));
+        if journal_inode.is_none() && u32_at(sb, 96) & 0x0004 != 0 {
+            return Err(Error::Corrupt);
         }
         let mut fs = Ext2 {
             inodes_count: u32_at(sb, 0),
@@ -216,6 +254,7 @@ impl<B: Blocks> Ext2<B> {
             },
             groups: Vec::new(),
             meta_dirty: false,
+            journal: None,
             blocks,
         };
         if fs.blocks_per_group == 0 || fs.inodes_per_group == 0 || fs.inode_size < 128 {
@@ -235,7 +274,48 @@ impl<B: Blocks> Ext2<B> {
                 block_hint: 0,
             });
         }
-        Ok(fs)
+        Ok((fs, journal_inode))
+    }
+
+    /// ADR-52: finds the journal (inode `ino`'s blocks) and replays what it holds
+    /// (written home as data: already committed). Whether anything was replayed.
+    fn open_journal(&mut self, ino: u32) -> Result<bool, Error> {
+        let mut inode = self.read_inode(ino)?;
+        let n = inode.size.div_ceil(BLOCK as u64);
+        let mut map = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            match self.bmap(ino, &mut inode, i, false)? {
+                0 => return Err(Error::Corrupt),
+                b => map.push(b as u64),
+            }
+        }
+        let sb = self
+            .blocks
+            .get(*map.first().ok_or(Error::Corrupt)?)?
+            .to_vec();
+        let mut journal = journal::Journal::open(map, &sb)?;
+        let (pending, sequence) = {
+            let blocks = &mut self.blocks;
+            journal.pending(&mut |n| blocks.get(n).map(|b| b.to_vec()))?
+        };
+        for (home, data) in &pending {
+            if *home >= self.blocks_count as u64 {
+                return Err(Error::Corrupt);
+            }
+            self.blocks.get(*home)?.copy_from_slice(data);
+            self.blocks.dirty_data(*home);
+        }
+        // The journal keeps the transaction until the next one replaces it, after these homes
+        // are written (the caller's next flush writes data first): a crash meanwhile replays
+        // it again. Its next sequence follows the last replayed.
+        journal.sequence = sequence;
+        self.journal = Some(journal);
+        Ok(!pending.is_empty())
+    }
+
+    /// the journal, if the file system has one.
+    pub fn journal_mut(&mut self) -> Option<&mut journal::Journal> {
+        self.journal.as_mut()
     }
 
     pub fn blocks_mut(&mut self) -> &mut B {
@@ -618,7 +698,7 @@ impl<B: Blocks> Ext2<B> {
                 let block = self.bmap(ino, &mut inode, at / BLOCK as u64, true)?;
                 let b = self.blocks.get(block as u64)?;
                 b[in_block..in_block + n].copy_from_slice(&data[done..done + n]);
-                self.blocks.dirty(block as u64);
+                self.blocks.dirty_data(block as u64);
                 done += n;
             }
             Ok(())
@@ -665,7 +745,7 @@ impl<B: Blocks> Ext2<B> {
                 let block = self.bmap(ino, &mut inode, size / BLOCK as u64, false)?;
                 if block != 0 {
                     self.blocks.get(block as u64)?[tail..].fill(0);
-                    self.blocks.dirty(block as u64);
+                    self.blocks.dirty_data(block as u64);
                 }
             }
         }

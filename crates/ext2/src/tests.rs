@@ -111,7 +111,7 @@ fn files_dirs_and_fsck() {
         fs.create(docs, &format!("file-{i:03}.txt"), ME, now)
             .unwrap();
     }
-    assert_eq!(fs.lookup(docs, "file-299.txt").is_ok(), true);
+    assert!(fs.lookup(docs, "file-299.txt").is_ok());
     for i in (0..300).step_by(2) {
         fs.unlink(docs, &format!("file-{i:03}.txt"), now).unwrap();
     }
@@ -501,4 +501,267 @@ fn allocator_wraps_and_reuses() {
     fs.sync().unwrap();
     let image = fs.blocks_mut().0.clone();
     fsck(&tmp, &image);
+}
+
+// ---- ADR-52: the journal, crash at every phase of a flush ----
+
+fn fresh_ext3(dir: &std::path::Path, mib: u32) -> Vec<u8> {
+    let img = dir.join("fs3.img");
+    let out = tool("mke2fs")
+        .args([
+            "-q",
+            "-t",
+            "ext3",
+            "-b",
+            "4096",
+            "-O",
+            "^dir_index",
+            "-J",
+            "size=4",
+            "-F",
+        ])
+        .arg(&img)
+        .arg(format!("{mib}M"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(img).unwrap()
+}
+
+/// A write-back cache over a disk image, as `fs`'s: dirty blocks kept with their kind (the
+/// last marking wins).
+struct Mem {
+    disk: Vec<u8>,
+    cache: std::collections::BTreeMap<u64, Vec<u8>>,
+    dirty: std::collections::BTreeMap<u64, bool>,
+}
+
+impl Mem {
+    fn new(disk: Vec<u8>) -> Mem {
+        Mem {
+            disk,
+            cache: Default::default(),
+            dirty: Default::default(),
+        }
+    }
+}
+
+impl Blocks for Mem {
+    fn get(&mut self, n: u64) -> Result<&mut [u8], Error> {
+        let at = n as usize * BLOCK;
+        if at + BLOCK > self.disk.len() {
+            return Err(Error::Io);
+        }
+        let disk = &self.disk;
+        Ok(self
+            .cache
+            .entry(n)
+            .or_insert_with(|| disk[at..at + BLOCK].to_vec()))
+    }
+    fn dirty(&mut self, n: u64) {
+        self.dirty.insert(n, true);
+    }
+    fn dirty_data(&mut self, n: u64) {
+        self.dirty.insert(n, false);
+    }
+}
+
+/// The disk writes of one flush, in phases (a disk may finish a phase's in any order; the
+/// next phase starts once they are all done): data; descriptors, copies and the live journal
+/// superblock; the commit; the metadata home; the empty journal superblock.
+fn flush_phases(fs: &mut Ext2<Mem>) -> Vec<Vec<(u64, Vec<u8>)>> {
+    fs.sync().unwrap();
+    let m = fs.blocks_mut();
+    let data: Vec<(u64, Vec<u8>)> = m
+        .dirty
+        .iter()
+        .filter(|(_, meta)| !**meta)
+        .map(|(n, _)| (*n, m.cache[n].clone()))
+        .collect();
+    let meta: Vec<(u64, Vec<u8>)> = m
+        .dirty
+        .iter()
+        .filter(|(_, meta)| **meta)
+        .map(|(n, _)| (*n, m.cache[n].clone()))
+        .collect();
+    m.dirty.clear();
+    let homes: Vec<u64> = meta.iter().map(|b| b.0).collect();
+    let words: Vec<u32> = meta
+        .iter()
+        .map(|b| u32::from_be_bytes(b.1[..4].try_into().unwrap()))
+        .collect();
+    let j = fs.journal_mut().unwrap();
+    if homes.is_empty() {
+        return vec![data];
+    }
+    assert!(j.fits(homes.len()));
+    let plan = j.plan(&homes, &mut |i| words[i]);
+    let mut log: Vec<(u64, Vec<u8>)> = plan.descriptors.clone();
+    for (k, &at) in plan.copies.iter().enumerate() {
+        let mut copy = meta[k].1.clone();
+        if plan.escape[k] {
+            copy[..4].fill(0);
+        }
+        log.push((at, copy));
+    }
+    log.push(plan.live.clone());
+    vec![data, log, vec![plan.commit], meta, vec![plan.empty]]
+}
+
+fn apply(disk: &mut [u8], writes: &[(u64, Vec<u8>)]) {
+    for (n, b) in writes {
+        let at = *n as usize * BLOCK;
+        disk[at..at + BLOCK].copy_from_slice(b);
+    }
+}
+
+/// Some of a phase's writes, by `seed` (0: none, 1: all, else a pseudo-random subset).
+fn some(writes: &[(u64, Vec<u8>)], seed: u64) -> Vec<(u64, Vec<u8>)> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    writes
+        .iter()
+        .filter(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed == 1 || (seed > 1 && x & 1 == 1)
+        })
+        .cloned()
+        .collect()
+}
+
+fn fsck_fix(dir: &std::path::Path, image: &[u8]) -> Vec<u8> {
+    let img = dir.join("fix.img");
+    std::fs::write(&img, image).unwrap();
+    let out = tool("e2fsck").arg("-fy").arg(&img).output().unwrap();
+    // 0: clean; 1: corrected (the journal replayed counts as a correction): no other errors
+    // reported (checked by -fn after).
+    assert!(
+        out.status.code().is_some_and(|c| c <= 1),
+        "e2fsck -fy:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    std::fs::read(img).unwrap()
+}
+
+#[test]
+fn journal_survives_a_crash_at_every_phase() {
+    if !e2fsprogs_available() {
+        eprintln!("skipped: e2fsprogs not installed");
+        return;
+    }
+    let tmp = tempdir();
+    let now = 1_700_000_000;
+    let mut fs = Ext2::mount(Mem::new(fresh_ext3(&tmp, 32))).unwrap();
+    // Flush 1, whole: what was "fsync"ed.
+    let docs = fs.mkdir(ROOT, "docs", DIR, now).unwrap();
+    let kept = fs.create(docs, "kept.txt", ME, now).unwrap();
+    let kept_data = pattern(100_000, 7);
+    fs.write(kept, 0, &kept_data, now).unwrap();
+    let phases = flush_phases(&mut fs);
+    assert_eq!(phases.len(), 5, "metadata changed: a transaction");
+    let mut disk = fs.blocks_mut().disk.clone();
+    for p in &phases {
+        apply(&mut disk, p);
+    }
+    fsck(&tmp, &disk);
+    // Flush 2 crashes. Its operations touch many metadata blocks: new files, a directory
+    // growing, a removal, a truncation, a rename.
+    let mut fs = Ext2::mount(Mem::new(disk.clone())).unwrap();
+    let docs = fs.resolve("/docs").unwrap();
+    for i in 0..120 {
+        let f = fs.create(docs, &format!("n{i:03}"), ME, now).unwrap();
+        fs.write(f, 0, &pattern(5000, i as u8), now).unwrap();
+    }
+    let big = fs.create(ROOT, "big.bin", ME, now).unwrap();
+    fs.write(big, 0, &pattern(300_000, 9), now).unwrap();
+    fs.truncate(big, 70_000, now).unwrap();
+    fs.unlink(docs, "n005", now).unwrap();
+    fs.rename(docs, "n006", ROOT, "moved", now).unwrap();
+    let base = fs.blocks_mut().disk.clone();
+    let phases = flush_phases(&mut fs);
+    let mut tried = 0;
+    for crash in 0..phases.len() {
+        for seed in [0, 1, 2, 3, 5] {
+            let mut d = base.clone();
+            for p in &phases[..crash] {
+                apply(&mut d, p);
+            }
+            apply(&mut d, &some(&phases[crash], seed));
+            // seOS: mount (replays), then a flush writes the replayed homes.
+            let mut again = Ext2::mount(Mem::new(d.clone())).unwrap();
+            let f = again.resolve("/docs/kept.txt").unwrap();
+            let mut back = vec![0u8; kept_data.len()];
+            assert_eq!(again.read(f, 0, &mut back).unwrap(), kept_data.len());
+            assert!(
+                back == kept_data,
+                "crash {crash}/{seed}: an fsync'd file changed"
+            );
+            let mut after = again.blocks_mut().disk.clone();
+            for p in flush_phases(&mut again) {
+                apply(&mut after, &p);
+            }
+            fsck(&tmp, &after);
+            // The host: e2fsck replays the journal itself.
+            let fixed = fsck_fix(&tmp, &d);
+            fsck(&tmp, &fixed);
+            tried += 1;
+        }
+    }
+    assert!(tried >= 20);
+}
+
+#[test]
+fn journal_escapes_its_magic() {
+    let map: Vec<u64> = (100..164).collect();
+    let mut sb = vec![0u8; BLOCK];
+    sb[..4].copy_from_slice(&journal::MAGIC.to_be_bytes());
+    sb[4..8].copy_from_slice(&4u32.to_be_bytes());
+    sb[12..16].copy_from_slice(&(BLOCK as u32).to_be_bytes());
+    sb[16..20].copy_from_slice(&64u32.to_be_bytes());
+    sb[20..24].copy_from_slice(&1u32.to_be_bytes());
+    sb[24..28].copy_from_slice(&7u32.to_be_bytes());
+    let mut j = journal::Journal::open(map, &sb).unwrap();
+    let homes = [10u64, 11, 12];
+    let mut contents: Vec<Vec<u8>> = (0..3).map(|i| vec![i as u8 + 1; BLOCK]).collect();
+    contents[1][..4].copy_from_slice(&journal::MAGIC.to_be_bytes());
+    let words: Vec<u32> = contents
+        .iter()
+        .map(|c| u32::from_be_bytes(c[..4].try_into().unwrap()))
+        .collect();
+    let plan = j.plan(&homes, &mut |i| words[i]);
+    assert_eq!(plan.escape, vec![false, true, false]);
+    // The disk after the commit, before the homes: replay gives the contents back, unescaped.
+    let mut disk: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    for (at, b) in &plan.descriptors {
+        disk.insert(*at, b.clone());
+    }
+    for (k, at) in plan.copies.iter().enumerate() {
+        let mut c = contents[k].clone();
+        if plan.escape[k] {
+            c[..4].fill(0);
+        }
+        disk.insert(*at, c);
+    }
+    disk.insert(plan.commit.0, plan.commit.1.clone());
+    let live = journal::Journal::open((100..164).collect(), &plan.live.1).unwrap();
+    let (pending, next) = live
+        .pending(&mut |n| Ok(disk.get(&n).cloned().unwrap_or(vec![0; BLOCK])))
+        .unwrap();
+    assert_eq!(next, 8);
+    assert_eq!(pending.len(), 3);
+    for (k, (home, data)) in pending.iter().enumerate() {
+        assert_eq!(*home, homes[k]);
+        assert!(*data == contents[k]);
+    }
+    // Without the commit: nothing.
+    disk.remove(&plan.commit.0);
+    let (pending, _) = live
+        .pending(&mut |n| Ok(disk.get(&n).cloned().unwrap_or(vec![0; BLOCK])))
+        .unwrap();
+    assert!(pending.is_empty());
 }
