@@ -4964,7 +4964,10 @@ fn test(verbose: bool) -> Result {
         ));
     }
     println!("power cut test: PASS (a file saved 2 s before is on the disk)");
-    power_cut_during_writes(&loader)?;
+    power_cut_during_writes(
+        &|name, steps| boot(name, &loader, steps).map(drop),
+        &|path| host_check(&qemu_disk(), path),
+    )?;
 
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
@@ -6626,8 +6629,12 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
 /// ADR-52: the power cut in the middle of writes, three times on the same disk at
 /// different moments of `fsload`'s churn. After each: the host replays the journal and
 /// `e2fsck` is clean, and a file `sync`ed before the cut reads back whole. Each next boot
-/// mounts what the last cut left (seOS's own replay).
-fn power_cut_during_writes(loader: &Path) -> Result {
+/// mounts what the last cut left (seOS's own replay). `session(name, steps)` boots the disk
+/// and cuts the power when the steps end; `check(path)` is `host_check` on that disk.
+fn power_cut_during_writes(
+    session: &dyn Fn(&str, &[Step]) -> Result,
+    check: &dyn Fn(&str) -> Result<String>,
+) -> Result {
     for (k, ms) in [700u64, 1900, 3100].into_iter().enumerate() {
         let save: &'static str = Box::leak(
             format!("echo kept-{k} > /root/kept.txt; sync; echo synced-{k}\r").into_boxed_str(),
@@ -6637,9 +6644,8 @@ fn power_cut_during_writes(loader: &Path) -> Result {
             thread::sleep(Duration::from_millis(ms));
             Ok(())
         }));
-        boot(
+        session(
             &format!("power-cut-writes-{k}"),
-            loader,
             &[
                 Step::Expect("login: "),
                 Step::Send("root\r"),
@@ -6651,11 +6657,11 @@ fn power_cut_during_writes(loader: &Path) -> Result {
                 Step::Expect("> "),
                 Step::Send("fsload 60\r"),
                 Step::Expect("fsload: running"),
-                // The session ends by killing QEMU: the power goes in the middle of the churn.
+                // The session ends by cutting the VM's power in the middle of the churn.
                 Step::Do(wait),
             ],
         )?;
-        let kept = host_check(&qemu_disk(), "/root/kept.txt")?;
+        let kept = check("/root/kept.txt")?;
         if kept != format!("kept-{k}\n") {
             return Err(format!(
                 "power cut {k} ({ms} ms into the writes): /root/kept.txt holds {kept:?}"
@@ -7236,20 +7242,7 @@ fn vbox_test() -> Result {
     }
     println!("vbox test: PASS ({:.1}s)", start.elapsed().as_secs_f64());
     // The VM's disk, converted back to raw, holds the demo's file and passes the host's fsck.
-    let raw = root().join("target/vbox/disk-after.img");
-    let _ = fs::remove_file(&raw);
-    let vdi = root().join("target/vbox/disk.vdi");
-    vbox(&[
-        "clonemedium",
-        "disk",
-        &vdi.display().to_string(),
-        &raw.display().to_string(),
-        "--format",
-        "RAW",
-    ])?;
-    let note = host_check(&raw, "/docs/note.txt");
-    vbox_quiet(&["closemedium", "disk", &raw.display().to_string()]);
-    let note = note?;
+    let note = vbox_host_check("/docs/note.txt")?;
     if note != "xin chao\n" {
         return Err(format!("/docs/note.txt on the VM's disk holds {note:?}"));
     }
@@ -7257,7 +7250,26 @@ fn vbox_test() -> Result {
     let press = || vbox(&["controlvm", VM, "acpipowerbutton"]);
     vbox_session("vbox-power-button", None, &power_button_steps(&press))?;
     println!("power button test: PASS");
+    // `vbox_session` ends with `controlvm poweroff`, a power cut.
+    power_cut_during_writes(
+        &|name, steps| vbox_session(&format!("vbox-{name}"), None, steps).map(drop),
+        &vbox_host_check,
+    )?;
     Ok(())
+}
+
+/// `host_check` on the VM's disk, converted to raw.
+fn vbox_host_check(path: &str) -> Result<String> {
+    let raw = root().join("target/vbox/disk-after.img");
+    let _ = fs::remove_file(&raw);
+    let (raw_s, vdi) = (
+        raw.display().to_string(),
+        root().join("target/vbox/disk.vdi").display().to_string(),
+    );
+    vbox(&["clonemedium", "disk", &vdi, &raw_s, "--format", "RAW"])?;
+    let got = host_check(&raw, path);
+    vbox_quiet(&["closemedium", "disk", &raw_s]);
+    got
 }
 
 /// the first release script (`docs/demo/mvp-script.md`) on a VM imported from `ova`, as a user
