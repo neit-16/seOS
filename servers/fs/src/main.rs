@@ -1104,6 +1104,9 @@ impl Fs {
         let timer = core::mem::take(&mut cache.timer_pending);
         let other = core::mem::take(&mut cache.other_signals);
         let dirty = cache.dirty_count != 0;
+        // ADR-52: a transaction commits here, between requests, before the cache
+        // has to make room by writing metadata in the middle of one.
+        let crowded = cache.meta_dirty() > cache.slots() / 4;
         if other & abi::NOTIFY_CLIENTS != 0 {
             self.close_ended();
         }
@@ -1113,7 +1116,7 @@ impl Fs {
         if other & abi::NOTIFY_LOG != 0 {
             self.drain_log();
         }
-        if timer && self.alarm_set {
+        if (timer && self.alarm_set) || crowded {
             if let Err(e) = self.sync() {
                 eprintln!("fs: write back failed: {e:?}");
             }

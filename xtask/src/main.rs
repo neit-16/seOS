@@ -321,6 +321,7 @@ fn main() {
         ),
         Some("release") => make_release(),
         Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
+        Some("chaos") => chaos(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
         Some("fuzz-ssh") => fuzz_ssh(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("fuzz") => fuzz_one(
             args.get(1).map_or("ui", String::as_str),
@@ -2616,6 +2617,16 @@ fn firewall_steps() -> Vec<Step<'static>> {
         Step::Send("kill httpd\r"),
         Step::Expect("svcmgr: httpd ended (killed)"),
         Step::Expect("svcmgr: started httpd"),
+        // a svcmgr that died between a daemon's start and saving its pid (here: its
+        // state file gone): the next one adopts its children by program, and starts no second.
+        Step::Send("sleep 1; rm /tmp/svcmgr.state; kill svcmgr\r"),
+        Step::Expect("svcmgr ended"),
+        Step::Expect("svcmgr: took over httpd"),
+        Step::Expect("not saved)"),
+        // One httpd: the line count right after the echoed command.
+        Step::Send("ps | grep httpd | wc -l\r"),
+        Step::Expect("wc -l\r\n1\r\n"),
+        Step::Expect("> "),
         // one restart's backoff does not hold another's. httpd's second crash
         // waits 100 ms; sshd's first starts it again at once, so before httpd.
         Step::Send("kill httpd; kill sshd\r"),
@@ -7897,6 +7908,48 @@ fn vbox_idle_cpu() -> Result {
 /// it soak on the VirtualBox dev VM (release build): `minutes` of random work by
 /// `soak` on the serial shell, while a Terminal on the desktop gets random pointer moves, clicks
 /// and typing (never on the taskbar, so nothing logs out or powers off).
+/// `hours` of `soak` on a QEMU test build (root may end a service there)
+/// with a random service, driver or WebAssembly module killed every 5 minutes (`soak … chaos`).
+/// Passes on `SOAK: PASS`: no data error, every service back each time, memory given back.
+fn chaos(hours: u64) -> Result {
+    host_server()?;
+    let loader = build(Platform::Qemu, false, true)?;
+    let secs = hours * 3600;
+    SESSION_SECS.store(secs + 900, Ordering::Relaxed);
+    let cmd: &'static str = Box::leak(format!("soak {secs} 38 chaos\r").into_boxed_str());
+    let out = boot(
+        "chaos",
+        &loader,
+        &[
+            Step::Expect("login: "),
+            Step::Send("root\r"),
+            Step::Expect("Password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("/root> "),
+            Step::Send(cmd),
+            Step::Expect("SOAK: "),
+            Step::Expect("> "),
+        ],
+    )?;
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    // The crashes, and soak's summary at the end.
+    let lines: Vec<&str> = out.lines().filter(|l| l.contains("chaos:")).collect();
+    for line in &lines {
+        println!("{}", line.trim_end());
+    }
+    for line in out
+        .lines()
+        .filter(|l| l.contains("soak: ") && !l.contains(" min, "))
+    {
+        println!("{}", line.trim_end());
+    }
+    if !out.contains("SOAK: PASS") {
+        return Err("chaos: SOAK: FAIL (see the log)".into());
+    }
+    println!("CHAOS {hours} h: PASS");
+    Ok(())
+}
+
 fn soak(minutes: u64) -> Result {
     host_server()?;
     // The release disk on the dev VM; `vbox_session` starts it again with the console attached.

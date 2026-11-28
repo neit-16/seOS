@@ -186,6 +186,28 @@ impl TcpStream {
         Ok(TcpStream { h })
     }
 
+    /// `connect`, again while `net` is starting again (a crash): up to
+    /// `tries` times, 100 ms then twice as long between them (at most 2 s).
+    pub fn connect_retry(
+        addr: SocketAddr,
+        timeout: Option<Duration>,
+        tries: u32,
+    ) -> Result<TcpStream> {
+        let mut wait = Duration::from_millis(100);
+        let mut last = Error::Closed;
+        for _ in 0..tries.max(1) {
+            match Self::connect(addr, timeout) {
+                Ok(s) => return Ok(s),
+                // What a restarting net answers; a refusal or timeout is the peer's.
+                Err(e @ (Error::Closed | Error::BadHandle | Error::NotFound)) => last = e,
+                Err(e) => return Err(e),
+            }
+            let _ = crate::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(2));
+        }
+        Err(last)
+    }
+
     /// Connects to `host:port`: `net` tries its addresses (IPv6 first when it has a route
     /// for it), the next 250 ms after the last started; the first to connect wins (RFC 8305).
     pub fn connect_host(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {

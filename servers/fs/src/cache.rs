@@ -120,6 +120,11 @@ impl Cache {
         self.tag.len()
     }
 
+    /// modified metadata blocks (a transaction's size so far).
+    pub fn meta_dirty(&self) -> usize {
+        self.dirty.iter().filter(|&&d| d == Dirty::Meta).count()
+    }
+
     /// whether metadata goes through a journal.
     pub fn journaled(&self) -> bool {
         self.journal.is_some()
@@ -158,9 +163,17 @@ impl Cache {
 
     /// The `count` least recently used slots, empty ones first. in one pass; a pass
     /// for each block read ahead was most of a cold read of `/bin/wasm` (1.3 MB, 500 slots).
+    /// modified metadata last (writing it means a transaction, which only commits
+    /// whole between requests: `flush`).
     fn victims(&self, count: usize) -> Vec<usize> {
         let mut all: Vec<usize> = (0..self.slots()).collect();
-        let key = |i: &usize| (self.tag[*i] != u64::MAX, self.stamp[*i]);
+        let key = |i: &usize| {
+            (
+                self.dirty[*i] == Dirty::Meta,
+                self.tag[*i] != u64::MAX,
+                self.stamp[*i],
+            )
+        };
         if count < all.len() {
             all.select_nth_unstable_by_key(count, key);
         }
@@ -213,6 +226,20 @@ impl Cache {
             self.dirty[s] = Dirty::Clean;
         }
         self.dirty_count = 0;
+        Ok(())
+    }
+
+    /// Writes the modified file data only (no transaction).
+    fn flush_data(&mut self) -> Result<(), nvme::Error> {
+        let data: Vec<(u64, usize)> = (0..self.slots())
+            .filter(|&i| self.dirty[i] == Dirty::Data)
+            .map(|i| (self.tag[i], i))
+            .collect();
+        self.write_all(data.iter().map(|&(b, s)| (b, slot_at(s))).collect())?;
+        for &(_, s) in &data {
+            self.dirty[s] = Dirty::Clean;
+        }
+        self.dirty_count -= data.len();
         Ok(())
     }
 
@@ -295,9 +322,13 @@ impl Cache {
         }
         self.last_miss = n + count - 1;
         let slots = self.victims(count as usize);
-        if slots.iter().any(|&s| self.dirty[s] != Dirty::Clean) {
-            // Replacing a modified block: write everything back first (it batches well).
+        if slots.iter().any(|&s| self.dirty[s] == Dirty::Meta) {
+            // Only modified metadata left to replace: a transaction in the middle of a request
+            // (the file system's counts may lag: `fs` commits between requests long before).
             self.flush()?;
+        } else if slots.iter().any(|&s| self.dirty[s] == Dirty::Data) {
+            // File data may go home any time (ordered mode: before the metadata).
+            self.flush_data()?;
         }
         for (k, &s) in slots.iter().enumerate() {
             if self.tag[s] != u64::MAX {

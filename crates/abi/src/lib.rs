@@ -1297,6 +1297,8 @@ pub struct ProcInfo {
     pub uid: u32,
     /// Its process index: the client number in servers' badges (`SockInfo::client`).
     pub index: u32,
+    /// its parent's pid (0: none).
+    pub parent: u64,
 }
 
 pub mod state {

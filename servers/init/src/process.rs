@@ -3602,10 +3602,10 @@ impl Processes {
             abi::init::KILL => match self.find(req.offset) {
                 Some(i)
                     if self.procs[i].as_ref().is_some_and(|t| {
-                        // Test builds: root may also end a driver, as a crash.
-                        let driver = cfg!(feature = "selftest")
-                            && p.uid == 0
-                            && matches!(t.kind, Kind::Nic(_) | Kind::Blk | Kind::Usb);
+                        // Test builds (every service, for `chaos`):
+                        // root may also end a service or driver, as a crash.
+                        let driver =
+                            cfg!(feature = "selftest") && p.uid == 0 && t.kind != Kind::Program;
                         driver || t.kind == Kind::Program && (p.uid == 0 || t.uid == p.uid)
                     }) =>
                 {
@@ -4514,6 +4514,10 @@ impl Processes {
                 abi::state::RUNNING
             };
             let ram = res::with(|r| r.owner(owner_of(i)).used);
+            let parent = p
+                .parent
+                .and_then(|j| self.procs[j].as_ref())
+                .map_or(0, |q| q.pid);
             let info = abi::ProcInfo {
                 pid: p.pid,
                 ram,
@@ -4521,6 +4525,7 @@ impl Processes {
                 name: p.name,
                 uid: p.uid,
                 index: i as u32,
+                parent,
             };
             // SAFETY: the caller's session page; records fit in PAGE (`max`).
             unsafe {

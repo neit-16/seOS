@@ -48,6 +48,7 @@ fn main(args: libos::Args) -> i64 {
         "soak" => soak(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
             args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1),
+            args.get(3) == Some(&"chaos"),
         ),
         "fuzz" => fuzz(
             args.get(1).unwrap_or(""),
@@ -1159,7 +1160,15 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
 /// it soak: random work for `seconds` (programs through pipes, files written and read
 /// back, HTTP downloads from the test host, pings, a crashing and a memory-eating program),
 /// with a line a minute. Passes when every check held and no system service restarted.
-fn soak(seconds: u64, seed: u64) -> i64 {
+/// earlier, `chaos`: every `CHAOS_EVERY` a random service, driver or running
+/// WebAssembly module is killed (test builds let root end a service, as a crash). Every
+/// service must be running again within `CHAOS_BACK`. An operation that fails within that
+/// long after a crash is not counted (the service it uses was starting again); data read
+/// back wrong always is.
+const CHAOS_EVERY: u64 = 300;
+const CHAOS_BACK: u64 = 10;
+
+fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
     use core::net::{Ipv4Addr, SocketAddrV4};
     use libos::{Command, Stdio, fs, net::TcpStream};
     let host = Ipv4Addr::new(10, 0, 2, 2);
@@ -1198,10 +1207,26 @@ fn soak(seconds: u64, seed: u64) -> i64 {
     let _ = fs::create_dir("/tmp/soak");
     let (start, mut minute, mut ops) = (libos::now(), 0, 0u64);
     let errors = core::cell::Cell::new(0u64);
+    // Chaos: when the last crash was; failures soon after it are the restart's.
+    let crashed = core::cell::Cell::new(None::<core::time::Duration>);
+    let excused = core::cell::Cell::new(0u64);
     let fail = |what: &str, e: &dyn core::fmt::Debug| {
+        if crashed
+            .get()
+            .is_some_and(|t| (libos::now() - t).as_secs() < CHAOS_BACK)
+        {
+            excused.set(excused.get() + 1);
+            return;
+        }
         eprintln!("soak: {what}: {e:?}");
         errors.set(errors.get() + 1);
     };
+    let data_error = |what: &str| {
+        eprintln!("soak: {what}");
+        errors.set(errors.get() + 1);
+    };
+    let mut next_crash = start + core::time::Duration::from_secs(CHAOS_EVERY);
+    let mut crashes = 0u64;
     let free_start = libos::sys::meminfo().map_or(0, |m| m.free >> 10);
     let crash = "/usr/share/wasm/crash.wasm";
     while (libos::now() - start).as_secs() < seconds {
@@ -1221,7 +1246,7 @@ fn soak(seconds: u64, seed: u64) -> i64 {
                 let data: alloc::vec::Vec<u8> = (0..len).map(|i| (i as u64 ^ r) as u8).collect();
                 match fs::write(&path, &data).and_then(|()| fs::read(&path)) {
                     Ok(back) if back == data => {}
-                    Ok(_) => fail("file read back differs", &path),
+                    Ok(_) => data_error("file read back differs"),
                     Err(e) => fail("file", &e),
                 }
                 let _ = fs::remove_file(&path);
@@ -1284,6 +1309,14 @@ fn soak(seconds: u64, seed: u64) -> i64 {
             },
         }
         ops += 1;
+        if chaos && libos::now() >= next_crash {
+            next_crash += core::time::Duration::from_secs(CHAOS_EVERY);
+            crashes += 1;
+            if let Err(what) = chaos_crash(rand()) {
+                data_error(&what);
+            }
+            crashed.set(Some(libos::now()));
+        }
         let m = (libos::now() - start).as_secs() / 60;
         if m > minute {
             minute = m;
@@ -1312,12 +1345,82 @@ fn soak(seconds: u64, seed: u64) -> i64 {
     println!(
         "soak: {ops} operations in {seconds} s, {errors} errors, {restarted} service restarts"
     );
-    if errors == 0 && restarted == 0 {
+    if chaos {
+        println!(
+            "soak: chaos: {crashes} crashes, {} failures excused (within {CHAOS_BACK} s of one)",
+            excused.get()
+        );
+    }
+    // Chaos restarts services on purpose; without it, any restart is a failure.
+    if errors == 0 && (chaos || restarted == 0) {
         println!("SOAK: PASS");
         0
     } else {
         println!("SOAK: FAIL");
         1
+    }
+}
+
+/// One chaos crash, chosen by `r`: a running service or driver (never `login`, which holds this
+/// session), or a WebAssembly module started for it. Then every service that ran must run
+/// again within `CHAOS_BACK`.
+fn chaos_crash(r: u64) -> Result<(), alloc::string::String> {
+    use alloc::format;
+    let mut list = [abi::ServiceInfo::default(); 16];
+    let n = libos::sys::services(&mut list).unwrap_or(0);
+    let name = |s: &abi::ServiceInfo| {
+        let len = s.name.iter().position(|&b| b == 0).unwrap_or(16);
+        alloc::string::String::from(core::str::from_utf8(&s.name[..len]).unwrap_or("?"))
+    };
+    let targets: alloc::vec::Vec<(alloc::string::String, u64)> = list[..n]
+        .iter()
+        .filter(|s| s.state == 0 && s.pid != 0 && name(s) != "login")
+        .map(|s| (name(s), s.pid))
+        .collect();
+    let running: alloc::vec::Vec<alloc::string::String> =
+        targets.iter().map(|t| t.0.clone()).collect();
+    let t0 = libos::now();
+    match r as usize % (targets.len() + 1) {
+        k if k < targets.len() => {
+            let (who, pid) = &targets[k];
+            libos::sys::kill(*pid).map_err(|e| format!("chaos: cannot kill {who}: {e:?}"))?;
+            libos::println!("chaos: killed {who} (pid {pid})");
+        }
+        _ => {
+            // A module in the middle of its work.
+            let pid = libos::Command::new("run")
+                .args(&[
+                    "--fuel",
+                    "100000000000",
+                    "/usr/share/wasm/crash.wasm",
+                    "loop",
+                ])
+                .focus(false)
+                .spawn()
+                .map_err(|e| format!("chaos: cannot start a module: {e:?}"))?;
+            let _ = libos::sleep(core::time::Duration::from_millis(500));
+            let _ = libos::sys::kill(pid);
+            let code = libos::wait(pid).map_err(|e| format!("chaos: module: {e:?}"))?;
+            libos::println!("chaos: killed a WebAssembly module (pid {pid}, code {code})");
+        }
+    }
+    // Back: every service that ran runs again.
+    loop {
+        let n = libos::sys::services(&mut list).unwrap_or(0);
+        let back = running.iter().all(|who| {
+            list[..n]
+                .iter()
+                .any(|s| name(s) == *who && s.state == 0 && s.pid != 0)
+        });
+        let waited = (libos::now() - t0).as_millis();
+        if back {
+            libos::println!("chaos: every service running again after {waited} ms");
+            return Ok(());
+        }
+        if waited as u64 > CHAOS_BACK * 1000 {
+            return Err(format!("chaos: services not back after {CHAOS_BACK} s"));
+        }
+        let _ = libos::sleep(core::time::Duration::from_millis(100));
     }
 }
 

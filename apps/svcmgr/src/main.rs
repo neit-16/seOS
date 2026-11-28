@@ -156,9 +156,8 @@ fn ids_of(user: &str) -> Option<(u32, u32)> {
 }
 
 /// Starts `d`; `announce` says so once `STATE` has its pid (`save`): a `svcmgr` killed after
-/// the line is printed takes the new pid over, not a stale one.
-/// shortcut: a crash between the spawn and `save` still leaves the daemon unknown to the next
-/// `svcmgr`, which starts a second one; upgrade: `ps` with parents, adopt children by program.
+/// the line is printed takes the new pid over, not a stale one. Killed between the
+/// spawn and `save`, the next one adopts the daemon (`adopt`).
 fn start(d: &mut Daemon) -> bool {
     let Some((uid, gid)) = ids_of(&d.user) else {
         eprintln!("svcmgr: {}: no user {}", d.name, d.user);
@@ -230,18 +229,45 @@ fn systems(policy: &[(String, bool)]) -> Vec<System> {
 
 /// The processes running now: pid and name.
 fn running() -> Vec<(libos::Pid, String)> {
+    procs()
+        .into_iter()
+        .map(|(pid, name, _)| (pid, name))
+        .collect()
+}
+
+/// Every process: pid, program, parent's pid.
+fn procs() -> Vec<(libos::Pid, String, libos::Pid)> {
     let mut procs = [abi::ProcInfo::default(); 64];
     let n = libos::sys::ps(&mut procs).unwrap_or(0);
     procs[..n]
         .iter()
         .map(|p| {
             let len = p.name.iter().position(|&b| b == 0).unwrap_or(16);
-            (
-                p.pid,
-                String::from(core::str::from_utf8(&p.name[..len]).unwrap_or("")),
-            )
+            let name = String::from(core::str::from_utf8(&p.name[..len]).unwrap_or(""));
+            (p.pid, name, p.parent)
         })
         .collect()
+}
+
+/// daemons the last `svcmgr` started but had not saved yet (it died in between):
+/// `init` made them this one's children; each running a daemon's program is that daemon.
+fn adopt(daemons: &mut [Daemon]) {
+    let me = libos::getpid();
+    let mut mine: Vec<(libos::Pid, String)> = procs()
+        .into_iter()
+        .filter(|p| p.2 == me)
+        .map(|p| (p.0, p.1))
+        .collect();
+    // Pids already known (`STATE`) are not adopted twice.
+    mine.retain(|(pid, _)| !daemons.iter().any(|d| d.pid == Some(*pid)));
+    for d in daemons.iter_mut().filter(|d| d.pid.is_none()) {
+        let program = d.binary.rsplit('/').next().unwrap_or(&d.binary);
+        if let Some(k) = mine.iter().position(|(_, n)| n == program) {
+            let (pid, _) = mine.remove(k);
+            println!("svcmgr: took over {} (pid {pid}, not saved)", d.name);
+            d.pid = Some(pid);
+        }
+    }
 }
 
 /// `STATE`: one `name pid` line per daemon running.
@@ -355,6 +381,7 @@ fn main(_args: libos::Args) -> i64 {
         }
         services = systems(&policy);
     }
+    adopt(&mut daemons);
     let started: Vec<usize> = (0..daemons.len())
         .filter(|&i| daemons[i].pid.is_none() && start(&mut daemons[i]))
         .collect();
