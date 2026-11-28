@@ -110,8 +110,8 @@ pub struct Service {
 
 pub fn table() -> Vec<Service> {
     let mut list: Vec<Service> = [
-        ("ui", Which::Ui),
         ("dmaguard", Which::Dmaguard),
+        ("ui", Which::Ui),
         ("devices", Which::Devices),
         ("blk", Which::Blk),
         ("usb", Which::Usb),

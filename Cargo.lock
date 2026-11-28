@@ -197,6 +197,7 @@ name = "blk"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "ipc",
  "libos",
  "nvme",
  "server",
@@ -737,8 +738,10 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "dmacheck",
+ "fw-cfg",
  "ipc",
  "libos",
+ "ramfb",
  "server",
 ]
 
@@ -1343,6 +1346,9 @@ dependencies = [
 [[package]]
 name = "nvme"
 version = "0.2.0"
+dependencies = [
+ "dmacheck",
+]
 
 [[package]]
 name = "object"
@@ -2380,11 +2386,9 @@ version = "0.2.0"
 dependencies = [
  "abi",
  "font",
- "fw-cfg",
  "ipc",
  "libos",
  "pl011",
- "ramfb",
  "server",
  "term",
  "usb-hid",

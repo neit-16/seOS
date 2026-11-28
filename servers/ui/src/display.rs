@@ -10,7 +10,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Later;
-use fw_cfg::FwCfg;
 use term::{PALETTE, Term};
 
 pub const DEFAULT_WIDTH: usize = 1920;
@@ -260,7 +259,6 @@ const POINTER: [&[u8; 11]; 19] = [
 ];
 
 pub struct Display {
-    fw: FwCfg,
     pub width: usize,
     pub height: usize,
     /// The console's terminal (terminal 0).
@@ -283,14 +281,10 @@ pub fn text_width(s: &str) -> i32 {
 }
 
 impl Display {
-    /// Finds `ramfb` through `fw_cfg` (mapped at `abi::FW_CFG`) and shows a `width × height`
-    /// screen.
+    /// Shows a `width × height` screen through `ramfb` (ADR-51: `dmaguard` sets it
+    /// up, through fw-cfg).
     pub fn start(width: usize, height: usize) -> Result<Display, String> {
-        // SAFETY: init mapped the fw_cfg registers at abi::FW_CFG for ui alone.
-        let fw = unsafe { FwCfg::new(abi::FW_CFG) }.map_err(|e| format!("fw_cfg: {e:?}"))?;
-        fw.find("etc/ramfb").ok_or("the machine has no ramfb")?;
         let mut d = Display {
-            fw,
             width: 0,
             height: 0,
             term: Term::new(width / CELL_W, height / CELL_H),
@@ -311,24 +305,22 @@ impl Display {
     /// A new framebuffer of `width × height` (the old one is freed first), shown at once.
     pub fn set_mode(&mut self, width: usize, height: usize) -> Result<(), String> {
         let len = (width * height * 4).next_multiple_of(abi::PAGE);
-        // One page more for the fw_cfg DMA record (usually in the 2 MiB rounding anyway).
         let init = libos::Handle::from_slot(abi::CAP_INIT);
-        let pa = init
-            .control(abi::init::FRAMEBUFFER, (len + abi::PAGE) as u64)
+        init.control(abi::init::FRAMEBUFFER, len as u64)
             .map_err(|e| format!("framebuffer of {width} x {height}: {e:?}"))?;
-        // SAFETY: init mapped len + PAGE bytes at FRAMEBUFFER; ui alone uses this page.
-        let scratch = unsafe {
-            core::slice::from_raw_parts_mut((abi::FRAMEBUFFER + len) as *mut u8, abi::PAGE)
-        };
-        ramfb::set_mode(
-            &self.fw,
-            pa,
-            width as u32,
-            height as u32,
-            scratch,
-            pa + len as u64,
-        )
-        .map_err(|e| format!("ramfb: {e:?}"))?;
+        let shown = libos::Handle::from_slot(abi::dmaguard::CAP_GUARD)
+            .call(
+                ipc::Op::Control,
+                abi::dmaguard::RAMFB_SHOW,
+                0,
+                (width as u64) << 32 | height as u64,
+            )
+            .map_err(|e| format!("ramfb: {e:?}"))?;
+        match shown {
+            0 => {}
+            1 => return Err(String::from("the machine has no ramfb")),
+            _ => return Err(String::from("ramfb: the device failed")),
+        }
         (self.width, self.height) = (width, height);
         self.term.resize(width / CELL_W, height / CELL_H);
         self.pointer = (

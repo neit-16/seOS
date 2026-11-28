@@ -162,6 +162,9 @@ pub struct OwnerStats {
     pub used: u64,
     pub limit: u64,
     pub objects: u32,
+    /// Cap copies it holds (`alloc_copy`): slots without RAM (counted, so that a
+    /// leak check sees a live process's new copies as its own).
+    pub copies: u32,
     /// A program (ADR-39): it may not take RAM or CSlots from the reserve, nor more
     /// than its share of the rest (`ipc::within_share`).
     pub guarded: Option<Guard>,
@@ -217,6 +220,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             used: 0,
             limit: u64::MAX,
             objects: 0,
+            copies: 0,
             guarded: None,
             head: NIL,
         };
@@ -408,6 +412,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         m.set_state(State::Copy);
         self.meta[s as usize] = m;
         self.push(List::Owner(owner), s);
+        self.owners[owner as usize].copies += 1;
         Ok(s)
     }
 
@@ -440,6 +445,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
             m.set_state(State::Copy);
             self.meta[s] = m;
             self.push(List::Owner(owner), s as Slot);
+            self.owners[owner as usize].copies += 1;
         }
         Some(first as Slot)
     }
@@ -498,6 +504,7 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         if m.state() == State::Copy {
             self.kernel.delete(slot).map_err(Error::Kernel)?;
             self.unlink(List::Owner(m.owner), slot);
+            self.owners[m.owner as usize].copies -= 1;
             self.free_slot(slot);
             return Ok(());
         }

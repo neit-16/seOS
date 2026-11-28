@@ -1,6 +1,11 @@
 //! NVMe: one admin queue pair and one I/O queue pair, in a DMA region the caller
 //! owns; commands of up to 64 KiB through a PRP list; completions by interrupt (INTx, vector 0).
 //! No allocation. The caller places data buffers in the DMA region after [`RESERVED`].
+//!
+//! ADR-51: the controller goes through `dmaguard` ([`Guard`]). Its registers are
+//! read here, written there. Submission queues and PRP lists are written as shadows in the DMA
+//! region and shown to the controller by `Guard::sync`; completion queues and identify data
+//! are control objects read in place.
 #![no_std]
 
 use core::ptr::{read_volatile, write_volatile};
@@ -9,17 +14,31 @@ use core::ptr::{read_volatile, write_volatile};
 pub const QUEUE: usize = 32;
 pub const PAGE: usize = 4096;
 pub const MAX_IO: usize = 64 << 10;
-/// Bytes at the start of the DMA region the driver uses (queues, identify data, PRP lists).
-/// Every queue starts on its own page: the controller requires page-aligned queue addresses.
+/// Bytes at the start of the DMA region the driver uses (the shadows of its submission queues
+/// and PRP lists; the pages that held its completion queues and identify data
+/// stay unused).
 pub const RESERVED: usize = 6 * PAGE;
 
 const ADMIN_SQ: usize = 0;
-const ADMIN_CQ: usize = PAGE;
-const IDENTIFY: usize = 2 * PAGE;
 const IO_SQ: usize = 3 * PAGE;
-const IO_CQ: usize = 4 * PAGE;
 /// One 128-byte PRP list per command id (15 entries cover 64 KiB).
 const PRP_LISTS: usize = 5 * PAGE;
+
+/// How the driver reaches the controller through `dmaguard` (ADR-51).
+pub trait Guard {
+    /// Writes 4 bytes of `value` to controller register `reg` (BAR 0).
+    fn write(&self, reg: usize, value: u32);
+    /// A control object of `kind` (`dmacheck::nvme`) and `bytes`, with the driver's shadow of
+    /// it at DMA region offset `shadow`, if any: its offset in the control zone.
+    fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize;
+    /// Shows the submission queue whose object is at control offset `sq` to the controller,
+    /// up to `tail`, and rings its doorbell.
+    fn sync(&self, sq: usize, tail: u16);
+    /// The control zone: where it is mapped here (read-only), its physical address.
+    fn control(&self) -> (usize, u64);
+}
+
+use dmacheck::nvme as kind;
 
 // Controller registers.
 const CAP: usize = 0x00;
@@ -45,7 +64,10 @@ pub enum Error {
 }
 
 struct Queue {
+    /// The submission queue's shadow (DMA offset) and object (control offset); the completion
+    /// queue's object.
     sq: usize,
+    sq_obj: usize,
     cq: usize,
     id: u16,
     tail: u16,
@@ -57,6 +79,12 @@ pub struct Nvme {
     regs: usize,
     dma: usize,
     dma_pa: u64,
+    g: &'static dyn Guard,
+    control: usize,
+    control_pa: u64,
+    /// Control offsets of the identify page and the PRP lists.
+    identify: usize,
+    lists: usize,
     stride: usize,
     admin: Queue,
     io: Queue,
@@ -77,10 +105,16 @@ impl Nvme {
     /// this process, `dma_pa` its physical address) and identifies namespace 1.
     ///
     /// # Safety
-    /// `regs` must map the controller's BAR 0 and `dma` at least `RESERVED` bytes of
-    /// physically contiguous memory at `dma_pa`, both for as long as the value lives.
-    pub unsafe fn new(regs: usize, dma: usize, dma_pa: u64) -> Result<Nvme, Error> {
-        let mut n = Self::at(regs, dma, dma_pa);
+    /// `regs` must map the controller's BAR 0 (read-only) and `dma` at least `RESERVED` bytes
+    /// of physically contiguous memory at `dma_pa`, both for as long as the value lives; `g`'s
+    /// control zone stays mapped as long too.
+    pub unsafe fn new(
+        regs: usize,
+        dma: usize,
+        dma_pa: u64,
+        g: &'static dyn Guard,
+    ) -> Result<Nvme, Error> {
+        let mut n = Self::at(regs, dma, dma_pa, g);
         let cap = n.read64(CAP);
         n.stride = 2 + ((cap >> 32) & 0xf) as usize;
         // Disable, wait for not ready, program the admin queues, enable, wait for ready.
@@ -88,9 +122,15 @@ impl Nvme {
         n.wait_ready(false)?;
         // SAFETY: the caller's contract: RESERVED bytes of DMA memory at `dma`.
         unsafe { core::ptr::write_bytes(dma as *mut u8, 0, RESERVED) };
+        n.admin.sq_obj = g.object(kind::SQ, QUEUE * 64, Some(ADMIN_SQ));
+        n.admin.cq = g.object(kind::CQ, QUEUE * 16, None);
+        n.identify = g.object(kind::IDENTIFY, PAGE, None);
+        n.io.sq_obj = g.object(kind::SQ, QUEUE * 64, Some(IO_SQ));
+        n.io.cq = g.object(kind::CQ, QUEUE * 16, None);
+        n.lists = g.object(kind::PRP_LISTS, PAGE, Some(PRP_LISTS));
         n.write32(AQA, ((QUEUE - 1) << 16 | (QUEUE - 1)) as u32);
-        n.write64(ASQ, dma_pa + ADMIN_SQ as u64);
-        n.write64(ACQ, dma_pa + ADMIN_CQ as u64);
+        n.write64(ASQ, n.control_pa + n.admin.sq_obj as u64);
+        n.write64(ACQ, n.control_pa + n.admin.cq as u64);
         // IOCQES 4 (16-byte entries), IOSQES 6 (64-byte), MPS 0 (4 KiB), CSS 0 (NVM), EN.
         n.write32(CC, 4 << 20 | 6 << 16 | 1);
         n.wait_ready(true)?;
@@ -100,12 +140,13 @@ impl Nvme {
         // Identify controller (CNS 1): the model name.
         let mut cmd = [0u32; 16];
         cmd[0] = 0x06;
-        cmd[6] = (dma_pa + IDENTIFY as u64) as u32;
-        cmd[7] = ((dma_pa + IDENTIFY as u64) >> 32) as u32;
+        let identify = n.control_pa + n.identify as u64;
+        cmd[6] = identify as u32;
+        cmd[7] = (identify >> 32) as u32;
         cmd[10] = 1;
         n.admin(cmd)?;
         for i in 0..n.model.len() {
-            n.model[i] = n.dma_read8(IDENTIFY + 24 + i);
+            n.model[i] = n.ctl_read8(n.identify + 24 + i);
         }
         // Identify namespace 1 (CNS 0): size and block size.
         cmd[1] = 1;
@@ -113,11 +154,11 @@ impl Nvme {
         n.admin(cmd)?;
         let mut nsze = [0u8; 8];
         for (i, b) in nsze.iter_mut().enumerate() {
-            *b = n.dma_read8(IDENTIFY + i);
+            *b = n.ctl_read8(n.identify + i);
         }
         n.blocks = u64::from_le_bytes(nsze);
-        let flbas = (n.dma_read8(IDENTIFY + 26) & 0xf) as usize;
-        let lbads = n.dma_read8(IDENTIFY + 128 + 4 * flbas + 2);
+        let flbas = (n.ctl_read8(n.identify + 26) & 0xf) as usize;
+        let lbads = n.ctl_read8(n.identify + 128 + 4 * flbas + 2);
         if n.blocks == 0 || lbads < 9 {
             return Err(Error::NoNamespace);
         }
@@ -126,15 +167,17 @@ impl Nvme {
         // One I/O completion queue (interrupts on, vector 0) and one submission queue.
         let mut cmd = [0u32; 16];
         cmd[0] = 0x05;
-        cmd[6] = (dma_pa + IO_CQ as u64) as u32;
-        cmd[7] = ((dma_pa + IO_CQ as u64) >> 32) as u32;
+        let io_cq = n.control_pa + n.io.cq as u64;
+        cmd[6] = io_cq as u32;
+        cmd[7] = (io_cq >> 32) as u32;
         cmd[10] = ((QUEUE - 1) << 16 | 1) as u32;
         cmd[11] = 0b11; // interrupts enabled, physically contiguous
         n.admin(cmd)?;
         let mut cmd = [0u32; 16];
         cmd[0] = 0x01;
-        cmd[6] = (dma_pa + IO_SQ as u64) as u32;
-        cmd[7] = ((dma_pa + IO_SQ as u64) >> 32) as u32;
+        let io_sq = n.control_pa + n.io.sq_obj as u64;
+        cmd[6] = io_sq as u32;
+        cmd[7] = (io_sq >> 32) as u32;
         cmd[10] = ((QUEUE - 1) << 16 | 1) as u32;
         cmd[11] = 1 << 16 | 1; // completion queue 1, physically contiguous
         n.admin(cmd)?;
@@ -142,15 +185,22 @@ impl Nvme {
         Ok(n)
     }
 
-    fn at(regs: usize, dma: usize, dma_pa: u64) -> Nvme {
+    fn at(regs: usize, dma: usize, dma_pa: u64, g: &'static dyn Guard) -> Nvme {
+        let (control, control_pa) = g.control();
         Nvme {
             regs,
             dma,
             dma_pa,
+            g,
+            control,
+            control_pa,
+            identify: 0,
+            lists: 0,
             stride: 0,
             admin: Queue {
                 sq: ADMIN_SQ,
-                cq: ADMIN_CQ,
+                sq_obj: 0,
+                cq: 0,
                 id: 0,
                 tail: 0,
                 head: 0,
@@ -158,7 +208,8 @@ impl Nvme {
             },
             io: Queue {
                 sq: IO_SQ,
-                cq: IO_CQ,
+                sq_obj: 0,
+                cq: 0,
                 id: 1,
                 tail: 0,
                 head: 0,
@@ -169,35 +220,6 @@ impl Nvme {
             block_size: 0,
             model: [b' '; 40],
         }
-    }
-
-    /// Deletes the I/O queues a previous driver left on the controller (it ended, maybe with
-    /// commands in flight), before [`Nvme::new`] resets it. QEMU's reset forgets a queue's
-    /// unread completions without counting them out, and the INTx line then stays asserted for
-    /// good (ADR-48); deleting the queues counts them out. The previous driver's
-    /// admin queues are as `new` left them: four commands done, nothing in flight. Does nothing
-    /// if the controller is not running.
-    ///
-    /// # Safety
-    /// As `new`, with the DMA region as the previous driver left it.
-    pub unsafe fn release(regs: usize, dma: usize, dma_pa: u64) -> Result<(), Error> {
-        let mut n = Self::at(regs, dma, dma_pa);
-        let cap = n.read64(CAP);
-        n.stride = 2 + ((cap >> 32) & 0xf) as usize;
-        // Ready, even if failed (CFS: a completion it could not write while bus mastering was
-        // off): QEMU still runs admin commands then.
-        if n.read32(CC) & 1 == 0 || n.read32(CSTS) & 1 == 0 {
-            return Ok(());
-        }
-        (n.admin.tail, n.admin.head) = (4, 4);
-        // Delete I/O submission queue 1, then completion queue 1 (an SQ first, as required).
-        for opcode in [0x00, 0x04] {
-            let mut cmd = [0u32; 16];
-            cmd[0] = opcode;
-            cmd[10] = 1;
-            n.admin(cmd)?;
-        }
-        Ok(())
     }
 
     pub fn model(&self) -> &str {
@@ -247,7 +269,7 @@ impl Nvme {
                 for i in 1..n {
                     self.dma_write64(list + (i - 1) * 8, pa(i));
                 }
-                self.dma_pa + list as u64
+                self.control_pa + (self.lists + id * 128) as u64
             }
         };
         let pa = pa(0);
@@ -310,16 +332,17 @@ impl Nvme {
         }
         q.tail = (q.tail + 1) % QUEUE as u16;
         barrier();
-        let (id, tail) = (q.id, q.tail);
-        self.doorbell(id, false, tail);
+        let (sq, tail) = (q.sq_obj, q.tail);
+        self.g.sync(sq, tail);
     }
 
     /// Takes the completion at the queue's head, if the controller has written one.
     fn pop(&mut self, io: bool) -> Option<(u16, u16)> {
         let q = if io { &mut self.io } else { &mut self.admin };
         let at = q.cq + q.head as usize * 16;
-        // SAFETY: inside the DMA region; dword 3 holds phase, command id and status.
-        let dw3 = unsafe { read_volatile((self.dma + at + 12) as *const u32) };
+        // SAFETY: inside the completion queue (control zone, mapped read-only); dword 3 holds
+        // phase, command id and status.
+        let dw3 = unsafe { read_volatile((self.control + at + 12) as *const u32) };
         if (dw3 >> 16) & 1 != q.phase as u32 {
             return None;
         }
@@ -329,12 +352,13 @@ impl Nvme {
             q.phase = !q.phase;
         }
         let (qid, head) = (q.id, q.head);
-        self.doorbell(qid, true, head);
+        self.doorbell(qid, head);
         Some((id, status))
     }
 
-    fn doorbell(&self, qid: u16, cq: bool, value: u16) {
-        let off = 0x1000 + ((2 * qid as usize + cq as usize) << self.stride);
+    /// A completion queue's head doorbell (submission tails are `Guard::sync`'s).
+    fn doorbell(&self, qid: u16, value: u16) {
+        let off = 0x1000 + ((2 * qid as usize + 1) << self.stride);
         self.write32(off, value as u32);
     }
 
@@ -361,8 +385,7 @@ impl Nvme {
     }
 
     fn write32(&self, reg: usize, v: u32) {
-        // SAFETY: as above.
-        unsafe { write_volatile((self.regs + reg) as *mut u32, v) }
+        self.g.write(reg, v);
     }
 
     fn write64(&self, reg: usize, v: u64) {
@@ -370,9 +393,9 @@ impl Nvme {
         self.write32(reg + 4, (v >> 32) as u32);
     }
 
-    fn dma_read8(&self, off: usize) -> u8 {
-        // SAFETY: inside the DMA region.
-        unsafe { read_volatile((self.dma + off) as *const u8) }
+    fn ctl_read8(&self, off: usize) -> u8 {
+        // SAFETY: inside the control zone (identify data), mapped read-only.
+        unsafe { read_volatile((self.control + off) as *const u8) }
     }
 
     fn dma_write64(&self, off: usize, v: u64) {

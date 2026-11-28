@@ -25,6 +25,44 @@ fn ipc() -> &'static mut seL4_IPCBuffer {
     unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
 }
 
+/// ADR-51: the controller through `dmaguard`. A refusal means this driver asked
+/// for what it must not (`init` is ending it): stop here.
+fn guard(code: u64, offset: u64, len: u64) -> u64 {
+    libos::Handle::from_slot(abi::dmaguard::CAP_GUARD)
+        .call(ipc::Op::Control, code, offset, len)
+        .expect("dmaguard refused a request")
+}
+
+struct Guarded;
+
+static GUARD: Guarded = Guarded;
+
+impl nvme::Guard for Guarded {
+    fn write(&self, reg: usize, value: u32) {
+        guard(abi::dmaguard::REG | 4 << 8, reg as u64, value as u64);
+    }
+
+    fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize {
+        let shadow = shadow.map_or(0, |s| s as u64 + 1);
+        guard(
+            abi::dmaguard::OBJECT,
+            kind as u64,
+            bytes as u64 | shadow << 32,
+        ) as usize
+    }
+
+    fn sync(&self, sq: usize, tail: u16) {
+        guard(abi::dmaguard::SYNC, sq as u64, tail as u64);
+    }
+
+    fn control(&self) -> (usize, u64) {
+        (
+            abi::dmaguard::CONTROL,
+            guard(abi::dmaguard::CONTROL_PA, 0, 0),
+        )
+    }
+}
+
 fn page() -> &'static abi::BlkPage {
     // SAFETY: init maps the BlkPage there before starting blk; it is all atomics.
     unsafe { &*(PAGE_AT as *const abi::BlkPage) }
@@ -140,18 +178,13 @@ fn start() -> Result<Blk, String> {
     if dma_pa == 0 || dma_len <= nvme::RESERVED {
         return Err(String::from("no disk region"));
     }
-    // A previous blk's queues (a restart): deleted before the reset (QEMU, ADR-48). The line
-    // is still off (INTx disabled since that blk ended).
-    if page().generation.load(Acquire) != 0 {
-        // SAFETY: as for `new` below; the region is as the previous blk left it.
-        if let Err(e) = unsafe { nvme::Nvme::release(regs, abi::DMA, dma_pa) } {
-            eprintln!("blk: the previous queues: {e:?}");
-        }
-    }
+    // A previous blk's queues (a restart) were deleted by dmaguard when it ended (ADR-51:
+    // before the reset `new` does, which in QEMU would leave their completions uncounted).
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
-    // SAFETY: init mapped BAR 0 at `regs` and the disk region at abi::DMA for this process.
-    let disk =
-        unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa) }.map_err(|e| alloc::format!("{e:?}"))?;
+    // SAFETY: init mapped BAR 0 at `regs` (read-only), the disk region at abi::DMA and the
+    // control zone at CONTROL for this process.
+    let disk = unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa, &GUARD) }
+        .map_err(|e| alloc::format!("{e:?}"))?;
     Ok(Blk {
         disk,
         taken: 0,

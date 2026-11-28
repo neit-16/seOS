@@ -383,6 +383,9 @@ pub mod xhci {
 pub mod fwcfg {
     use super::*;
 
+    /// `dmaguard`'s own page for an access record and the data it carries.
+    pub const SCRATCH: u8 = 30;
+
     const ERROR: u32 = 1;
     const SKIP: u32 = 4;
     const READ: u32 = 2;

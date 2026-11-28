@@ -79,7 +79,7 @@ fn spawn_exit_churn(pm: &mut Processes) {
                 .iter()
                 .fold((r.ram_free(), r.slots_free()), |(ram, slots), &o| {
                     let s = r.owner(o);
-                    (ram + s.used, slots + s.objects as usize)
+                    (ram + s.used, slots + s.objects as usize + s.copies as usize)
                 })
         })
     };

@@ -723,9 +723,9 @@ impl Processes {
         dev_page().init_deadline.store(u64::MAX, Ordering::Release);
         (self.init_ntfn, self.dev_page) = (Some(ntfn), Some(page));
         self.hw = Some(hw);
-        self.start_ui()?;
-        // Before every driver: they call it from their start.
+        // Before every driver: they call it from their start (ui too, for its screen).
         self.start_dmaguard()?;
+        self.start_ui()?;
         self.start_devices()?;
         if let Err(e) = self.start_blk() {
             log::error!("blk: cannot start: {e:?}");
@@ -784,6 +784,8 @@ impl Processes {
         let hid = self.hid_page()?;
         let memory = self.memory_of(Kind::Ui);
         let mut signal = None;
+        // ADR-51: its screen through dmaguard (ramfb's record holds an address).
+        let side = fw_cfg.and(self.free_window());
         let ui = self.create(
             Kind::Ui,
             UI,
@@ -820,9 +822,22 @@ impl Processes {
                         .map_err(kernel)?;
                     vspace::map(r, owner, p.vspace, frame, abi::UART, Rights::Device)?;
                 }
-                if let Some(pa) = fw_cfg {
+                if let (Some(pa), Some(g)) = (fw_cfg, side) {
+                    // The registers are dmaguard's alone; ui asks it (RAMFB_SHOW).
+                    use abi::dmaguard as d;
+                    open_window(r, p, g, d::RAMFB)?;
                     let regs = r.alloc_device(owner, FrameObjectType::GRANULE.blueprint(), pa)?;
-                    vspace::map(r, owner, p.vspace, regs, abi::FW_CFG, Rights::Device)?;
+                    guard_map(
+                        r,
+                        owner,
+                        g,
+                        regs,
+                        d::W_BAR + d::BAR_MMIO * d::BAR_SPAN,
+                        Rights::Device,
+                    )?;
+                    let w = &guard_table().windows[g.window];
+                    w.bar_pa[d::BAR_MMIO].store(pa, Ordering::Relaxed);
+                    w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
                 }
                 match irq {
                     Some(irq) => bind_irq(r, owner, p, irq, ntfn),
@@ -831,6 +846,7 @@ impl Processes {
             },
         )?;
         self.ui = Some(ui);
+        self.procs[ui].as_mut().unwrap().window = side.map(|g| g.window);
         self.ui_signal = signal;
         if let Some(signal) = signal {
             crate::console::hand_over(INIT_UI_PAGE, signal);
@@ -1379,6 +1395,7 @@ impl Processes {
         let (ui_ep, ui_vspace) = self.procs[ui].as_ref().map(|p| (p.ep, p.vspace)).unwrap();
         let devices_ep = self.procs[devices].as_ref().unwrap().ep;
         let (page, region) = self.disk_shared()?;
+        let side = self.free_window();
         let memory = self.memory_of(Kind::Blk);
         let mut console_frames = Vec::new();
         let blk = self.create(
@@ -1397,9 +1414,33 @@ impl Processes {
                 let ntfn = bind_notification(r, owner, p)?;
                 p.copy(abi::CAP_NOTIFICATION, ntfn)?;
                 map_copies(r, owner, p.vspace, &[page], abi::blk::PAGE_AT)?;
+                // ADR-51: the controller goes through dmaguard; the disk region is
+                // blk's data zone there.
+                if let Some(g) = side {
+                    open_window(r, p, g, abi::dmaguard::NVME)?;
+                    let (pa, len) = (
+                        blk_page().dma_pa.load(Ordering::Relaxed),
+                        blk_page().dma_len.load(Ordering::Relaxed) as usize,
+                    );
+                    let step = len / region.len();
+                    for (k, &frame) in region.iter().enumerate() {
+                        guard_map(
+                            r,
+                            owner,
+                            g,
+                            frame,
+                            abi::dmaguard::W_DATA + k * step,
+                            Rights::RW,
+                        )?;
+                    }
+                    let w = &guard_table().windows[g.window];
+                    w.data_pa.store(pa, Ordering::Relaxed);
+                    w.data_len.store(len as u64, Ordering::Release);
+                }
                 map_copies(r, owner, p.vspace, &region, abi::DMA)
             },
         )?;
+        self.procs[blk].as_mut().unwrap().window = side.map(|g| g.window);
         self.procs[blk].as_mut().unwrap().ui_frames = console_frames;
         self.blk = Some(blk);
         self.service_started(crate::services::Which::Blk, blk);
@@ -2782,6 +2823,11 @@ impl Processes {
         }
         let p = self.procs[index].take().expect("live process");
         self.svcmgr_orphans.retain(|&i| i != index);
+        // ADR-51: its window first, while the device may still reach memory:
+        // dmaguard may tidy up through it (NVMe: the I/O queues deleted).
+        if let Some(w) = p.window {
+            self.drop_window(w);
+        }
         // Its devices stop before its memory is freed: no more DMA into frames that go to
         // others next (a NIC keeps receiving), and no interrupt nobody will clear.
         for &bdf in &p.pci {
@@ -2821,9 +2867,6 @@ impl Processes {
         }
         // Deleting the TCB stops the thread; the VSpace takes its ASID back with it. Its session
         // frames go too, so servers stop seeing them.
-        if let Some(w) = p.window {
-            self.drop_window(w);
-        }
         res::with(|r| r.free_owner(owner_of(index))).expect("free process");
         // Its own pending WAITs: their reply objects (unbound when its TCB went).
         let (mine, rest): (Vec<Waiter>, Vec<Waiter>) =
@@ -4040,6 +4083,13 @@ impl Processes {
             slots.clear();
         }
         self.procs[index].as_mut().unwrap().display = slots;
+        // ADR-51: ui's data zone in dmaguard is its framebuffer (never mapped
+        // there: dmaguard only checks that ramfb's record points into it).
+        if let (Ok(pa), Some(w)) = (&result, self.procs[index].as_ref().unwrap().window) {
+            let w = &guard_table().windows[w];
+            w.data_pa.store(*pa, Ordering::Relaxed);
+            w.data_len.store(len as u64, Ordering::Release);
+        }
         result
     }
 

@@ -9,3 +9,5 @@ libos.workspace = true
 server.workspace = true
 ipc.workspace = true
 dmacheck.workspace = true
+fw-cfg.workspace = true
+ramfb.workspace = true

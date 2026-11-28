@@ -744,8 +744,9 @@ pub mod dmaguard {
     /// Requests on `CAP_GUARD` (`Request::handle`).
     /// The control zone's physical address.
     pub const CONTROL_PA: u64 = 1;
-    /// A control object: `offset` = kind (`dmacheck`), `len` = bytes. Reply: its offset in the
-    /// control zone (zeroed, page aligned).
+    /// A control object: `offset` = kind (`dmacheck`), `len` = bytes, and above bit 32 the
+    /// offset + 1 of the driver's shadow of it in its data zone (0: none; NVMe's queues and PRP
+    /// lists). Reply: its offset in the control zone (zeroed, page aligned).
     pub const OBJECT: u64 = 2;
     /// A register write: `offset` = BAR slot << 32 | register offset, `len` = the value;
     /// `REG | width << 8` (1, 2, 4 or 8 bytes).

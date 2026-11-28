@@ -14,6 +14,8 @@
 
 extern crate alloc;
 
+mod nvme;
+mod ramfb;
 mod virtio;
 
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -53,8 +55,11 @@ pub struct Slot {
     /// Control objects made so far, and the next free byte of the control zone.
     objects: Vec<Object>,
     next: usize,
+    /// Objects the driver keeps a shadow of: physical address, shadow's offset in the data zone.
+    shadows: Vec<(u64, u64)>,
     /// Class state.
     pub virtio: virtio::State,
+    pub nvme: nvme::State,
 }
 
 impl Slot {
@@ -71,6 +76,11 @@ impl Slot {
             data: self.data(i),
             objects: &self.objects,
         }
+    }
+
+    /// The shadow of the object at `pa`, if the driver keeps one.
+    pub fn shadow_of(&self, pa: u64) -> Option<u64> {
+        self.shadows.iter().find(|s| s.0 == pa).map(|s| s.1)
     }
 
     /// The object that starts at control-zone offset `off`.
@@ -131,7 +141,7 @@ impl From<Denied> for Refused {
     }
 }
 
-struct Guard {
+pub struct Guard {
     slots: Vec<Slot>,
 }
 
@@ -152,8 +162,10 @@ impl Guard {
         Some(i)
     }
 
-    /// `OBJECT`: `len` bytes of the control zone, page aligned and zeroed.
-    fn object(&mut self, i: usize, kind: u8, len: u64) -> Result<u64, Refused> {
+    /// `OBJECT`: `len` bytes of the control zone, page aligned and zeroed; above bit 32, the
+    /// offset + 1 of the driver's shadow of it in its data zone (0: none).
+    pub fn object(&mut self, i: usize, kind: u8, len: u64) -> Result<u64, Refused> {
+        let (len, shadow) = (len & 0xffff_ffff, (len >> 32).checked_sub(1));
         let s = &mut self.slots[i];
         let pages = (len as usize).div_ceil(abi::PAGE);
         if len == 0 || s.next + pages * abi::PAGE > g::CONTROL_SIZE || s.objects.len() >= 64 {
@@ -172,6 +184,9 @@ impl Guard {
         };
         let pa = table().windows[i].control_pa.load(Relaxed) + off as u64;
         s.objects.push(Object { kind, pa, len });
+        if let Some(shadow) = shadow {
+            s.shadows.push((pa, shadow));
+        }
         Ok(off as u64)
     }
 
@@ -195,14 +210,17 @@ impl Guard {
                     g::VIRTIO_PCI | g::VIRTIO_MMIO => {
                         virtio::reg(self, i, bar, off, width, req.len)?
                     }
+                    g::NVME => nvme::reg(self, i, bar, off, width, req.len)?,
                     _ => return Err(Refused(Denied::Kind, off)),
                 }
                 write_reg(va, width, req.len);
                 Ok(0)
             }
             g::CONFIG => config(i, req.offset, req.len).map(|()| 0),
+            g::RAMFB_SHOW if class == g::RAMFB => ramfb::show(self, i, req.offset, req.len),
             g::SYNC => match class {
                 g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
+                g::NVME => nvme::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
             _ => Err(Refused(Denied::Kind, req.handle)),
@@ -250,7 +268,14 @@ impl Handler for Guard {
         // Only init's cap carries handle 1 (drivers' are minted with 0).
         if ipc::badge_handle(badge) == 1 {
             if req.handle == g::DROP && (req.offset as usize) < g::DRIVERS {
-                self.slots[req.offset as usize] = Slot::default();
+                let i = req.offset as usize;
+                let w = &table().windows[i];
+                if self.slots[i].generation == w.generation.load(Acquire)
+                    && w.class.load(Relaxed) == g::NVME
+                {
+                    nvme::release(self, i);
+                }
+                self.slots[i] = Slot::default();
                 return Reply::Now(Response::ok(0));
             }
             return Reply::Now(Response::err(Status::BadRequest));
