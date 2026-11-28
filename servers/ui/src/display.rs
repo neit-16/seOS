@@ -9,8 +9,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::Later;
 use fw_cfg::FwCfg;
-use server::Token;
 use term::{PALETTE, Term};
 
 pub const DEFAULT_WIDTH: usize = 1920;
@@ -151,7 +151,7 @@ pub struct Window {
     pub minimized: bool,
     /// Events not read yet, and the read waiting for one (surfaces).
     pub events: VecDeque<u64>,
-    pub reader: Option<Token>,
+    pub reader: Option<Later>,
     pub ticks: bool,
     /// When the user closed it (µs since boot), and whether the program let 3 s pass.
     pub closing: Option<u64>,
@@ -219,7 +219,7 @@ pub struct Greeter {
     /// What is being typed.
     pub text: String,
     /// `login`'s pending `ASK`: its badge and reply.
-    pub asker: Option<(u64, Token)>,
+    pub asker: Option<(u64, Later)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -25,10 +25,48 @@ use abi::{NOTIFY_IRQ, NOTIFY_LOG, UiPage};
 use display::{CELL_H, CELL_W, Content, Display, Mode, Popup, Rect, TASKBAR_H, TITLE_H, Window};
 use libos::sel4 as sys;
 use pl011::Pl011;
-use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 use term::Term;
 
 libos::entry!(main);
+
+/// A caller to answer later (ADR-50): its badge. The answer becomes its `Job`'s result.
+#[derive(Clone, Copy)]
+pub struct Later(u64);
+
+/// A client's call that waits (ADR-50: no caller is kept waiting): answered `Pending`, and its
+/// `result` given to the same request asked again (`key`). One per client.
+struct Job {
+    client: u64,
+    key: [u64; 4],
+    result: Option<Response>,
+}
+
+/// The caller of the request being handled (`key`) will wait: its job (any other it had
+/// goes).
+fn later(jobs: &mut Vec<Job>, key: [u64; 4], badge: u64) -> Later {
+    let client = ipc::badge_client(badge);
+    jobs.retain(|j| j.client != client);
+    jobs.push(Job {
+        client,
+        key,
+        result: None,
+    });
+    Later(badge)
+}
+
+/// The waiting call of `later`'s client ended with `r`: kept for its next ask, and the client
+/// told to ask (its ready notification).
+fn finish(jobs: &mut [Job], later: Later, r: Response) {
+    let client = ipc::badge_client(later.0);
+    if let Some(j) = jobs
+        .iter_mut()
+        .find(|j| j.client == client && j.result.is_none())
+    {
+        j.result = Some(r);
+        server::ready(client);
+    }
+}
 
 /// Typed input not yet read: finished lines end with b'\n', the line being edited follows.
 const INPUT: usize = 2048;
@@ -49,7 +87,7 @@ struct Tty {
     /// Finished lines in `input` (line mode).
     lines: usize,
     /// The foreground program's pending read: (badge, token, offset, max length).
-    reader: Option<(u64, Token, usize, usize)>,
+    reader: Option<(u64, Later, usize, usize)>,
     /// The window was closed: reads and writes fail with `Closed`.
     open: bool,
     /// A program that armed this stdin (`poll::ARM`, ADR-30) and waits for input.
@@ -104,7 +142,10 @@ struct Ui {
     /// them; and who waits for one.
     mice: VecDeque<u64>,
     mouse_client: Option<usize>,
-    mouse_reader: Option<(u64, Token)>,
+    mouse_reader: Option<(u64, Later)>,
+    /// Calls that wait (ADR-50), one per client, and the request being handled (`Job::key`).
+    jobs: Vec<Job>,
+    asking: [u64; 4],
     /// When the USB interrupt behind the typed bytes not yet delivered came (latency).
     key_t0: Option<u64>,
     /// The same, until the screen shows what the keys changed.
@@ -130,7 +171,7 @@ struct Ui {
     /// The desktop's session leader, the requests it has not read yet and its waiting read.
     session: Option<usize>,
     requests: VecDeque<u64>,
-    request_reader: Option<Token>,
+    request_reader: Option<Later>,
     clipboard: Vec<u8>,
     /// When the user last launched an application (`app_open_us`).
     launch_t0: Option<u64>,
@@ -384,7 +425,7 @@ impl Ui {
 
     /// Hands the oldest finished line (raw: every byte) to terminal `tty`'s foreground
     /// program if it is waiting for one.
-    fn deliver(&mut self, ctx: &mut Ctx, tty: usize) {
+    fn deliver(&mut self, _ctx: &mut Ctx, tty: usize) {
         let fg = self.foreground(tty);
         let raw = self.raw(fg);
         let Some(t) = self.ttys[tty].as_mut() else {
@@ -421,7 +462,7 @@ impl Ui {
             n
         };
         t.reader = None;
-        ctx.respond(token, Response::ok(n as u64));
+        finish(&mut self.jobs, token, Response::ok(n as u64));
         self.latency("usb_key_latency_us");
     }
 
@@ -463,6 +504,48 @@ impl Ui {
 
     /// Processes that ended (`UiPage::ended`, set by `init`): their raw mode, pending reads,
     /// windows and terminals go, so a new process reusing the index starts clean.
+    /// The client's waiting call, if `key` is the same request asked again: its result, or
+    /// `Pending` still. Another request gives it up, and frees what it waited in.
+    fn answer(&mut self, client: u64, key: [u64; 4]) -> Option<Response> {
+        let i = self.jobs.iter().position(|j| j.client == client)?;
+        if self.jobs[i].key == key {
+            let r = self.jobs[i].result;
+            if r.is_some() {
+                self.jobs.remove(i);
+            }
+            return Some(r.unwrap_or(Response::err(Status::Pending)));
+        }
+        self.jobs.remove(i);
+        self.forget_waiter(client);
+        None
+    }
+
+    /// Whatever `client` waits in (a read, the mouse, the next request, a question) is free.
+    fn forget_waiter(&mut self, client: u64) {
+        let mine = |l: &Later| ipc::badge_client(l.0) == client;
+        for t in self.ttys.iter_mut().flatten() {
+            if t.reader.as_ref().is_some_and(|r| mine(&r.1)) {
+                t.reader = None;
+            }
+        }
+        if self.mouse_reader.as_ref().is_some_and(|r| mine(&r.1)) {
+            self.mouse_reader = None;
+        }
+        if self.request_reader.as_ref().is_some_and(mine) {
+            self.request_reader = None;
+        }
+        if let Some(d) = self.display.as_mut() {
+            for w in &mut d.windows {
+                if w.reader.as_ref().is_some_and(mine) {
+                    w.reader = None;
+                }
+            }
+            if d.greeter.asker.as_ref().is_some_and(|a| mine(&a.1)) {
+                d.greeter.asker = None;
+            }
+        }
+    }
+
     fn forget_ended(&mut self, ctx: &mut Ctx) {
         let mut changed = false;
         for (w, word) in self.page.ended.iter().enumerate() {
@@ -470,6 +553,7 @@ impl Ui {
             while bits != 0 {
                 let client = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
+                self.jobs.retain(|j| j.client != client as u64);
                 self.client_ended(ctx, client);
                 changed = true;
             }
@@ -486,14 +570,14 @@ impl Ui {
             if let Some((badge, token, _, _)) = t.reader
                 && ipc::badge_client(badge) as usize == client
             {
-                ctx.respond(token, Response::err(Status::Closed));
+                finish(&mut self.jobs, token, Response::err(Status::Closed));
                 t.reader = None;
             }
         }
         if let Some((badge, token)) = self.mouse_reader
             && ipc::badge_client(badge) as usize == client
         {
-            ctx.respond(token, Response::err(Status::Closed));
+            finish(&mut self.jobs, token, Response::err(Status::Closed));
             self.mouse_reader = None;
         }
         if self.mouse_client == Some(client) {
@@ -511,13 +595,13 @@ impl Ui {
             // Its surface memory is already gone: it must not be drawn again.
             while let Some(i) = d.windows.iter().position(|w| w.client == client) {
                 if let Some(token) = d.remove(i).reader {
-                    ctx.respond(token, Response::err(Status::Closed));
+                    finish(&mut self.jobs, token, Response::err(Status::Closed));
                 }
             }
             if let Some((badge, token)) = d.greeter.asker
                 && ipc::badge_client(badge) as usize == client
             {
-                ctx.respond(token, Response::err(Status::Closed));
+                finish(&mut self.jobs, token, Response::err(Status::Closed));
                 d.greeter.asker = None;
             }
         }
@@ -530,11 +614,11 @@ impl Ui {
     }
 
     /// Terminal `tty`'s window was closed (or its opener ended): it no longer reads or writes.
-    fn close_tty(&mut self, ctx: &mut Ctx, tty: usize) {
+    fn close_tty(&mut self, _ctx: &mut Ctx, tty: usize) {
         if let Some(t) = self.ttys[tty].as_mut() {
             t.open = false;
             if let Some((_, token, _, _)) = t.reader.take() {
-                ctx.respond(token, Response::err(Status::Closed));
+                finish(&mut self.jobs, token, Response::err(Status::Closed));
             }
         }
         if let Some(d) = self.display.as_mut()
@@ -604,12 +688,12 @@ impl Ui {
         top
     }
 
-    fn push_event(&mut self, ctx: &mut Ctx, i: usize, ev: u64) {
+    fn push_event(&mut self, _ctx: &mut Ctx, i: usize, ev: u64) {
         let Some(w) = self.display.as_mut().and_then(|d| d.windows.get_mut(i)) else {
             return;
         };
         match w.reader.take() {
-            Some(token) => ctx.respond(token, Response::ok(ev)),
+            Some(token) => finish(&mut self.jobs, token, Response::ok(ev)),
             None => {
                 if w.events.len() == 64 {
                     w.events.pop_front();
@@ -619,16 +703,16 @@ impl Ui {
         }
     }
 
-    fn push_request(&mut self, ctx: &mut Ctx, req: u64) {
+    fn push_request(&mut self, _ctx: &mut Ctx, req: u64) {
         match self.request_reader.take() {
-            Some(token) => ctx.respond(token, Response::ok(req)),
+            Some(token) => finish(&mut self.jobs, token, Response::ok(req)),
             None => self.requests.push_back(req),
         }
     }
 
     /// `ui::SURFACE` from `client`: memory from `init` (charged to the client), then the
     /// window goes on top with the focus. Its old surface is replaced (a resize).
-    fn new_surface(&mut self, ctx: &mut Ctx, badge: u64, arg: u64, title_len: usize) -> Response {
+    fn new_surface(&mut self, _ctx: &mut Ctx, badge: u64, arg: u64, title_len: usize) -> Response {
         let client = ipc::badge_client(badge) as usize;
         let field = |i: u32| (arg >> (16 * i)) as u16;
         let (w, h) = (field(0) as i32, field(1) as i32);
@@ -652,7 +736,7 @@ impl Ui {
         }
         if let Err(e) = init().call(Op::Control, abi::init::SURFACE, client as u64, len as u64) {
             if let Some(token) = old.and_then(|o| o.reader) {
-                ctx.respond(token, Response::err(Status::Closed));
+                finish(&mut self.jobs, token, Response::err(Status::Closed));
             }
             d.compose(d.taskbar());
             return Response::err(match e {
@@ -704,7 +788,7 @@ impl Ui {
 
     /// Requests on a surface handle: `read` (the next event), `control` `DAMAGE` / `TICKS`,
     /// `close`.
-    fn surface_request(&mut self, ctx: &mut Ctx, badge: u64, req: &Request) -> Reply {
+    fn surface_request(&mut self, _ctx: &mut Ctx, badge: u64, req: &Request) -> Reply {
         let client = ipc::badge_client(badge) as usize;
         let Some(d) = self.display.as_mut() else {
             return Reply::Now(Response::err(Status::BadHandle));
@@ -725,11 +809,9 @@ impl Ui {
                 if w.reader.is_some() {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 }
-                let Some(token) = ctx.defer() else {
-                    return Reply::Now(Response::err(Status::WouldBlock));
-                };
+                let token = later(&mut self.jobs, self.asking, badge);
                 w.reader = Some(token);
-                Reply::Later
+                Reply::Now(Response::err(Status::Pending))
             }
             Op::Control if req.handle == abi::ui::DAMAGE => {
                 let a = req.offset;
@@ -754,7 +836,7 @@ impl Ui {
             }
             Op::Close => {
                 if let Some(token) = d.remove(i).reader {
-                    ctx.respond(token, Response::err(Status::Closed));
+                    finish(&mut self.jobs, token, Response::err(Status::Closed));
                 }
                 let _ = init().call(Op::Control, abi::init::SURFACE, client as u64, 0);
                 self.focus_changed();
@@ -905,11 +987,11 @@ impl Ui {
         Response::ok(0)
     }
 
-    fn leave_desktop(&mut self, ctx: &mut Ctx) {
+    fn leave_desktop(&mut self, _ctx: &mut Ctx) {
         self.session = None;
         self.requests.clear();
         if let Some(token) = self.request_reader.take() {
-            ctx.respond(token, Response::err(Status::Closed));
+            finish(&mut self.jobs, token, Response::err(Status::Closed));
         }
         if let Some(d) = self.display.as_mut()
             && d.mode == Mode::Desktop
@@ -934,9 +1016,7 @@ impl Ui {
         if d.greeter.asker.is_some() {
             return Reply::Now(Response::err(Status::WouldBlock));
         }
-        let Some(token) = ctx.defer() else {
-            return Reply::Now(Response::err(Status::WouldBlock));
-        };
+        let token = later(&mut self.jobs, self.asking, badge);
         let (label, message) = text.split_once('\n').unwrap_or((&text, ""));
         let g = &mut d.greeter;
         (g.label, g.message, g.secret) = (label.into(), message.into(), secret);
@@ -958,12 +1038,12 @@ impl Ui {
                 self.greeter_key(ctx, b);
             }
         }
-        Reply::Later
+        Reply::Now(Response::err(Status::Pending))
     }
 
     /// A typed byte on the login screen. Names are echoed to the serial port, so a serial
     /// console logs in as before; secrets are not.
-    fn greeter_key(&mut self, ctx: &mut Ctx, b: u8) {
+    fn greeter_key(&mut self, _ctx: &mut Ctx, b: u8) {
         let Some(d) = self.display.as_mut() else {
             return;
         };
@@ -978,7 +1058,7 @@ impl Ui {
                 if let Some((badge, token)) = g.asker.take() {
                     let n = g.text.len().min(abi::SHM_UI_SIZE);
                     server::shm(badge)[..n].copy_from_slice(&g.text.as_bytes()[..n]);
-                    ctx.respond(token, Response::ok(n as u64));
+                    finish(&mut self.jobs, token, Response::ok(n as u64));
                     if !g.secret {
                         g.user = core::mem::take(&mut g.text);
                     }
@@ -1054,7 +1134,7 @@ impl Ui {
         }
         let ev = pack(x, y, m.buttons, m.wheel);
         if let Some((_, token)) = self.mouse_reader.take() {
-            ctx.respond(token, Response::ok(ev));
+            finish(&mut self.jobs, token, Response::ok(ev));
             self.key_t0 = Some(t0);
             self.latency("usb_mouse_latency_us");
             return;
@@ -1500,8 +1580,8 @@ impl Ui {
     }
 }
 
-impl Handler for Ui {
-    fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+impl Ui {
+    fn request_inner(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
         let (offset, len) = (req.offset as usize, req.len as usize);
         // Reads and writes use the session region; controls carry values in `offset`.
         if matches!(req.op, Op::Read | Op::Write)
@@ -1601,11 +1681,9 @@ impl Handler for Ui {
                 if let Some(r) = self.requests.pop_front() {
                     return Reply::Now(Response::ok(r));
                 }
-                let Some(token) = ctx.defer() else {
-                    return Reply::Now(Response::err(Status::WouldBlock));
-                };
+                let token = later(&mut self.jobs, self.asking, badge);
                 self.request_reader = Some(token);
-                Reply::Later
+                Reply::Now(Response::err(Status::Pending))
             }
             Op::Control if stdin && req.handle == abi::ui::ASK => {
                 self.ask(ctx, badge, req.offset & 1 != 0, len)
@@ -1655,11 +1733,9 @@ impl Handler for Ui {
                 if self.mouse_reader.is_some() {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 }
-                let Some(token) = ctx.defer() else {
-                    return Reply::Now(Response::err(Status::WouldBlock));
-                };
+                let token = later(&mut self.jobs, self.asking, badge);
                 self.mouse_reader = Some((badge, token));
-                Reply::Later
+                Reply::Now(Response::err(Status::Pending))
             }
             Op::Read if stdin => {
                 let Some(t) = self.ttys[tty].as_mut() else {
@@ -1668,15 +1744,36 @@ impl Handler for Ui {
                 if t.reader.is_some() {
                     return Reply::Now(Response::err(Status::WouldBlock));
                 }
-                let Some(token) = ctx.defer() else {
-                    return Reply::Now(Response::err(Status::WouldBlock));
-                };
+                let token = later(&mut self.jobs, self.asking, badge);
                 t.reader = Some((badge, token, offset, len));
                 self.deliver(ctx, tty);
-                Reply::Later
+                Reply::Now(Response::err(Status::Pending))
             }
             _ => Reply::Now(Response::err(Status::BadRequest)),
         }
+    }
+}
+
+impl Handler for Ui {
+    fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        let (client, key) = (
+            ipc::badge_client(badge),
+            [req.op as u64, req.handle, req.offset, req.len],
+        );
+        if let Some(r) = self.answer(client, key) {
+            return Reply::Now(r);
+        }
+        self.asking = key;
+        let reply = self.request_inner(ctx, badge, req);
+        // A waiting call may be done at once (a line typed ahead): its result now.
+        if matches!(&reply, Reply::Now(r) if r.status == Status::Pending)
+            && let Some(r) = self
+                .answer(client, key)
+                .filter(|r| r.status != Status::Pending)
+        {
+            return Reply::Now(r);
+        }
+        reply
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
@@ -1737,6 +1834,8 @@ fn main(args: libos::Args) -> i64 {
         mice: VecDeque::new(),
         mouse_client: None,
         mouse_reader: None,
+        jobs: Vec::new(),
+        asking: [0; 4],
         key_t0: None,
         screen_t0: None,
         printed: Vec::new(),
