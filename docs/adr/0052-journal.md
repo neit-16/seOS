@@ -1,6 +1,6 @@
 # ADR-52: an ext3 journal for the system partition
 
-**Status:** Proposed.
+**Status:** Accepted.
 
 ## Context
 
@@ -58,7 +58,7 @@
   - Each metadata block is written twice (journal, then home).
   - Each flush writes three blocks more: commit, and the journal superblock twice.
   - Each step waits for the one before.
-  - the earlier report measures `fs` write speed.
+  - Measured: 8 MiB written and synced 7 % slower than on ext2; 1,000 files created and synced, no slower.
 - **The disk must be ext3:** the image is made so. An ext2 partition still mounts and works as before, without crash safety.
 - **No disk write cache flush command** between steps. QEMU's NVMe has finished a write when it completes it, and so has VirtualBox's (the host file). A disk with a volatile cache would need NVMe Flush between steps; noted in `known-limits.md`.
 - **The cache is four pages smaller** (the staging pages).
