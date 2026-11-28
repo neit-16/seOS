@@ -84,7 +84,7 @@ impl Vfs for ext2::Ext2<Cache> {
         ext2::Ext2::read(self, ino, pos, buf)
     }
     fn write(&mut self, ino: u32, pos: u64, data: &[u8], now: u32) -> Result<usize, Error> {
-        ext2::Ext2::write(self, ino, pos, data, now)
+        again(self, |fs| ext2::Ext2::write(fs, ino, pos, data, now))
     }
     fn truncate(&mut self, ino: u32, size: u64, now: u32) -> Result<(), Error> {
         ext2::Ext2::truncate(self, ino, size, now)
@@ -101,10 +101,10 @@ impl Vfs for ext2::Ext2<Cache> {
         ext2::Ext2::readdir(self, ino, pos)
     }
     fn create(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
-        ext2::Ext2::create(self, dir, name, owner, now)
+        again(self, |fs| ext2::Ext2::create(fs, dir, name, owner, now))
     }
     fn mkdir(&mut self, dir: u32, name: &str, owner: Owner, now: u32) -> Result<u32, Error> {
-        ext2::Ext2::mkdir(self, dir, name, owner, now)
+        again(self, |fs| ext2::Ext2::mkdir(fs, dir, name, owner, now))
     }
     fn set_attr(
         &mut self,
@@ -154,7 +154,10 @@ impl Vfs for ext2::Ext2<Cache> {
     }
     fn sync(&mut self) -> Result<(), Error> {
         ext2::Ext2::sync(self)?;
-        self.blocks_mut().flush().map_err(|_| Error::Io)
+        self.blocks_mut().flush().map_err(|_| Error::Io)?;
+        // ADR-52: committed: blocks freed before it may be given out again.
+        ext2::Ext2::committed(self);
+        Ok(())
     }
     fn statfs(&self) -> (u64, u64) {
         let (total, free) = ext2::Ext2::statfs(self);
@@ -618,5 +621,20 @@ impl Vfs for RamFs {
     }
     fn statfs(&self) -> (u64, u64) {
         (self.limit as u64, (self.limit - self.used) as u64)
+    }
+}
+
+/// ADR-52: blocks freed since the last commit are held back. On a disk full but
+/// for those, the operation commits and tries once more.
+fn again<T>(
+    fs: &mut ext2::Ext2<Cache>,
+    op: impl Fn(&mut ext2::Ext2<Cache>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    match op(fs) {
+        Err(Error::NoSpace) => {
+            Vfs::sync(fs)?;
+            op(fs)
+        }
+        r => r,
     }
 }

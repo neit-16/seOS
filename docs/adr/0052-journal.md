@@ -26,7 +26,9 @@
   5. The journal superblock, empty.
 - **A crash before step 3 completes** replays nothing: the metadata is as it was, and new data blocks are unreferenced or overwrite a file's own blocks.
 - **A crash after step 3** replays the copies at the next mount.
-- **Every transaction is checkpointed before the next.** The journal holds at most one transaction, and seOS needs no revoke records: a block freed and reused cannot be replayed over its new contents.
+- **Every transaction is checkpointed before the next.** The journal holds at most one transaction, so a replay never writes an old copy over a block's newer contents.
+- **A freed block is held until its transaction commits** (`Ext2::committed`). File data goes home before the commit, so a block freed and given to a file at once could take the file's data while the last committed metadata still has it as a directory's. The power cut test found exactly that: "directory corrupted". JBD2 keeps the same rule. On a disk full but for held blocks, `fs` commits and tries once more.
+- **A transaction commits only between requests.** When the cache has to make room it writes file data (always safe) and replaces modified metadata last. `fs` commits once metadata fills a quarter of the cache. The first power cut test found a commit in the middle of a request, without the file system's counts: a block bitmap and free counts that did not match.
 - **Size:** a transaction is at most the cache (2,024 KiB, 506 blocks), so it always fits the 4 MiB journal. If one did not fit, the flush would write without the journal.
 - **Escape:** a copy whose first word is the journal's magic number is written with it zeroed, and its tag says so (JBD2's escape).
 
@@ -45,7 +47,7 @@
 - Finer grain (one file's blocks only) would save writes but not change what survives.
 
 ### Checks
-- **Host test** (`crates/ext2`): a flush is crashed in every step, with several subsets of each step's writes (a disk finishes a step's writes in any order). After seOS's replay, and after `e2fsck`'s own (`-E journal_only`, nothing else repaired), `e2fsck -fn` is clean and a file of the flush before reads back whole.
+- **Host test** (`crates/ext2`): a flush that also frees a directory's blocks and writes new files is crashed in every step, with several subsets of each step's writes (a disk finishes a step's writes in any order). After seOS's replay, and after `e2fsck`'s own (`-E journal_only`, nothing else repaired), `e2fsck -fn` is clean and a file of the flush before reads back whole.
   - Without the journal, `e2fsck` catches 5 of 5 such partial writes.
 - **`host_check`** (the suites): the host replays the journal (`-E journal_only`), then `e2fsck -fn` must be clean. `-fy` exit code 1 would hide repairs.
 - **`power-cut-writes`:** three power cuts in the middle of `fsload`'s churn on the same disk, each at a different moment. After each, the host check is clean and a file `sync`ed before is whole. Each next boot replays what the last cut left.

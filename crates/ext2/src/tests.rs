@@ -671,6 +671,13 @@ fn journal_survives_a_crash_at_every_phase() {
     let kept = fs.create(docs, "kept.txt", ME, now).unwrap();
     let kept_data = pattern(100_000, 7);
     fs.write(kept, 0, &kept_data, now).unwrap();
+    // A directory the next flush removes: its blocks freed there must not be reused for file
+    // data written before that flush commits (the power cut test found it).
+    let gone = fs.mkdir(ROOT, "gone", DIR, now).unwrap();
+    for i in 0..40 {
+        fs.create(gone, &format!("entry-with-a-long-name-{i:03}"), ME, now)
+            .unwrap();
+    }
     let phases = flush_phases(&mut fs);
     assert_eq!(phases.len(), 5, "metadata changed: a transaction");
     let mut disk = fs.blocks_mut().disk.clone();
@@ -682,6 +689,12 @@ fn journal_survives_a_crash_at_every_phase() {
     // growing, a removal, a truncation, a rename.
     let mut fs = Ext2::mount(Mem::new(disk.clone())).unwrap();
     let docs = fs.resolve("/docs").unwrap();
+    let gone = fs.resolve("/gone").unwrap();
+    for i in 0..40 {
+        fs.unlink(gone, &format!("entry-with-a-long-name-{i:03}"), now)
+            .unwrap();
+    }
+    fs.rmdir(ROOT, "gone", now).unwrap();
     for i in 0..120 {
         let f = fs.create(docs, &format!("n{i:03}"), ME, now).unwrap();
         fs.write(f, 0, &pattern(5000, i as u8), now).unwrap();

@@ -200,6 +200,12 @@ pub struct Ext2<B: Blocks> {
     groups: Vec<Group>,
     /// Superblock or group descriptors changed; written back by `sync`.
     meta_dirty: bool,
+    /// ADR-52: blocks freed since the last committed transaction (`committed`).
+    /// Not given out again until then: as file data they would be written before the commit,
+    /// over what the committed metadata still says they hold (JBD2 keeps the same rule).
+    held: alloc::collections::BTreeSet<u32>,
+    /// It has a journal (only then are freed blocks `held`).
+    journaled: bool,
 }
 
 impl<B: Blocks> Ext2<B> {
@@ -216,6 +222,7 @@ impl<B: Blocks> Ext2<B> {
             fs = Self::load(blocks)?.0;
         }
         fs.blocks.journal(journal);
+        fs.journaled = true;
         // Using the journal, as Linux marks it while mounted (`needs_recovery`).
         let sb = fs.blocks.get(0)?;
         let incompat = u32_at(&sb[1024..], 96);
@@ -255,6 +262,8 @@ impl<B: Blocks> Ext2<B> {
             },
             groups: Vec::new(),
             meta_dirty: false,
+            held: alloc::collections::BTreeSet::new(),
+            journaled: false,
             blocks,
         };
         if fs.blocks_per_group == 0 || fs.inodes_per_group == 0 || fs.inode_size < 128 {
@@ -319,6 +328,12 @@ impl<B: Blocks> Ext2<B> {
     /// Total and free blocks.
     pub fn statfs(&self) -> (u64, u64) {
         (self.blocks_count as u64, self.free_blocks as u64)
+    }
+
+    /// ADR-52: the caller's last flush committed: blocks freed before it may be
+    /// given out again.
+    pub fn committed(&mut self) {
+        self.held.clear();
     }
 
     /// Writes the superblock and group descriptors back if they changed.
@@ -486,11 +501,14 @@ impl<B: Blocks> Ext2<B> {
 
     /// Takes the first clear bit of `bitmap`'s first `count` at or after `from`, else before it;
     /// whole bytes of set bits are skipped.
+    /// The first clear bit of `bitmap` from `from` (wrapping), set; `base`: the bitmap is a
+    /// block group's, whose block `base + i` is skipped while `held`.
     fn alloc_in_bitmap(
         &mut self,
         bitmap: u32,
         count: u32,
         from: u32,
+        base: Option<u32>,
     ) -> Result<Option<u32>, Error> {
         let b = self.blocks.get(bitmap as u64)?;
         let count = count as usize;
@@ -502,7 +520,9 @@ impl<B: Blocks> Ext2<B> {
                     i += 8;
                     continue;
                 }
-                if b[i / 8] & (1 << (i % 8)) == 0 {
+                if b[i / 8] & (1 << (i % 8)) == 0
+                    && !base.is_some_and(|base| self.held.contains(&(base + i as u32)))
+                {
                     b[i / 8] |= 1 << (i % 8);
                     self.blocks.dirty(bitmap as u64);
                     return Ok(Some(i as u32));
@@ -531,7 +551,8 @@ impl<B: Blocks> Ext2<B> {
                 .blocks_per_group
                 .min(self.blocks_count - g as u32 * self.blocks_per_group);
             let (bitmap, hint) = (self.groups[g].block_bitmap, self.groups[g].block_hint);
-            if let Some(i) = self.alloc_in_bitmap(bitmap, count, hint)? {
+            let base = Some(g as u32 * self.blocks_per_group);
+            if let Some(i) = self.alloc_in_bitmap(bitmap, count, hint, base)? {
                 self.groups[g].block_hint = i + 1;
                 self.groups[g].free_blocks -= 1;
                 self.free_blocks -= 1;
@@ -549,6 +570,9 @@ impl<B: Blocks> Ext2<B> {
         let g = (block / self.blocks_per_group) as usize;
         let i = block % self.blocks_per_group;
         self.free_in_bitmap(self.groups[g].block_bitmap, i)?;
+        if self.journaled {
+            self.held.insert(block);
+        }
         self.groups[g].block_hint = self.groups[g].block_hint.min(i);
         self.groups[g].free_blocks += 1;
         self.free_blocks += 1;
@@ -564,7 +588,7 @@ impl<B: Blocks> Ext2<B> {
                 continue;
             }
             if let Some(i) =
-                self.alloc_in_bitmap(self.groups[g].inode_bitmap, self.inodes_per_group, 0)?
+                self.alloc_in_bitmap(self.groups[g].inode_bitmap, self.inodes_per_group, 0, None)?
             {
                 self.groups[g].free_inodes -= 1;
                 self.free_inodes -= 1;
