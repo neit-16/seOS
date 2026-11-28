@@ -307,5 +307,8 @@ fn lspci() -> i64 {
             .collect();
         print!("{line}{}\n", bars.concat());
     }
+    // ADR-51: how devices' DMA is confined. No IOMMU seL4 can drive on
+    // these machines (ADR-45), so always dmaguard.
+    println!("DMA: confined by dmaguard (no IOMMU)");
     0
 }

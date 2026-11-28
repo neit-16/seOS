@@ -34,21 +34,31 @@
 
 ### Per class
 - **virtio** (`nic`, `devices`'s rng; PCI and MMIO transports): `drivers/virtio-net`'s `Transport` writes through `dmaguard`; its `Hal` hands out shadow pages for descriptor table and available ring, control pages for the used ring. `SYNC` copies new available entries and the descriptors they reach, then notifies if the device asks (`dmaguard` reads the real used ring's flags).
-- **NVMe** (`blk`): submission queues shadowed; a PRP list behind PRP2 copied into a control page of that queue slot; admin opcodes Identify, Create/Delete I/O queue, Set Features; I/O opcodes Read, Write, Flush.
-- **xHCI** (`usb`): command and transfer rings shadowed (link TRBs only to the start of the same ring); input contexts copied and checked on Address Device, Configure Endpoint, Evaluate Context (dequeue pointers: transfer rings of this driver); DCBAA, output contexts, ERST and scratchpad pages owned by `dmaguard`; `ERDP` must point inside the event ring.
-- **fw-cfg** (`ui`): `FWCFG_DMA` (selector, buffer offset, length, read or write): `dmaguard` fills the access record and writes the address register.
+- **NVMe** (`blk`): submission queues shadowed; a PRP list behind PRP2 copied into the control page of PRP lists, at its command id; admin opcodes Identify, Create and Delete I/O queue; I/O opcodes Read, Write, Flush on namespace 1. The admin queue's size and addresses are checked when `CC.EN` is set (64-byte and 16-byte entries only); submission tail doorbells are `dmaguard`'s, completion head doorbells free.
+  - **The block size is the controller's word, never the driver's.** An I/O command's length is (blocks) × 2^LBADS: a driver claiming smaller blocks than the disk's would have the device move more than was checked. `dmaguard` reads LBADS from the identify page (a control object the controller wrote) when the last Identify it showed was namespace 1's; otherwise I/O is refused.
+- **xHCI** (`usb`): command and transfer rings shadowed (link TRBs only to the start of the same ring); input contexts copied and checked on Address Device, Configure Endpoint, Evaluate Context (dequeue pointers: transfer rings of this driver, no streams); the DCBAA shadowed (entry 0: the scratchpad array; the others: output contexts); output contexts and the event ring control objects read in place; ERST and scratchpad made by `dmaguard`.
+  - **64-bit address registers** (`CRCR`, `DCBAAP`, `ERSTBA`, `ERDP`) are written as two halves (VirtualBox, ADR-24): `dmaguard` keeps the low half and writes both once the high half comes and the whole address is checked. `ERSTSZ` at most 1 (the one segment `dmaguard` describes).
+  - **Doorbells are free**: a TRB not shown by `SYNC` has the wrong cycle bit in the real ring, so the controller does not run it. A reused ring is cleared first.
+- **ramfb** (`ui`, through fw-cfg): `ramfb`'s record holds the framebuffer's physical address, which the display then reads. `ui` asks `RAMFB_SHOW` (offset in its framebuffer, width, height): `dmaguard` checks the framebuffer lies in `ui`'s framebuffer (its data zone), writes the record through fw-cfg's DMA interface from a control object, and alone maps fw-cfg's registers.
 
 ### Life cycle
-- `dmaguard` is a passive server (ADR-50) started by `init` before the drivers; it holds the BARs and the control zones, and maps each driver's data zone.
-- A driver that ends: `init` stops bus mastering (as today) and tells `dmaguard`, which resets the device and frees the driver's objects. `dmaguard` itself ending: every DMA driver is restarted after it.
+- `dmaguard` is a passive server (ADR-50), started by `init` first (before `ui`, which asks it for its screen). It never prints: its console would be `ui`, which may be waiting on it. A refusal is a record in a page `init` reads (`Reports`) and a signal on `init`'s own notification: `init` logs it and ends the driver.
+- **Windows.** `init` describes each driver in a `Window` of a table `dmaguard` reads (class, data zone, control zone, BARs, configuration page) and maps them into `dmaguard`'s window for it. The control zone is 256 KiB, contiguous, the driver's (it goes when the driver goes); the copies mapped in `dmaguard` are the driver's too, the page tables `dmaguard`'s.
+- **A driver ends.** `init` clears its window first (further requests are refused), then calls `DROP`, which returns once any request of it `dmaguard` was handling is done; only then does `init` stop bus mastering and free the driver. `dmaguard` tidies up in `DROP`: for NVMe it deletes the I/O queues through the admin queue (QEMU's reset would leave their completions uncounted, ADR-48), which the next `blk` used to do through a queue that is now gone.
+- **`dmaguard` ends.** It is started again, then every driver with a window ends and starts again (their windows went with it).
 - No SMMU on these VMs, so `dmaguard` is always the mechanism; `lspci` says so.
 
 ### Verification
 - The checks are pure functions over byte arrays (`crates/dmacheck`), proven with Kani (ADR-45): for every input, an accepted entry has every address field inside the allowed ranges. They run in `cargo xtask check`.
 
+### What the drivers changed
+- **virtio** (`drivers/virtio-net`): its `Transport` writes through `dmaguard`; `virtio-drivers`' own transports are kept for reads only and never dropped (their `Drop` resets the device with a write of its own). `virtio-drivers` sizes BARs by writing all ones to them: the driver's `Config` answers that probe from `init`'s BAR lengths. QEMU's virtio-mmio card runs as version 2 (`force-legacy=false`): the legacy layout puts the used ring in the same area as the descriptors. `SYNC` comes with the crate's notifications and after each batch of `nic` (the crate skips notifying while the device says so).
+- **`nvme`, `xhci`**: a `Guard` trait (`write`, `object`, `sync`, `control`) that `blk` and `usb` implement with `CAP_GUARD` calls; the crates stay free of the system.
+- **`resource`**: cap copies counted per owner; the spawn and exit leak check missed a driver's new copies (`dmaguard`'s mappings) when it started meanwhile.
+
 ## Consequences
 
 - A driver with a bug, or taken over, can no longer make its device write outside its own zones. A device that DMAs at will (the hypervisor's own code) is out of reach: only an IOMMU stops that; recorded in `known-limits.md`.
-- One IPC per batch and per register write. Criteria: `net_tcp_mbps` ≥ 20, `fs_read_mbps` at most 15 % lower.
+- One IPC per batch and per register write. Criteria: `net_tcp_mbps` ≥ 20, `fs_read_mbps` at most 15 % lower. Start-up writes many registers: `usb: ready` 82 → 232 ms on QEMU (limit 2 s).
 - `dmaguard` must know each descriptor format: three classes and fw-cfg, small checkers.
 - One more system process (10).

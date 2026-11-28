@@ -4218,6 +4218,8 @@ fn demo_steps<'a>(
         // PCIe bus 0 enumerated by devices; both VMs have an NVMe disk.
         Step::Send("lspci\r"),
         Step::Expect("NVMe"),
+        // which mechanism confines DMA.
+        Step::Expect("DMA: confined by dmaguard"),
         Step::Expect("> "),
         // Garbage must not hurt the shell: unknown escapes, control bytes, an open quote.
         Step::Send("\x1b[99~\x1b[Z\x1bOQ\x02\x07\x7f\x7f\"unclosed\r"),

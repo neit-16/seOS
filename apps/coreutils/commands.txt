@@ -9,6 +9,7 @@ cp	copy a file: cp <from> <to>
 date	current date and time (UTC)
 df	disk size and free space
 dig	ask a DNS server: dig [@server] name [A|AAAA|CNAME|MX|TXT|NS|SOA|PTR|SRV|ANY]
+dmatest	test builds, root: a driver asks its card for memory outside its zone; dmaguard must refuse
 echo	print its arguments
 edit	edit a text file: edit <file>
 env	print the environment

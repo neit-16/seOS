@@ -278,12 +278,19 @@ pub fn release(guard: &mut Guard, i: usize) {
         if let Some(va) = reg_va(i, 0, DOORBELLS, 4) {
             write_reg(va, 4, tail as u64);
         }
-        // Its completion: an entry with its command id (dword 3, low half).
+        // Its completion: an entry with its command id (dword 3, low half). Read, it is counted
+        // out (the admin completion head doorbell): a completion left unread when the next
+        // driver resets the controller would hold the INTx line up for good (ADR-48).
         'wait: for _ in 0..2_000_000 {
             for e in 0..cqs as usize {
                 // SAFETY: the admin completion queue, a control object mapped here.
                 let dw3 = unsafe { core::ptr::read_volatile((cq + e * 16 + 12) as *const u32) };
                 if dw3 & 0xffff == cid {
+                    if let Ok(stride) = stride(i)
+                        && let Some(va) = reg_va(i, 0, DOORBELLS + (1 << stride), 4)
+                    {
+                        write_reg(va, 4, (e as u64 + 1) % cqs);
+                    }
                     break 'wait;
                 }
             }

@@ -367,6 +367,16 @@ impl<'m, K: Kernel> Allocator<'m, K> {
         self.slots_free
     }
 
+    /// Slots holding untyped pieces (free or split). pieces split off keep their
+    /// slots (no merging), so a leak check counts them with the free ones: a device's first
+    /// frames (a driver starting meanwhile) split device memory without leaking anything.
+    pub fn slots_in_pieces(&self) -> usize {
+        self.meta
+            .iter()
+            .filter(|m| matches!(m.state(), State::FreeUntyped | State::Parent))
+            .count()
+    }
+
     pub fn kind_count(&self, kind: usize) -> u32 {
         self.kinds[kind]
     }

@@ -75,12 +75,13 @@ fn spawn_exit_churn(pm: &mut Processes) {
     let others = pm.live_owners();
     let total = || {
         res::with(|r| {
-            others
-                .iter()
-                .fold((r.ram_free(), r.slots_free()), |(ram, slots), &o| {
+            others.iter().fold(
+                (r.ram_free(), r.slots_free() + r.slots_in_pieces()),
+                |(ram, slots), &o| {
                     let s = r.owner(o);
                     (ram + s.used, slots + s.objects as usize + s.copies as usize)
-                })
+                },
+            )
         })
     };
     let before = total();
