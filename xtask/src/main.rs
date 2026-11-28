@@ -191,6 +191,8 @@ const BUDGETS: &[(&str, u64)] = &[
     ("devices_bytes", 512 << 10),
     // the USB host, out of `ui`.
     ("usb_bytes", 512 << 10),
+    // ADR-51: the DMA guard.
+    ("dmaguard_bytes", 512 << 10),
     ("image_bytes", 32 << 20),
     // RAM used once booted, idle at the login screen: 16 MB in text mode (M1); 24 MB with the
     // graphical screen.
@@ -687,6 +689,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("NIC_ELF", app_elf("nic"))
         .env("BLK_ELF", app_elf("blk"))
         .env("USB_ELF", app_elf("usb"))
+        .env("DMAGUARD_ELF", app_elf("dmaguard"))
         .env("LOGIN_SHA256", digest("login").0)
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
@@ -759,6 +762,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "blk",
             "-p",
             "usb",
+            "-p",
+            "dmaguard",
             "-p",
             "fetch",
             "-p",
@@ -5390,10 +5395,12 @@ fn budget(save: bool) -> Result {
             .map_err(|e| format!("{}: {e}", p.display()))
     };
     // The root task embeds the servers (and, in this self-test build, `demo`).
-    let embedded: u64 = ["ui", "fs", "devices", "nic", "blk", "usb", "demo"]
-        .iter()
-        .map(|a| size(&app_elf(a)))
-        .sum::<Result<u64>>()?;
+    let embedded: u64 = [
+        "ui", "fs", "devices", "nic", "blk", "usb", "dmaguard", "demo",
+    ]
+    .iter()
+    .map(|a| size(&app_elf(a)))
+    .sum::<Result<u64>>()?;
     let mut values = vec![
         (
             "init_bytes",
@@ -5403,6 +5410,7 @@ fn budget(save: bool) -> Result {
         ("fs_bytes", size(&app_elf("fs"))?),
         ("devices_bytes", size(&app_elf("devices"))?),
         ("usb_bytes", size(&app_elf("usb"))?),
+        ("dmaguard_bytes", size(&app_elf("dmaguard"))?),
         // The elfloader image carries kernel, DTB and init.
         ("image_bytes", size(&loader)?),
         (

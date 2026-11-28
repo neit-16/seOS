@@ -702,6 +702,112 @@ pub struct HidPage {
 
 const _: () = assert!(core::mem::size_of::<HidPage>() <= PAGE);
 
+/// ADR-51: `dmaguard`, the one process that programs DMA. A driver (`nic`, `blk`,
+/// `usb`, `devices`' virtio-rng, `ui`'s ramfb) maps its device's registers read-only and asks
+/// `dmaguard` (`CAP_GUARD`, badged with its process index) for every write that can start or
+/// aim DMA. `init` describes each driver in a `Window` of the `Table` and maps the driver's
+/// zones and registers into `dmaguard`'s window for it.
+pub mod dmaguard {
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+
+    /// Drivers: their send cap to `dmaguard`.
+    pub const CAP_GUARD: usize = 14;
+    /// Drivers: their control zone, read-only (rings, contexts, completion queues).
+    pub const CONTROL: usize = 0x53_0000_0000;
+    pub const CONTROL_SIZE: usize = 256 << 10;
+
+    /// `dmaguard`: `init`'s `Table` (read-only), and the `Reports` page it writes for `init`.
+    pub const TABLE_AT: usize = 0x40_000a_0000;
+    pub const REPORTS_AT: usize = 0x40_000b_0000;
+    /// `dmaguard`: driver `i`'s window at `WINDOWS + i * WINDOW`: its data zone at `W_DATA`,
+    /// control zone at `W_CONTROL`, BAR `b` at `W_BAR + b * BAR_SPAN`, PCI configuration page
+    /// at `W_CONFIG`.
+    pub const WINDOWS: usize = 0x70_0000_0000;
+    pub const WINDOW: usize = 1 << 30;
+    pub const W_DATA: usize = 0;
+    pub const W_CONTROL: usize = 0x1000_0000;
+    pub const W_BAR: usize = 0x2000_0000;
+    pub const BAR_SPAN: usize = 0x100_0000;
+    pub const W_CONFIG: usize = 0x3000_0000;
+    pub const DRIVERS: usize = 8;
+    /// BAR slots: the six PCI BARs, then a virtio-mmio card's or fw-cfg's page.
+    pub const BARS: usize = 7;
+    pub const BAR_MMIO: usize = 6;
+
+    /// Device classes (`Window::class`).
+    pub const VIRTIO_PCI: u64 = 1;
+    pub const VIRTIO_MMIO: u64 = 2;
+    pub const NVME: u64 = 3;
+    pub const XHCI: u64 = 4;
+    pub const RAMFB: u64 = 5;
+
+    /// Requests on `CAP_GUARD` (`Request::handle`).
+    /// The control zone's physical address.
+    pub const CONTROL_PA: u64 = 1;
+    /// A control object: `offset` = kind (`dmacheck`), `len` = bytes. Reply: its offset in the
+    /// control zone (zeroed, page aligned).
+    pub const OBJECT: u64 = 2;
+    /// A register write: `offset` = BAR slot << 32 | register offset, `len` = the value;
+    /// `REG | width << 8` (1, 2, 4 or 8 bytes).
+    pub const REG: u64 = 3;
+    /// A PCI configuration write: `offset` = register offset, `len` = 32-bit value.
+    pub const CONFIG: u64 = 4;
+    /// Shadow entries to the device: `offset` = the object's offset, `len` per class.
+    pub const SYNC: u64 = 5;
+    /// `ui`: show the framebuffer at `offset` bytes into its data zone, `len` = width << 32 |
+    /// height (XRGB8888).
+    pub const RAMFB_SHOW: u64 = 6;
+    /// `init` only: driver window `offset` ends; `dmaguard` forgets it before `init` unmaps it.
+    pub const DROP: u64 = 7;
+
+    /// `init`'s signal bit (its own notification): a new record in `Reports`.
+    pub const NOTIFY_REPORT: u64 = 1 << 48;
+
+    /// One driver, as `init` gave it to `dmaguard`.
+    #[repr(C)]
+    pub struct Window {
+        /// The driver's process index + 1; 0: free.
+        pub client: AtomicU64,
+        /// Bumped each time the window is given to a new driver.
+        pub generation: AtomicU64,
+        pub class: AtomicU64,
+        pub data_pa: AtomicU64,
+        pub data_len: AtomicU64,
+        pub control_pa: AtomicU64,
+        /// Physical address and length of each mapped BAR slot (0: not mapped).
+        pub bar_pa: [AtomicU64; BARS],
+        pub bar_len: [AtomicU64; BARS],
+        /// The PCI configuration page is mapped at `W_CONFIG`.
+        pub config: AtomicU64,
+    }
+
+    #[repr(C)]
+    pub struct Table {
+        pub windows: [Window; DRIVERS],
+    }
+
+    /// A refused request: window, `dmacheck::Denied` as a number, and the value refused.
+    #[repr(C)]
+    pub struct Report {
+        pub window: AtomicU32,
+        pub what: AtomicU32,
+        pub value: AtomicU64,
+    }
+
+    pub const REPORTS: usize = 32;
+
+    #[repr(C)]
+    pub struct Reports {
+        /// Records written (`dmaguard`) and read (`init`); slot `n % REPORTS`.
+        pub head: AtomicU32,
+        pub tail: AtomicU32,
+        pub records: [Report; REPORTS],
+    }
+
+    const _: () = assert!(core::mem::size_of::<Table>() <= super::PAGE);
+    const _: () = assert!(core::mem::size_of::<Reports>() <= super::PAGE);
+}
+
 /// Where `net` maps its `NetPage`.
 pub const NET_PAGE: usize = 0x40_0006_0000;
 

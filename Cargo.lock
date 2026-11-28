@@ -732,6 +732,17 @@ name = "dmacheck"
 version = "0.1.0"
 
 [[package]]
+name = "dmaguard"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "dmacheck",
+ "ipc",
+ "libos",
+ "server",
+]
+
+[[package]]
 name = "dns"
 version = "0.2.0"
 

@@ -1,0 +1,278 @@
+//! `dmaguard` (ADR-51): the one process that programs DMA. Drivers map their
+//! device's registers read-only and ask here for every write that can start or aim DMA: a
+//! register write (`REG`), a PCI configuration write (`CONFIG`), the structures the device
+//! reads addresses from (`OBJECT`, in the driver's control zone, which the driver cannot
+//! write), and their entries (`SYNC`: copied from the driver's shadow once, checked with
+//! `dmacheck`, then shown to the device). A refused request is reported to `init`, which kills
+//! the driver.
+//!
+//! `init` describes each driver in a `Window` of the `Table` and maps the driver's zones and
+//! registers into this process's window for it. `dmaguard` never prints: its console would be
+//! `ui`, which may be a client waiting here.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod virtio;
+
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+use abi::dmaguard::{self as g, Reports, Table};
+use alloc::vec::Vec;
+use dmacheck::{Denied, Object, Range, Zones};
+use libos::sel4::{seL4_IPCBuffer, seL4_Word};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
+
+libos::entry!(main);
+
+/// `init`'s notification, badged `NOTIFY_REPORT`.
+const CAP_REPORT: usize = 15;
+
+fn ipc() -> &'static mut seL4_IPCBuffer {
+    // SAFETY: init maps the IPC buffer there; dmaguard is single-threaded.
+    unsafe { &mut *(abi::IPC_BUFFER as *mut seL4_IPCBuffer) }
+}
+
+fn table() -> &'static Table {
+    // SAFETY: init maps its table there (read-only) before starting dmaguard; all atomics.
+    unsafe { &*(g::TABLE_AT as *const Table) }
+}
+
+fn reports() -> &'static Reports {
+    // SAFETY: init maps the page there; all atomics.
+    unsafe { &*(g::REPORTS_AT as *const Reports) }
+}
+
+/// Where window `i` is in this process.
+pub fn window(i: usize) -> usize {
+    g::WINDOWS + i * g::WINDOW
+}
+
+/// What `dmaguard` keeps of one driver.
+#[derive(Default)]
+pub struct Slot {
+    generation: u64,
+    /// Control objects made so far, and the next free byte of the control zone.
+    objects: Vec<Object>,
+    next: usize,
+    /// Class state.
+    pub virtio: virtio::State,
+}
+
+impl Slot {
+    pub fn data(&self, i: usize) -> Range {
+        let w = &table().windows[i];
+        Range {
+            start: w.data_pa.load(Relaxed),
+            len: w.data_len.load(Relaxed),
+        }
+    }
+
+    pub fn zones(&self, i: usize) -> Zones<'_> {
+        Zones {
+            data: self.data(i),
+            objects: &self.objects,
+        }
+    }
+
+    /// The object that starts at control-zone offset `off`.
+    pub fn object_at(&self, i: usize, off: u64) -> Option<Object> {
+        let pa = table().windows[i]
+            .control_pa
+            .load(Relaxed)
+            .checked_add(off)?;
+        self.objects.iter().copied().find(|o| o.pa == pa)
+    }
+}
+
+/// A register of window `i`'s BAR slot `bar`: its address here, if `width` bytes at `off` are
+/// inside the mapped BAR.
+pub fn reg_va(i: usize, bar: usize, off: u64, width: u64) -> Option<usize> {
+    let w = &table().windows[i];
+    if bar >= g::BARS || off.checked_add(width)? > w.bar_len[bar].load(Relaxed) {
+        return None;
+    }
+    Some(window(i) + g::W_BAR + bar * g::BAR_SPAN + off as usize)
+}
+
+/// Writes `width` bytes of `value` at `va` (device memory).
+pub fn write_reg(va: usize, width: u64, value: u64) {
+    // SAFETY: `va` is inside a BAR init mapped into this window (`reg_va`), aligned by the
+    // caller's checks; device registers take volatile accesses of their width.
+    unsafe {
+        match width {
+            1 => core::ptr::write_volatile(va as *mut u8, value as u8),
+            2 => core::ptr::write_volatile(va as *mut u16, value as u16),
+            4 => core::ptr::write_volatile(va as *mut u32, value as u32),
+            _ => {
+                // Two halves: VirtualBox refuses some 64-bit accesses (ADR-24).
+                core::ptr::write_volatile(va as *mut u32, value as u32);
+                core::ptr::write_volatile((va + 4) as *mut u32, (value >> 32) as u32);
+            }
+        }
+    }
+}
+
+pub fn read_reg(va: usize, width: u64) -> u64 {
+    // SAFETY: as `write_reg`.
+    unsafe {
+        match width {
+            1 => core::ptr::read_volatile(va as *const u8) as u64,
+            2 => core::ptr::read_volatile(va as *const u16) as u64,
+            _ => core::ptr::read_volatile(va as *const u32) as u64,
+        }
+    }
+}
+
+/// A refusal: what, and the value refused.
+pub struct Refused(pub Denied, pub u64);
+
+impl From<Denied> for Refused {
+    fn from(d: Denied) -> Refused {
+        Refused(d, 0)
+    }
+}
+
+struct Guard {
+    slots: Vec<Slot>,
+}
+
+impl Guard {
+    /// The window of `client`, its state reset if `init` gave the window to a new driver.
+    fn window_of(&mut self, client: u64) -> Option<usize> {
+        let i = table()
+            .windows
+            .iter()
+            .position(|w| w.client.load(Acquire) == client + 1)?;
+        let generation = table().windows[i].generation.load(Acquire);
+        if self.slots[i].generation != generation {
+            self.slots[i] = Slot {
+                generation,
+                ..Slot::default()
+            };
+        }
+        Some(i)
+    }
+
+    /// `OBJECT`: `len` bytes of the control zone, page aligned and zeroed.
+    fn object(&mut self, i: usize, kind: u8, len: u64) -> Result<u64, Refused> {
+        let s = &mut self.slots[i];
+        let pages = (len as usize).div_ceil(abi::PAGE);
+        if len == 0 || s.next + pages * abi::PAGE > g::CONTROL_SIZE || s.objects.len() >= 64 {
+            return Err(Refused(Denied::Field, len));
+        }
+        let off = s.next;
+        s.next += pages * abi::PAGE;
+        // SAFETY: inside the control zone, mapped read-write here; the device has no address
+        // of these pages yet.
+        unsafe {
+            core::ptr::write_bytes(
+                (window(i) + g::W_CONTROL + off) as *mut u8,
+                0,
+                pages * abi::PAGE,
+            )
+        };
+        let pa = table().windows[i].control_pa.load(Relaxed) + off as u64;
+        s.objects.push(Object { kind, pa, len });
+        Ok(off as u64)
+    }
+
+    fn handle(&mut self, i: usize, req: &Request) -> Result<u64, Refused> {
+        let class = table().windows[i].class.load(Relaxed);
+        match req.handle & 0xff {
+            g::CONTROL_PA => Ok(table().windows[i].control_pa.load(Relaxed)),
+            g::OBJECT => self.object(i, req.offset as u8, req.len),
+            g::REG => {
+                let (bar, off, width) = (
+                    (req.offset >> 32) as usize,
+                    req.offset & 0xffff_ffff,
+                    req.handle >> 8 & 0xff,
+                );
+                if !matches!(width, 1 | 2 | 4 | 8) || off % width.min(4) != 0 {
+                    return Err(Refused(Denied::Field, off));
+                }
+                let va = reg_va(i, bar, off, width).ok_or(Refused(Denied::Field, off))?;
+                match class {
+                    g::VIRTIO_PCI | g::VIRTIO_MMIO => {
+                        virtio::reg(self, i, bar, off, width, req.len)?
+                    }
+                    _ => return Err(Refused(Denied::Kind, off)),
+                }
+                write_reg(va, width, req.len);
+                Ok(0)
+            }
+            g::CONFIG => config(i, req.offset, req.len).map(|()| 0),
+            g::SYNC => match class {
+                g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
+                _ => Err(Refused(Denied::Kind, 0)),
+            },
+            _ => Err(Refused(Denied::Kind, req.handle)),
+        }
+    }
+}
+
+/// `CONFIG`: the command register's memory-space and interrupt-disable bits only. Bus master
+/// stays `init`'s (ADR-24); BARs and MSI capabilities cannot be written.
+fn config(i: usize, off: u64, value: u64) -> Result<(), Refused> {
+    const MINE: u32 = 1 << 1 | 1 << 10;
+    if off != 4 || table().windows[i].config.load(Relaxed) == 0 {
+        return Err(Refused(Denied::Field, off));
+    }
+    let va = window(i) + g::W_CONFIG + 4;
+    // SAFETY: init mapped the function's configuration page at W_CONFIG; command and status
+    // are the 32-bit word at offset 4. Status bits are write-1-to-clear: written as 0.
+    unsafe {
+        let old = core::ptr::read_volatile(va as *const u32) & 0xffff;
+        core::ptr::write_volatile(va as *mut u32, old & !MINE | value as u32 & MINE);
+    }
+    Ok(())
+}
+
+/// Tells `init` (`Reports`, `NOTIFY_REPORT`), which kills the driver.
+fn report(i: usize, r: &Refused) {
+    let p = reports();
+    let head = p.head.load(Relaxed);
+    if head.wrapping_sub(p.tail.load(Acquire)) as usize >= g::REPORTS {
+        return; // init is behind: the driver is being killed anyway
+    }
+    let rec = &p.records[head as usize % g::REPORTS];
+    rec.window.store(i as u32, Relaxed);
+    rec.what.store(r.0 as u32, Relaxed);
+    rec.value.store(r.1, Relaxed);
+    p.head.store(head.wrapping_add(1), Release);
+    ipc().seL4_Signal(CAP_REPORT as seL4_Word);
+}
+
+impl Handler for Guard {
+    fn request(&mut self, _ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        if req.op != Op::Control {
+            return Reply::Now(Response::err(Status::BadRequest));
+        }
+        // Only init's cap carries handle 1 (drivers' are minted with 0).
+        if ipc::badge_handle(badge) == 1 {
+            if req.handle == g::DROP && (req.offset as usize) < g::DRIVERS {
+                self.slots[req.offset as usize] = Slot::default();
+                return Reply::Now(Response::ok(0));
+            }
+            return Reply::Now(Response::err(Status::BadRequest));
+        }
+        let Some(i) = self.window_of(ipc::badge_client(badge)) else {
+            return Reply::Now(Response::err(Status::NotPermitted));
+        };
+        Reply::Now(match self.handle(i, &req) {
+            Ok(v) => Response::ok(v),
+            Err(r) => {
+                report(i, &r);
+                Response::err(Status::NotPermitted)
+            }
+        })
+    }
+}
+
+fn main(_args: libos::Args) -> i64 {
+    let mut guard = Guard {
+        slots: (0..g::DRIVERS).map(|_| Slot::default()).collect(),
+    };
+    server::run_passive(&mut guard)
+}
