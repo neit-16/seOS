@@ -4,6 +4,11 @@
 //! each next one up to 512 KiB (a quarter of the cache at most), in commands the disk runs
 //! together; modified blocks stay in the cache until `flush` (on `sync`, when a dirty block must be
 //! replaced, or a second after the first write through `devices::ALARM`).
+//!
+//! ADR-52: with an ext3 journal, a flush writes file data first, then the metadata
+//! as one journal transaction (committed), then the metadata home, then marks the journal
+//! empty; each step waits for the one before. A crash leaves the metadata either as it was or
+//! as the committed transaction says (replayed at the next mount).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -27,7 +32,10 @@ pub struct Cache {
     pub len: u64,
     tag: Vec<u64>,
     stamp: Vec<u64>,
-    dirty: Vec<bool>,
+    /// Each slot: clean, or modified metadata, or modified file data (the last marking wins).
+    dirty: Vec<Dirty>,
+    /// the file system's journal, if it has one.
+    journal: Option<ext2::journal::Journal>,
     map: BTreeMap<u64, usize>,
     clock: u64,
     last_miss: u64,
@@ -42,9 +50,25 @@ pub struct Cache {
     pub misses: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dirty {
+    Clean,
+    Meta,
+    Data,
+}
+
 /// DMA offset of cache slot `i`.
 fn slot_at(i: usize) -> usize {
     nvme::RESERVED + i * BLOCK
+}
+
+/// Pages at the end of the region for blocks a flush makes (journal descriptors, commit, the
+/// journal's superblock): never cache slots.
+const STAGING: usize = 4;
+
+/// DMA offset of staging page `k`.
+fn staging(k: usize) -> usize {
+    nvme::RESERVED + (max_slots() + k) * BLOCK
 }
 
 pub fn dma(off: usize, len: usize) -> &'static mut [u8] {
@@ -61,9 +85,9 @@ pub fn dma_len() -> usize {
     DMA_LEN.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Cache slots that fit in the DMA region after the driver's queues.
+/// Cache slots that fit in the DMA region after the driver's queues and the staging pages.
 pub fn max_slots() -> usize {
-    (dma_len() - nvme::RESERVED) / BLOCK
+    (dma_len() - nvme::RESERVED) / BLOCK - STAGING
 }
 
 impl Cache {
@@ -78,7 +102,8 @@ impl Cache {
             disk,
             tag: alloc::vec![u64::MAX; slots],
             stamp: alloc::vec![0; slots],
-            dirty: alloc::vec![false; slots],
+            dirty: alloc::vec![Dirty::Clean; slots],
+            journal: None,
             map: BTreeMap::new(),
             clock: 0,
             last_miss: u64::MAX - 1,
@@ -93,6 +118,11 @@ impl Cache {
 
     pub fn slots(&self) -> usize {
         self.tag.len()
+    }
+
+    /// whether metadata goes through a journal.
+    pub fn journaled(&self) -> bool {
+        self.journal.is_some()
     }
 
     /// Waits for every disk command in flight; the first error, if any.
@@ -111,7 +141,7 @@ impl Cache {
         let slots = slots.clamp(PER_IO * 2, max_slots());
         self.tag = alloc::vec![u64::MAX; slots];
         self.stamp = alloc::vec![0; slots];
-        self.dirty = alloc::vec![false; slots];
+        self.dirty = alloc::vec![Dirty::Clean; slots];
         self.map.clear();
     }
 
@@ -138,32 +168,109 @@ impl Cache {
         all
     }
 
-    /// Writes back every dirty block, adjacent blocks in one command.
-    pub fn flush(&mut self) -> Result<(), nvme::Error> {
-        let mut dirty: Vec<(u64, usize)> = (0..self.slots())
-            .filter(|&i| self.dirty[i])
-            .map(|i| (self.tag[i], i))
-            .collect();
-        dirty.sort_unstable();
+    /// Writes `blocks` (disk block, DMA page), adjacent disk blocks in one command, and waits.
+    fn write_all(&mut self, mut blocks: Vec<(u64, usize)>) -> Result<(), nvme::Error> {
+        blocks.sort_unstable();
         let mut i = 0;
-        while i < dirty.len() {
+        while i < blocks.len() {
             let mut pages = Vec::new();
-            let first = dirty[i].0;
-            while i < dirty.len()
-                && dirty[i].0 == first + pages.len() as u64
+            let first = blocks[i].0;
+            while i < blocks.len()
+                && blocks[i].0 == first + pages.len() as u64
                 && pages.len() < PER_IO
             {
-                pages.push(slot_at(dirty[i].1));
+                pages.push(blocks[i].1);
                 i += 1;
             }
             self.submit(true, first, &pages)?;
         }
-        self.wait_all()?;
-        for (_, s) in dirty {
-            self.dirty[s] = false;
+        self.wait_all()
+    }
+
+    /// Writes back every dirty block; with a journal, file data, then the metadata through
+    /// the journal (module doc).
+    pub fn flush(&mut self) -> Result<(), nvme::Error> {
+        let of = |kind: Dirty, c: &Cache| -> Vec<(u64, usize)> {
+            (0..c.slots())
+                .filter(|&i| c.dirty[i] == kind)
+                .map(|i| (c.tag[i], i))
+                .collect()
+        };
+        let (data, meta) = (of(Dirty::Data, self), of(Dirty::Meta, self));
+        let journaled = self.journal.as_ref().is_some_and(|j| j.fits(meta.len()));
+        if !journaled {
+            let all = data
+                .iter()
+                .chain(&meta)
+                .map(|&(b, s)| (b, slot_at(s)))
+                .collect();
+            self.write_all(all)?;
+        } else {
+            self.write_all(data.iter().map(|&(b, s)| (b, slot_at(s))).collect())?;
+            self.journal_meta(&meta)?;
+        }
+        for &(_, s) in data.iter().chain(&meta) {
+            self.dirty[s] = Dirty::Clean;
         }
         self.dirty_count = 0;
         Ok(())
+    }
+
+    /// The metadata as one transaction (ADR-52): descriptors, copies and the journal pointing
+    /// at it; the commit; the blocks home; the journal empty. Each step waits for the last.
+    fn journal_meta(&mut self, meta: &[(u64, usize)]) -> Result<(), nvme::Error> {
+        let journal = self.journal.as_mut().unwrap();
+        if meta.is_empty() {
+            // A transaction replayed at mount stays until its blocks are home: they were
+            // written as data just now.
+            if journal.start != 0 {
+                let empty = journal.emptied(journal.sequence);
+                dma(staging(0), BLOCK).copy_from_slice(&empty.1);
+                self.write_all(alloc::vec![(empty.0, staging(0))])?;
+            }
+            return Ok(());
+        }
+        let homes: Vec<u64> = meta.iter().map(|m| m.0).collect();
+        let words: Vec<u32> = meta
+            .iter()
+            .map(|m| {
+                let b = dma(slot_at(m.1), 4);
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            })
+            .collect();
+        let plan = journal.plan(&homes, &mut |i| words[i]);
+        journal.start = 0;
+        if plan.descriptors.len() + 1 > STAGING - 1 {
+            return Err(nvme::Error::BadRequest); // `fits` keeps a cache's worth to two
+        }
+        let mut writes = Vec::new();
+        for (k, (at, d)) in plan.descriptors.iter().enumerate() {
+            dma(staging(k), BLOCK).copy_from_slice(d);
+            writes.push((*at, staging(k)));
+        }
+        let live = STAGING - 1;
+        dma(staging(live), BLOCK).copy_from_slice(&plan.live.1);
+        writes.push((plan.live.0, staging(live)));
+        // An escaped copy has its first word zeroed: in the slot itself until the copy is
+        // written (restored before the block goes home).
+        for (k, &(_, s)) in meta.iter().enumerate() {
+            if plan.escape[k] {
+                dma(slot_at(s), 4).fill(0);
+            }
+            writes.push((plan.copies[k], slot_at(s)));
+        }
+        let result = self.write_all(writes);
+        for (k, &(_, s)) in meta.iter().enumerate() {
+            if plan.escape[k] {
+                dma(slot_at(s), 4).copy_from_slice(&ext2::journal::MAGIC.to_be_bytes());
+            }
+        }
+        result?;
+        dma(staging(0), BLOCK).copy_from_slice(&plan.commit.1);
+        self.write_all(alloc::vec![(plan.commit.0, staging(0))])?;
+        self.write_all(meta.iter().map(|&(b, s)| (b, slot_at(s))).collect())?;
+        dma(staging(0), BLOCK).copy_from_slice(&plan.empty.1);
+        self.write_all(alloc::vec![(plan.empty.0, staging(0))])
     }
 
     fn get_block(&mut self, n: u64) -> Result<usize, nvme::Error> {
@@ -188,7 +295,7 @@ impl Cache {
         }
         self.last_miss = n + count - 1;
         let slots = self.victims(count as usize);
-        if slots.iter().any(|&s| self.dirty[s]) {
+        if slots.iter().any(|&s| self.dirty[s] != Dirty::Clean) {
             // Replacing a modified block: write everything back first (it batches well).
             self.flush()?;
         }
@@ -228,11 +335,25 @@ impl ext2::Blocks for Cache {
     }
 
     fn dirty(&mut self, n: u64) {
-        if let Some(&s) = self.map.get(&n)
-            && !self.dirty[s]
-        {
-            self.dirty[s] = true;
-            self.dirty_count += 1;
+        self.mark(n, Dirty::Meta);
+    }
+
+    fn dirty_data(&mut self, n: u64) {
+        self.mark(n, Dirty::Data);
+    }
+
+    fn journal(&mut self, journal: ext2::journal::Journal) {
+        self.journal = Some(journal);
+    }
+}
+
+impl Cache {
+    fn mark(&mut self, n: u64, kind: Dirty) {
+        if let Some(&s) = self.map.get(&n) {
+            if self.dirty[s] == Dirty::Clean {
+                self.dirty_count += 1;
+            }
+            self.dirty[s] = kind;
         }
     }
 }

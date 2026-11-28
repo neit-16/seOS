@@ -1581,8 +1581,13 @@ fn main(args: libos::Args) -> i64 {
     if let Some(d) = fs.disk.as_mut() {
         let (total, free) = Vfs::statfs(d);
         let cache_kib = d.blocks_mut().slots() * cache::BLOCK / 1024;
+        let kind = if d.blocks_mut().journaled() {
+            "ext3"
+        } else {
+            "ext2"
+        };
         println!(
-            "fs: / is ext2 ({} MiB, {} MiB free), cache {cache_kib} KiB; /tmp in RAM ({} KiB)",
+            "fs: / is {kind} ({} MiB, {} MiB free), cache {cache_kib} KiB; /tmp in RAM ({} KiB)",
             total >> 20,
             free >> 20,
             fs.tmp.limit() >> 10

@@ -38,6 +38,7 @@ fn main(args: libos::Args) -> i64 {
             0
         }
         "blkcrash" => blkcrash(),
+        "fsload" => fsload(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10)),
         "usbtest" => usbtest(),
         "grab" => grab(args.get(1).unwrap_or("")),
         "shrink" => shrink(),
@@ -221,6 +222,39 @@ fn usbtest() -> i64 {
     let b = usb::receive(n.slot, int_in, &mut [0; 8], short).map(drop);
     let ms = (libos::now() - t0).as_millis();
     println!("usbtest: interrupt IN with nothing to send: {a:?}, {b:?} ({ms} ms)");
+    0
+}
+
+/// ADR-52: `secs` seconds of file system churn under `/root/load` (files made,
+/// written, renamed, truncated, removed; directories made and removed): what a power cut
+/// interrupts in the journal test. Says `fsload: running` once started.
+fn fsload(secs: u64) -> i64 {
+    use libos::fs;
+    let _ = fs::create_dir("/root/load");
+    libos::println!("fsload: running");
+    let end = libos::now() + core::time::Duration::from_secs(secs);
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rounds = 0u64;
+    while libos::now() < end {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let (a, b) = (x % 64, (x >> 8) % 64);
+        let path = |n: u64| alloc::format!("/root/load/f{n}");
+        let _ = match x >> 60 {
+            0..=5 => {
+                let len = 512 + (x >> 20) as usize % 40_000;
+                fs::write(&path(a), &alloc::vec![(x >> 24) as u8; len])
+            }
+            6..=8 => fs::rename(&path(a), &path(b)),
+            9..=10 => fs::File::open(&path(a)).and_then(|mut f| f.set_len((x >> 30) % 9000)),
+            11..=12 => fs::remove_file(&path(a)),
+            13 => fs::create_dir(&alloc::format!("/root/load/d{}", a % 8)),
+            _ => fs::remove_dir(&alloc::format!("/root/load/d{}", a % 8)),
+        };
+        rounds += 1;
+    }
+    libos::println!("fsload: {rounds} operations");
     0
 }
 

@@ -4284,7 +4284,8 @@ fn demo_steps<'a>(
         Step::Send("sync\r"),
         Step::Send("fscrash\r"),
         Step::Expect("fs started again"),
-        Step::Expect("fs: / is ext2"),
+        // ADR-52: the system partition has a journal.
+        Step::Expect("fs: / is ext3"),
         Step::Send("cat /docs/note.txt\r"),
         Step::Expect("xin chao"),
         Step::Expect("> "),
@@ -4786,11 +4787,11 @@ fn note_clock() -> Result {
 /// `df`'s size of `/` (KiB) matches the size `fs` printed when it mounted it (MiB). /// `df` printed the number of 4 KiB blocks as KiB.
 fn check_df(out: &str) -> Result {
     let mounted: u64 = out
-        .split("fs: / is ext2 (")
+        .split("fs: / is ext3 (")
         .nth(1)
         .and_then(|r| r.split(" MiB").next())
         .and_then(|n| n.trim().parse().ok())
-        .ok_or("no \"fs: / is ext2\" line")?;
+        .ok_or("no \"fs: / is ext3\" line")?;
     let df: u64 = out
         .split("MOUNTED ON")
         .nth(1)
@@ -4943,6 +4944,7 @@ fn test(verbose: bool) -> Result {
         ));
     }
     println!("power cut test: PASS (a file saved 2 s before is on the disk)");
+    power_cut_during_writes(&loader)?;
 
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
@@ -6177,8 +6179,11 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     sh(tool("mke2fs")
         .args([
             "-q",
+            // ADR-52: ext3, a 4 MiB journal (fs writes metadata through it).
             "-t",
-            "ext2",
+            "ext3",
+            "-J",
+            "size=4",
             "-b",
             "4096",
             "-O",
@@ -6263,6 +6268,8 @@ const BENCH_COMMANDS: &[&str] = &[
     "ptytest",
     "fscrash",
     "blkcrash",
+    // file system churn for the power cut test.
+    "fsload",
     "usbtest",
     "mkbig",
     "netbench",
@@ -6596,8 +6603,52 @@ fn set_owners(tree: &Path, part: &Path) -> Result {
     Ok(())
 }
 
-/// Checks the system partition of a raw disk image with the host's e2fsprogs: `e2fsck` finds no
-/// error, and `debugfs` reads `path` from it. Returns that file's contents.
+/// ADR-52: the power cut in the middle of writes, three times on the same disk at
+/// different moments of `fsload`'s churn. After each: the host replays the journal and
+/// `e2fsck` is clean, and a file `sync`ed before the cut reads back whole. Each next boot
+/// mounts what the last cut left (seOS's own replay).
+fn power_cut_during_writes(loader: &Path) -> Result {
+    for (k, ms) in [700u64, 1900, 3100].into_iter().enumerate() {
+        let save: &'static str = Box::leak(
+            format!("echo kept-{k} > /root/kept.txt; sync; echo synced-{k}\r").into_boxed_str(),
+        );
+        let synced: &'static str = Box::leak(format!("synced-{k}").into_boxed_str());
+        let wait: &'static dyn Fn() -> Result = Box::leak(Box::new(move || {
+            thread::sleep(Duration::from_millis(ms));
+            Ok(())
+        }));
+        boot(
+            &format!("power-cut-writes-{k}"),
+            loader,
+            &[
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
+                Step::Send(save),
+                Step::Expect(synced),
+                Step::Expect("> "),
+                Step::Send("fsload 60\r"),
+                Step::Expect("fsload: running"),
+                // The session ends by killing QEMU: the power goes in the middle of the churn.
+                Step::Do(wait),
+            ],
+        )?;
+        let kept = host_check(&qemu_disk(), "/root/kept.txt")?;
+        if kept != format!("kept-{k}\n") {
+            return Err(format!(
+                "power cut {k} ({ms} ms into the writes): /root/kept.txt holds {kept:?}"
+            ));
+        }
+        println!("power cut during writes {k} ({ms} ms in): e2fsck clean, the synced file whole");
+    }
+    println!("power cut during writes test: PASS");
+    Ok(())
+}
+
+/// Checks the system partition of a raw disk image with the host's e2fsprogs: `e2fsck` replays
+/// its journal and finds no error, and `debugfs` reads `path` from it. Returns that file's contents.
 fn host_check(disk: &Path, path: &str) -> Result<String> {
     let (first, last) = system_partition();
     let raw = fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
@@ -6607,6 +6658,20 @@ fn host_check(disk: &Path, path: &str) -> Result<String> {
         &raw[(first * 512) as usize..((last + 1) * 512) as usize],
     )
     .map_err(|e| e.to_string())?;
+    // ADR-52: the journal replayed first (nothing else repaired), as the next mount
+    // would; then the strict check.
+    let replay = tool("e2fsck")
+        .args(["-y", "-E", "journal_only"])
+        .arg(&part)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !replay.status.success() {
+        return Err(format!(
+            "e2fsck could not replay the journal of {}:\n{}",
+            disk.display(),
+            String::from_utf8_lossy(&replay.stdout)
+        ));
+    }
     let fsck = tool("e2fsck")
         .arg("-fn")
         .arg(&part)

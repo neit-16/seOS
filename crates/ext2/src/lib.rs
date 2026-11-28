@@ -48,6 +48,9 @@ pub trait Blocks {
     fn dirty_data(&mut self, n: u64) {
         self.dirty(n);
     }
+    /// ADR-52: the file system's journal, once replayed: the cache writes its
+    /// metadata through it from now on (`journal::Plan`).
+    fn journal(&mut self, _journal: journal::Journal) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +200,6 @@ pub struct Ext2<B: Blocks> {
     groups: Vec<Group>,
     /// Superblock or group descriptors changed; written back by `sync`.
     meta_dirty: bool,
-    /// the journal, if the file system has one.
-    journal: Option<journal::Journal>,
 }
 
 impl<B: Blocks> Ext2<B> {
@@ -208,13 +209,13 @@ impl<B: Blocks> Ext2<B> {
         let Some(ino) = journal_inode else {
             return Ok(fs);
         };
-        if fs.open_journal(ino)? {
+        let (journal, replayed) = fs.open_journal(ino)?;
+        if replayed {
             // The superblock and group descriptors may be among the blocks replayed.
-            let journal = fs.journal.take();
             let Ext2 { blocks, .. } = fs;
             fs = Self::load(blocks)?.0;
-            fs.journal = journal;
         }
+        fs.blocks.journal(journal);
         // Using the journal, as Linux marks it while mounted (`needs_recovery`).
         let sb = fs.blocks.get(0)?;
         let incompat = u32_at(&sb[1024..], 96);
@@ -254,7 +255,6 @@ impl<B: Blocks> Ext2<B> {
             },
             groups: Vec::new(),
             meta_dirty: false,
-            journal: None,
             blocks,
         };
         if fs.blocks_per_group == 0 || fs.inodes_per_group == 0 || fs.inode_size < 128 {
@@ -278,8 +278,8 @@ impl<B: Blocks> Ext2<B> {
     }
 
     /// ADR-52: finds the journal (inode `ino`'s blocks) and replays what it holds
-    /// (written home as data: already committed). Whether anything was replayed.
-    fn open_journal(&mut self, ino: u32) -> Result<bool, Error> {
+    /// (written home as data: already committed): the journal, and whether anything was.
+    fn open_journal(&mut self, ino: u32) -> Result<(journal::Journal, bool), Error> {
         let mut inode = self.read_inode(ino)?;
         let n = inode.size.div_ceil(BLOCK as u64);
         let mut map = Vec::with_capacity(n as usize);
@@ -309,13 +309,7 @@ impl<B: Blocks> Ext2<B> {
         // are written (the caller's next flush writes data first): a crash meanwhile replays
         // it again. Its next sequence follows the last replayed.
         journal.sequence = sequence;
-        self.journal = Some(journal);
-        Ok(!pending.is_empty())
-    }
-
-    /// the journal, if the file system has one.
-    pub fn journal_mut(&mut self) -> Option<&mut journal::Journal> {
-        self.journal.as_mut()
+        Ok((journal, !pending.is_empty()))
     }
 
     pub fn blocks_mut(&mut self) -> &mut B {

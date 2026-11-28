@@ -191,6 +191,12 @@ impl File {
             .map(drop)
     }
 
+    /// ADR-52: the file, and everything else `fs` has cached, on the disk when this
+    /// returns (one journal transaction for the metadata, after the data).
+    pub fn sync_all(&self) -> Result<()> {
+        sync()
+    }
+
     /// Sets the access and/or modification time, as (seconds, nanoseconds) since the Unix
     /// epoch: through a handle open for writing, or as the file's owner or root.
     pub fn set_times(

@@ -538,6 +538,7 @@ struct Mem {
     disk: Vec<u8>,
     cache: std::collections::BTreeMap<u64, Vec<u8>>,
     dirty: std::collections::BTreeMap<u64, bool>,
+    journal: Option<journal::Journal>,
 }
 
 impl Mem {
@@ -546,6 +547,7 @@ impl Mem {
             disk,
             cache: Default::default(),
             dirty: Default::default(),
+            journal: None,
         }
     }
 }
@@ -567,6 +569,9 @@ impl Blocks for Mem {
     }
     fn dirty_data(&mut self, n: u64) {
         self.dirty.insert(n, false);
+    }
+    fn journal(&mut self, journal: journal::Journal) {
+        self.journal = Some(journal);
     }
 }
 
@@ -594,7 +599,7 @@ fn flush_phases(fs: &mut Ext2<Mem>) -> Vec<Vec<(u64, Vec<u8>)>> {
         .iter()
         .map(|b| u32::from_be_bytes(b.1[..4].try_into().unwrap()))
         .collect();
-    let j = fs.journal_mut().unwrap();
+    let j = fs.blocks_mut().journal.as_mut().unwrap();
     if homes.is_empty() {
         return vec![data];
     }
@@ -634,15 +639,19 @@ fn some(writes: &[(u64, Vec<u8>)], seed: u64) -> Vec<(u64, Vec<u8>)> {
         .collect()
 }
 
-fn fsck_fix(dir: &std::path::Path, image: &[u8]) -> Vec<u8> {
+/// The host's own replay: `e2fsck -E journal_only` replays the journal and repairs nothing
+/// else (the strict `fsck` after it then sees what the replay left).
+fn host_replay(dir: &std::path::Path, image: &[u8]) -> Vec<u8> {
     let img = dir.join("fix.img");
     std::fs::write(&img, image).unwrap();
-    let out = tool("e2fsck").arg("-fy").arg(&img).output().unwrap();
-    // 0: clean; 1: corrected (the journal replayed counts as a correction): no other errors
-    // reported (checked by -fn after).
+    let out = tool("e2fsck")
+        .args(["-y", "-E", "journal_only"])
+        .arg(&img)
+        .output()
+        .unwrap();
     assert!(
-        out.status.code().is_some_and(|c| c <= 1),
-        "e2fsck -fy:\n{}",
+        out.status.success(),
+        "e2fsck -E journal_only:\n{}",
         String::from_utf8_lossy(&out.stdout)
     );
     std::fs::read(img).unwrap()
@@ -707,8 +716,8 @@ fn journal_survives_a_crash_at_every_phase() {
             }
             fsck(&tmp, &after);
             // The host: e2fsck replays the journal itself.
-            let fixed = fsck_fix(&tmp, &d);
-            fsck(&tmp, &fixed);
+            let replayed = host_replay(&tmp, &d);
+            fsck(&tmp, &replayed);
             tried += 1;
         }
     }
