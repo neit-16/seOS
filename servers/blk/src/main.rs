@@ -111,6 +111,8 @@ impl Blk {
                 Err(e) => self.finish(i, Err(e)),
             }
         }
+        // the batch, shown to the controller in one request to dmaguard.
+        self.disk.flush();
         if self.crash && self.disk.in_flight() != 0 {
             panic!("crash requested with commands in flight (test build)");
         }

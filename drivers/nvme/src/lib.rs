@@ -70,6 +70,8 @@ struct Queue {
     sq_obj: usize,
     cq: usize,
     id: u16,
+    /// The tail last shown to the controller.
+    shown: u16,
     tail: u16,
     head: u16,
     phase: bool,
@@ -202,6 +204,7 @@ impl Nvme {
                 sq_obj: 0,
                 cq: 0,
                 id: 0,
+                shown: 0,
                 tail: 0,
                 head: 0,
                 phase: true,
@@ -211,6 +214,7 @@ impl Nvme {
                 sq_obj: 0,
                 cq: 0,
                 id: 1,
+                shown: 0,
                 tail: 0,
                 head: 0,
                 phase: true,
@@ -233,7 +237,8 @@ impl Nvme {
     /// Queues a read or write of `len` bytes (a whole number of blocks, at most `MAX_IO`)
     /// between block `lba` and the DMA pages at byte offsets `pages` (each page aligned, after
     /// `RESERVED`; they need not be adjacent: one PRP entry per page). Returns the command id;
-    /// the completion comes through [`Nvme::complete`].
+    /// the completion comes through [`Nvme::complete`]. The controller sees it at the next
+    /// [`Nvme::flush`].
     pub fn submit(
         &mut self,
         write: bool,
@@ -292,7 +297,8 @@ impl Nvme {
     /// fires (and acknowledge the interrupt afterwards). Returns how many finished.
     pub fn complete(&mut self, mut done: impl FnMut(u16, Result<(), Error>)) -> usize {
         let mut n = 0;
-        while let Some((id, status)) = self.pop(true) {
+        // one head doorbell for all of them (each is an IPC to dmaguard).
+        while let Some((id, status)) = self.pop(true, false) {
             self.in_flight &= !(1 << id);
             done(
                 id,
@@ -304,14 +310,29 @@ impl Nvme {
             );
             n += 1;
         }
+        if n > 0 {
+            self.doorbell(self.io.id, self.io.head);
+        }
         n
+    }
+
+    /// Shows the I/O commands queued since the last flush to the controller (one `SYNC` for
+    /// all of them). Call after a batch of [`Nvme::submit`].
+    pub fn flush(&mut self) {
+        if self.io.tail != self.io.shown {
+            self.io.shown = self.io.tail;
+            self.g.sync(self.io.sq_obj, self.io.tail);
+        }
     }
 
     /// Runs one admin command to completion (polled).
     fn admin(&mut self, cmd: [u32; 16]) -> Result<(), Error> {
         self.push(false, cmd);
+        let (sq, tail) = (self.admin.sq_obj, self.admin.tail);
+        self.admin.shown = tail;
+        self.g.sync(sq, tail);
         for _ in 0..50_000_000 {
-            if let Some((_, status)) = self.pop(false) {
+            if let Some((_, status)) = self.pop(false, true) {
                 return if status == 0 {
                     Ok(())
                 } else {
@@ -322,7 +343,8 @@ impl Nvme {
         Err(Error::NotReady)
     }
 
-    /// Writes a command at the submission queue's tail and rings its doorbell.
+    /// Writes a command at the submission queue's tail (its shadow); `flush` (I/O) or `admin`
+    /// shows it to the controller.
     fn push(&mut self, io: bool, cmd: [u32; 16]) {
         let q = if io { &mut self.io } else { &mut self.admin };
         let at = q.sq + q.tail as usize * 64;
@@ -332,12 +354,11 @@ impl Nvme {
         }
         q.tail = (q.tail + 1) % QUEUE as u16;
         barrier();
-        let (sq, tail) = (q.sq_obj, q.tail);
-        self.g.sync(sq, tail);
     }
 
-    /// Takes the completion at the queue's head, if the controller has written one.
-    fn pop(&mut self, io: bool) -> Option<(u16, u16)> {
+    /// Takes the completion at the queue's head, if the controller has written one; `ring`:
+    /// its head doorbell at once (else the caller rings it).
+    fn pop(&mut self, io: bool, ring: bool) -> Option<(u16, u16)> {
         let q = if io { &mut self.io } else { &mut self.admin };
         let at = q.cq + q.head as usize * 16;
         // SAFETY: inside the completion queue (control zone, mapped read-only); dword 3 holds
@@ -352,7 +373,9 @@ impl Nvme {
             q.phase = !q.phase;
         }
         let (qid, head) = (q.id, q.head);
-        self.doorbell(qid, head);
+        if ring {
+            self.doorbell(qid, head);
+        }
         Some((id, status))
     }
 
