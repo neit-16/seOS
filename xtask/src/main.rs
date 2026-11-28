@@ -196,8 +196,9 @@ const BUDGETS: &[(&str, u64)] = &[
     // graphical screen.
     ("ram_used_bytes", 24 << 20),
     // earlier target for the root task after its self-test: 2 MiB; 2.5 MiB
-    //, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory.
-    ("init_ram_bytes", 5 << 19),
+    //, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory; 3 MiB
+    // from `blk`, `usb` and their shared pages left 24 KiB.
+    ("init_ram_bytes", 3 << 20),
     // the shell (release, stripped).
     ("shell_bytes", 256 << 10),
     // /bin/core, and everything in /bin.
@@ -1706,6 +1707,29 @@ fn sftp_big() -> Result {
         return Err("download through a nic restart: SHA-256 differs".into());
     }
     println!("sftp: 48 MiB down through a nic0 restart ({mbps} MB/s), same SHA-256");
+    // the same through a crash of the card's driver (`kill nic`, test builds),
+    // frames still coming in: the earlier VirtualBox case. init starts it again at once.
+    let _ = fs::remove_file(&down);
+    let target = down.display().to_string();
+    let copy = std::thread::spawn(move || scp_timed("root@127.0.0.1:/root/big", &target));
+    std::thread::sleep(Duration::from_millis(500));
+    let (code, out) = ssh_run(
+        &["root@127.0.0.1", "kill nic; echo kill-code=$?"],
+        &[],
+        None,
+    )?;
+    let during = !copy.is_finished();
+    if code != 0 || !out.contains("kill-code=0") {
+        return Err(format!("kill nic over SSH: {code} {out:?}"));
+    }
+    if !during {
+        return Err("the download ended before nic was killed: nothing tested".into());
+    }
+    let mbps = copy.join().map_err(|_| "scp thread panicked")??;
+    if sha256_file(&down)? != a {
+        return Err("download through a nic crash: SHA-256 differs".into());
+    }
+    println!("sftp: 48 MiB down through a nic crash ({mbps} MB/s), same SHA-256");
     let _ = fs::remove_file(&up);
     let _ = fs::remove_file(&down);
     Ok(())
