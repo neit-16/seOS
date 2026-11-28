@@ -2632,10 +2632,11 @@ fn firewall_steps() -> Vec<Step<'static>> {
         Step::Send("sleep 1; rm /tmp/svcmgr.state; kill svcmgr\r"),
         Step::Expect("svcmgr ended"),
         Step::Expect("svcmgr: took over httpd"),
+        Step::Expect("svcmgr: took over sshd"),
         Step::Expect("not saved)"),
-        // One httpd: the line count right after the echoed command.
+        // One httpd: a line "1" (other lines, such as net's, may come between it and the echo).
         Step::Send("ps | grep httpd | wc -l\r"),
-        Step::Expect("wc -l\r\n1\r\n"),
+        Step::Expect("\r\n1\r\n"),
         Step::Expect("> "),
         Step::Send("ls -l /etc/ssl\r"),
         Step::Expect("-rw------- root"),
