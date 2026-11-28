@@ -19,7 +19,7 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use abi::usb::{EVENTS, KEYS, POINTER};
 use libos::sel4::{seL4_IPCBuffer, seL4_Word};
 use libos::{eprintln, println};
-use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 
 libos::entry!(main);
 
@@ -63,19 +63,34 @@ fn log(line: &str) {
     println!("{line}");
 }
 
-/// A transfer in flight: device slot, endpoint, the caller waiting, its badge, and when it
-/// gives up (µs, `usb::now_us`).
-struct Pending {
+/// A client's transfer (ADR-50: no caller is kept waiting): started by its `TRANSFER`, which
+/// answered `Pending`; its `result` once it ended, given to the same `TRANSFER` asked again.
+/// One per client (programs ask one thing at a time).
+struct Job {
     slot: u8,
     endpoint: u8,
-    token: Token,
+    len: usize,
     badge: u64,
+    /// When it gives up (µs, `usb::now_us`).
     deadline: Option<u64>,
+    result: Option<Response>,
+}
+
+impl Job {
+    fn client(&self) -> u64 {
+        ipc::badge_client(self.badge)
+    }
+
+    /// It ended: the client may ask again.
+    fn finish(&mut self, r: Response) {
+        self.result = Some(r);
+        server::ready(self.client());
+    }
 }
 
 struct Host {
     usb: usb::Usb,
-    pending: alloc::vec::Vec<Pending>,
+    jobs: alloc::vec::Vec<Job>,
 }
 
 /// The caller's session: one transfer's data (only that much is mapped).
@@ -119,53 +134,67 @@ impl Host {
         if !d.endpoints.iter().any(|e| e.address == endpoint) {
             return Err(Status::NotFound);
         }
-        let busy = |p: &Pending| p.slot == slot && p.endpoint == endpoint;
-        if self.pending.iter().any(busy) {
+        let busy = |j: &Job| j.slot == slot && j.endpoint == endpoint && j.result.is_none();
+        if self.jobs.iter().any(busy) {
             return Err(Status::WouldBlock);
         }
         Ok((slot, endpoint))
     }
 
-    /// `TRANSFER`: checked, started, and answered when it ends or its timeout passes.
-    fn transfer(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+    /// `TRANSFER`: checked and started, answered `Pending`; the same request asked again gets
+    /// the result once the transfer ended or its timeout passed. Another request from the
+    /// client gives the one before up.
+    fn transfer(&mut self, badge: u64, req: Request) -> Response {
         let (len, ms) = (req.len as usize, (req.offset >> 16) as u32);
-        let refuse = |s| Reply::Now(Response::err(s));
+        let (slot, endpoint) = (req.offset as u8, (req.offset >> 8) as u8);
+        let client = ipc::badge_client(badge);
+        if let Some(i) = self.jobs.iter().position(|j| j.client() == client) {
+            let j = &self.jobs[i];
+            if (j.slot, j.endpoint, j.len) == (slot, endpoint, len) {
+                return match j.result {
+                    Some(r) => {
+                        self.jobs.remove(i);
+                        r
+                    }
+                    None => Response::err(Status::Pending),
+                };
+            }
+            let j = self.jobs.remove(i);
+            if j.result.is_none() {
+                let _ = self.usb.cancel(j.slot, j.endpoint);
+            }
+        }
         if req.offset >> 48 != 0 {
-            return refuse(Status::BadRequest);
+            return Response::err(Status::BadRequest);
         }
         if len > abi::usb::TRANSFER_MAX {
-            return refuse(Status::TooLarge);
+            return Response::err(Status::TooLarge);
         }
-        let (slot, endpoint) = match self.pipe(req.offset & 0xffff) {
-            Ok(p) => p,
-            Err(s) => return refuse(s),
-        };
-        let Some(token) = ctx.defer() else {
-            return refuse(Status::WouldBlock);
-        };
+        if let Err(s) = self.pipe(req.offset & 0xffff) {
+            return Response::err(s);
+        }
         let shm = session(badge);
         let out: &[u8] = if endpoint & 0x80 == 0 {
             &shm[..len]
         } else {
             &[]
         };
-        match self.usb.transfer(slot, endpoint, out, len) {
-            Ok(()) => {
-                let deadline = (ms != 0).then(|| usb::now_us() + ms as u64 * 1000);
-                if deadline.is_some() {
-                    usb::alarm(ms as u64 * 1000);
-                }
-                self.pending.push(Pending {
-                    slot,
-                    endpoint,
-                    token,
-                    badge,
-                    deadline,
-                });
-            }
-            Err(e) => ctx.respond(token, Response::err(status_of(e))),
+        if let Err(e) = self.usb.transfer(slot, endpoint, out, len) {
+            return Response::err(status_of(e));
         }
-        Reply::Later
+        let deadline = (ms != 0).then(|| usb::now_us() + ms as u64 * 1000);
+        if deadline.is_some() {
+            usb::alarm(ms as u64 * 1000);
+        }
+        self.jobs.push(Job {
+            slot,
+            endpoint,
+            len,
+            badge,
+            deadline,
+            result: None,
+        });
+        Response::err(Status::Pending)
     }
 
     /// `CLEAR_HALT`: at once (a few commands and a control transfer).
@@ -178,37 +207,36 @@ impl Host {
         Ok(0)
     }
 
-    /// What the controller reported (`t0`: when): transfers to their callers, unplugged
-    /// devices' callers told `Closed`, keys and pointer events to `ui`.
-    fn deliver(&mut self, ctx: &mut Ctx, input: usb::Input, t0: u64) {
+    /// What the controller reported (`t0`: when): transfers to their clients, unplugged
+    /// devices' clients told `Closed`, keys and pointer events to `ui`.
+    fn deliver(&mut self, input: usb::Input, t0: u64) {
         let head = page().head.load(Relaxed);
         for (slot, endpoint, result) in input.transfers {
-            let Some(i) = self
-                .pending
-                .iter()
-                .position(|p| p.slot == slot && p.endpoint == endpoint)
+            let waiting = |j: &&mut Job| j.slot == slot && j.endpoint == endpoint;
+            let Some(j) = self
+                .jobs
+                .iter_mut()
+                .filter(|j| j.result.is_none())
+                .find(waiting)
             else {
-                continue; // its caller ended
+                continue; // given up
             };
-            let p = self.pending.remove(i);
             let r = match result {
                 Ok((n, data)) => {
-                    session(p.badge)[..data.len()].copy_from_slice(&data);
+                    session(j.badge)[..data.len()].copy_from_slice(&data);
                     Response::ok(n as u64)
                 }
                 // The class driver decides what next (`CLEAR_HALT` after a stall).
                 Err(xhci::CC_STALL) => Response::err(Status::Stalled),
                 Err(_) => Response::err(Status::Refused),
             };
-            ctx.respond(p.token, r);
+            j.finish(r);
         }
-        self.pending.retain(|p| {
-            let gone = input.removed.contains(&p.slot);
-            if gone {
-                ctx.respond(p.token, Response::err(Status::Closed));
+        for j in self.jobs.iter_mut().filter(|j| j.result.is_none()) {
+            if input.removed.contains(&j.slot) {
+                j.finish(Response::err(Status::Closed));
             }
-            !gone
-        });
+        }
         push_keys(t0, &input.bytes);
         for (m, (mx, my)) in input.mice.into_iter().zip(input.max) {
             let len = m.buttons as u32 | (m.wheel as u8 as u32) << 8;
@@ -220,25 +248,28 @@ impl Host {
         }
     }
 
-    /// Transfers whose timeout passed: cancelled, their callers told `TimedOut`; the alarm set
+    /// Transfers whose timeout passed: cancelled, their clients told `TimedOut`; the alarm set
     /// for the next one. Run on every signal: a synchronous wait (a device plugged in, a
     /// cancel) may have taken the alarm's.
-    fn expire(&mut self, ctx: &mut Ctx) {
+    fn expire(&mut self) {
         let now = usb::now_us();
-        let (late, rest): (alloc::vec::Vec<Pending>, _) = core::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|p| p.deadline.is_some_and(|d| d <= now));
-        self.pending = rest;
-        for p in late {
-            if let Err(e) = self.usb.cancel(p.slot, p.endpoint) {
-                eprintln!("usb: cancelling a transfer on slot {}: {e:?}", p.slot);
+        let mut late = alloc::vec::Vec::new();
+        for j in self.jobs.iter_mut().filter(|j| j.result.is_none()) {
+            if j.deadline.is_some_and(|d| d <= now) {
+                late.push((j.slot, j.endpoint));
+                j.finish(Response::err(Status::TimedOut));
             }
-            ctx.respond(p.token, Response::err(Status::TimedOut));
+        }
+        for (slot, endpoint) in late {
+            if let Err(e) = self.usb.cancel(slot, endpoint) {
+                eprintln!("usb: cancelling a transfer on slot {slot}: {e:?}");
+            }
         }
         // What the cancels' waits read (other transfers that ended meanwhile).
         let input = self.usb.take_input(&mut log);
-        self.deliver(ctx, input, now);
-        if let Some(next) = self.pending.iter().filter_map(|p| p.deadline).min() {
+        self.deliver(input, now);
+        let waiting = self.jobs.iter().filter(|j| j.result.is_none());
+        if let Some(next) = waiting.filter_map(|j| j.deadline).min() {
             usb::alarm(next.saturating_sub(usb::now_us()).max(1000));
         }
     }
@@ -255,7 +286,7 @@ fn status_of(e: xhci::Error) -> Status {
 }
 
 impl Handler for Host {
-    fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+    fn request(&mut self, _ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
         // Root's programs only (and init's services, which run as root).
         if ipc::badge_uid(badge) != 0 {
             return Reply::Now(Response::err(Status::NotPermitted));
@@ -265,12 +296,12 @@ impl Handler for Host {
                 Ok(n) => Response::ok(n),
                 Err(s) => Response::err(s),
             }),
-            (Op::Control, abi::usb::TRANSFER) => self.transfer(ctx, badge, req),
+            (Op::Control, abi::usb::TRANSFER) => Reply::Now(self.transfer(badge, req)),
             (Op::Control, abi::usb::CLEAR_HALT) => {
                 let r = self.clear_halt(req.offset);
                 // What its waits read.
                 let input = self.usb.take_input(&mut log);
-                self.deliver(ctx, input, usb::now_us());
+                self.deliver(input, usb::now_us());
                 Reply::Now(match r {
                     Ok(n) => Response::ok(n),
                     Err(s) => Response::err(s),
@@ -281,25 +312,27 @@ impl Handler for Host {
         }
     }
 
-    fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
-        // Clients that ended: their transfers are answered (to free the reply objects), and
-        // nothing is written into their sessions, which are gone. Looked at on every signal: a
-        // synchronous wait may have taken `NOTIFY_CLIENTS`.
-        {
-            let ended: [u64; 4] = core::array::from_fn(|k| page().ended[k].swap(0, Acquire));
-            self.pending.retain(|p| {
-                let c = ipc::badge_client(p.badge) as usize;
-                let gone = ended.get(c / 64).is_some_and(|w| w >> (c % 64) & 1 != 0);
-                if gone {
-                    ctx.respond(p.token, Response::err(Status::Closed));
+    fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
+        // Clients that ended: their transfers are given up, and nothing is written into their
+        // sessions, which are gone. Looked at on every signal: a synchronous wait may have
+        // taken `NOTIFY_CLIENTS`.
+        let ended: [u64; 4] = core::array::from_fn(|k| page().ended[k].swap(0, Acquire));
+        let gone = |j: &Job| {
+            let c = j.client() as usize;
+            ended.get(c / 64).is_some_and(|w| w >> (c % 64) & 1 != 0)
+        };
+        for i in (0..self.jobs.len()).rev() {
+            if gone(&self.jobs[i]) {
+                let j = self.jobs.remove(i);
+                if j.result.is_none() {
+                    let _ = self.usb.cancel(j.slot, j.endpoint);
                 }
-                !gone
-            });
+            }
         }
         if bits & abi::NOTIFY_IRQ != 0 {
             let t0 = usb::now_us();
             let input = self.usb.interrupt(&mut log);
-            self.deliver(ctx, input, t0);
+            self.deliver(input, t0);
         }
         let head = page().head.load(Relaxed);
         if bits & abi::NOTIFY_TIMER != 0 {
@@ -310,7 +343,7 @@ impl Handler for Host {
         if page().head.load(Relaxed) != head {
             ipc().seL4_Signal(abi::usb::CAP_UI as seL4_Word);
         }
-        self.expire(ctx);
+        self.expire();
     }
 }
 
@@ -329,6 +362,6 @@ fn main(_args: libos::Args) -> i64 {
     println!("usb: ready in {} ms", (libos::now() - t0).as_millis());
     server::run(&mut Host {
         usb,
-        pending: alloc::vec::Vec::new(),
+        jobs: alloc::vec::Vec::new(),
     })
 }

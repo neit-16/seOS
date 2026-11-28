@@ -114,6 +114,8 @@ pub mod poll {
     pub const FROM_DEVICES: u64 = 2;
     pub const FROM_FS: u64 = 4;
     pub const FROM_NET: u64 = 8;
+    /// ADR-50: `usb`, a USB transfer ended.
+    pub const FROM_USB: u64 = 16;
     /// `init`: a server started again; arm everything again.
     pub const FROM_INIT: u64 = 128;
 }

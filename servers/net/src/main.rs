@@ -22,7 +22,7 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use core::sync::atomic::Ordering;
 
 use libos::{eprintln, println};
-use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{dhcpv4, icmp, raw, tcp, udp};
 use smoltcp::time::Instant;
@@ -347,12 +347,17 @@ enum Probe {
     Echo(u16),
 }
 
+/// A client's call that waits (ADR-50: no caller is kept waiting): answered `Pending`, worked
+/// on by `pump`, and its `result` given to the same request asked again (`key`). One per
+/// client (programs ask one thing at a time).
 struct Pending {
-    token: Token,
     badge: u64,
     wait: Wait,
     /// When it fails with `TimedOut` (µs).
     deadline: Option<u64>,
+    /// The request: op, handle, offset, length.
+    key: [u64; 4],
+    result: Option<Response>,
 }
 
 struct Net {
@@ -368,6 +373,8 @@ struct Net {
     /// When `note_no_buffers` last spoke (µs).
     no_buffers_noted: u64,
     pending: Vec<Pending>,
+    /// The request being handled, for `defer` (`Pending::key`).
+    asking: [u64; 4],
     dhcp: Option<SocketHandle>,
     /// eth1...: their DHCP and addresses (index `k - 1` for eth`k`). They give an
     /// address in the card's network; the gateway and DNS stay eth0's.
@@ -566,7 +573,7 @@ impl Net {
         }
     }
 
-    fn defer(&mut self, ctx: &mut Ctx, badge: u64, wait: Wait, timeout_us: Option<u64>) -> Reply {
+    fn defer(&mut self, _ctx: &mut Ctx, badge: u64, wait: Wait, timeout_us: Option<u64>) -> Reply {
         let h = match &wait {
             Wait::Read { h, .. }
             | Wait::Write { h, .. }
@@ -583,18 +590,35 @@ impl Net {
                     .unwrap_or(Response::err(Status::WouldBlock)),
             );
         }
-        match ctx.defer() {
-            Some(token) => {
-                self.pending.push(Pending {
-                    token,
-                    badge,
-                    wait,
-                    deadline: timeout_us.map(|t| now_us() + t),
-                });
-                Reply::Later
+        self.pending.push(Pending {
+            badge,
+            wait,
+            deadline: timeout_us.map(|t| now_us() + t),
+            key: self.asking,
+            result: None,
+        });
+        Reply::Now(Response::err(Status::Pending))
+    }
+
+    /// The client's call that waited, if `key` is the same request asked again: its result,
+    /// or `Pending` still. Another request gives it up.
+    fn answer(&mut self, client: u64, key: [u64; 4]) -> Option<Response> {
+        let i = self
+            .pending
+            .iter()
+            .position(|p| client_of(p.badge) == client)?;
+        if self.pending[i].key == key {
+            let r = self.pending[i].result;
+            if r.is_some() {
+                self.pending.remove(i);
             }
-            None => Reply::Now(Response::err(Status::WouldBlock)),
+            return Some(r.unwrap_or(Response::err(Status::Pending)));
         }
+        let p = self.pending.remove(i);
+        if p.result.is_none() {
+            self.finish(&p, &Response::err(Status::Closed));
+        }
+        None
     }
 
     /// One of the interface's addresses as `ip addr` shows it.
@@ -1733,7 +1757,7 @@ impl Net {
     }
 
     /// Echo replies for pending `PING`s.
-    fn echo_replies(&mut self, ctx: &mut Ctx) {
+    fn echo_replies(&mut self) {
         loop {
             let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp);
             let Ok((data, from)) = socket.recv() else {
@@ -1756,14 +1780,15 @@ impl Net {
             if ident != self.ident {
                 continue;
             }
-            if let Some(i) = self.pending.iter().position(
-                |p| matches!(p.wait, Wait::Ping { seq, sent: Some(_), .. } if seq == seq_no),
-            ) {
-                let p = self.pending.remove(i);
+            if let Some(p) = self.pending.iter_mut().find(|p| {
+                p.result.is_none()
+                    && matches!(p.wait, Wait::Ping { seq, sent: Some(_), .. } if seq == seq_no)
+            }) {
                 let Wait::Ping { sent: Some(t), .. } = p.wait else {
                     unreachable!()
                 };
-                ctx.respond(p.token, Response::ok(at - t));
+                p.result = Some(Response::ok(at - t));
+                server::ready(client_of(p.badge));
             }
         }
     }
@@ -2470,7 +2495,7 @@ impl Net {
     }
 
     /// Clients that ended: their sockets close and their waiting calls are forgotten.
-    fn forget_ended(&mut self, ctx: &mut Ctx) {
+    fn forget_ended(&mut self) {
         let mut ended = [0u64; 4];
         for (e, w) in ended.iter_mut().zip(&net_page().ended) {
             *e = w.swap(0, Ordering::AcqRel);
@@ -2495,9 +2520,8 @@ impl Net {
             .drain(..)
             .partition(|p| gone(client_of(p.badge)));
         self.pending = live;
-        for p in dead {
-            // Its reply cap died with it; this only frees the slot.
-            ctx.respond(p.token, Response::err(Status::Closed));
+        for p in dead.iter().filter(|p| p.result.is_none()) {
+            self.finish(p, &Response::err(Status::Closed));
         }
     }
 
@@ -2528,7 +2552,7 @@ impl Net {
 
     /// One run of the stack and of the waiting calls; `true` if its last poll changed a
     /// socket (data that arrived then, from loopback, waits for the next run).
-    fn pump_once(&mut self, ctx: &mut Ctx) -> bool {
+    fn pump_once(&mut self, _ctx: &mut Ctx) -> bool {
         if self.iface.is_none() || self.nic.is_none() {
             return false;
         }
@@ -2543,13 +2567,16 @@ impl Net {
         self.note_ipv6();
         self.mdns_answer();
         self.sntp();
-        self.echo_replies(ctx);
+        self.echo_replies();
         let at = now_us();
         if let Some(nic) = self.nic.as_ref() {
             nic.filter_timeout(at);
         }
         let mut pending = core::mem::take(&mut self.pending);
         pending.retain_mut(|p| {
+            if p.result.is_some() {
+                return true; // done, until the client asks again
+            }
             let done = self.progress(p.badge, &mut p.wait).or_else(|| {
                 p.deadline.is_some_and(|d| d <= at).then(|| match p.wait {
                     Wait::CaptureRead => Response::ok(0), // nothing in that time
@@ -2559,8 +2586,9 @@ impl Net {
             match done {
                 Some(r) => {
                     self.finish(p, &r);
-                    ctx.respond(p.token, r);
-                    false
+                    p.result = Some(r);
+                    server::ready(client_of(p.badge));
+                    true
                 }
                 None => true,
             }
@@ -2687,6 +2715,11 @@ impl Net {
     }
 
     /// A connect that failed or timed out frees its socket.
+    /// The calls still waiting (not done).
+    fn waiting(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().filter(|p| p.result.is_none())
+    }
+
     fn finish(&mut self, p: &Pending, r: &Response) {
         if let Wait::Resolve { job } = &p.wait
             && let Some(udp) = job.udp
@@ -2736,8 +2769,8 @@ impl Net {
         let filter = self.nic.as_ref().and_then(|n| n.filter_deadline());
         let next = [stack, looped, links, filter]
             .into_iter()
-            .chain(self.pending.iter().map(|p| p.deadline))
-            .chain(self.pending.iter().map(|p| match &p.wait {
+            .chain(self.waiting().map(|p| p.deadline))
+            .chain(self.waiting().map(|p| match &p.wait {
                 Wait::Connect {
                     remotes,
                     next,
@@ -2767,7 +2800,7 @@ impl Net {
                     .and_then(|n| n.job.as_ref())
                     .map(|j| Some(j.deadline).filter(|&d| d != 0)),
             )
-            .chain(self.pending.iter().map(|p| match &p.wait {
+            .chain(self.waiting().map(|p| match &p.wait {
                 Wait::Resolve { job } if job.deadline != 0 => Some(job.deadline),
                 _ => None,
             }))
@@ -2816,12 +2849,27 @@ impl Handler for Net {
         if self.iface.is_some() {
             self.reap_closing(now_us());
         }
+        let (client, key) = (
+            client_of(badge),
+            [req.op as u64, req.handle, req.offset, req.len],
+        );
+        if let Some(r) = self.answer(client, key) {
+            return Reply::Now(r);
+        }
+        self.asking = key;
         let reply = match self.handle_request(ctx, badge, req) {
             Ok(r) => r,
             Err(s) => Reply::Now(Response::err(s)),
         };
-        // A deferred call may be done at once (data already there).
+        // A waiting call may be done at once (data already there): its result now.
         self.pump(ctx);
+        if matches!(&reply, Reply::Now(r) if r.status == Status::Pending)
+            && let Some(r) = self
+                .answer(client, key)
+                .filter(|r| r.status != Status::Pending)
+        {
+            return Reply::Now(r);
+        }
         reply
     }
 
@@ -2834,7 +2882,7 @@ impl Handler for Net {
             self.alarm = None;
         }
         if bits & abi::NOTIFY_CLIENTS != 0 {
-            self.forget_ended(ctx);
+            self.forget_ended();
         }
         self.pump(ctx);
     }
@@ -3047,6 +3095,7 @@ fn setup() -> Box<Net> {
         closing: Vec::new(),
         no_buffers_noted: 0,
         pending: Vec::new(),
+        asking: [0; 4],
         dhcp: None,
         links: Vec::new(),
         resolver: resolver::Settings::default(),

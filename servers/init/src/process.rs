@@ -1461,6 +1461,8 @@ impl Processes {
             s.present = true;
         }
         self.service_started(which, usb);
+        // Programs' ready caps, for transfers that end (ADR-50); none yet at boot.
+        self.ready_restarted(usb);
         self.connect_usb()?;
         // Programs connected to the one before (USB pipes): their handles and sessions again.
         let connected: Vec<usize> = (0..self.procs.len())
@@ -2067,6 +2069,7 @@ impl Processes {
             (self.devices, FROM_DEVICES),
             (self.fs, FROM_FS),
             (self.net, FROM_NET),
+            (self.usb, FROM_USB),
         ]
         .into_iter()
         .filter_map(|(s, bit)| Some((s?, bit)))
