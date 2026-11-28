@@ -2,6 +2,7 @@
 //! bulk and interrupt endpoints of USB devices `usb` does not use itself (`docs/ipc/usb.md`).
 
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::{Handle, Result, init};
 
@@ -61,23 +62,36 @@ pub fn list() -> Result<Vec<Device>> {
         .collect())
 }
 
-/// Sends `data` (at most `SHM_USB_SIZE` bytes) on OUT endpoint `endpoint` of device `slot`;
-/// returns the bytes sent.
-pub fn send(slot: u8, endpoint: u8, data: &[u8]) -> Result<usize> {
-    shm()[..data.len()].copy_from_slice(data);
-    transfer(slot, endpoint, data.len())
+/// Sends `data` (at most `abi::usb::TRANSFER_MAX` bytes) on OUT endpoint `endpoint` of device
+/// `slot`; returns the bytes sent. `timeout`: `TimedOut` after it, the transfer cancelled.
+pub fn send(slot: u8, endpoint: u8, data: &[u8], timeout: Option<Duration>) -> Result<usize> {
+    let shm = shm();
+    let n = data.len().min(shm.len());
+    shm[..n].copy_from_slice(&data[..n]);
+    transfer(slot, endpoint, n, timeout)
 }
 
 /// Receives up to `buf.len()` bytes on IN endpoint `endpoint` (bit 7 set) of device `slot`;
-/// returns how many came.
-pub fn receive(slot: u8, endpoint: u8, buf: &mut [u8]) -> Result<usize> {
-    let n = transfer(slot, endpoint, buf.len())?;
+/// returns how many came. `Stalled`: the device halted the endpoint ([`clear_halt`]).
+pub fn receive(slot: u8, endpoint: u8, buf: &mut [u8], timeout: Option<Duration>) -> Result<usize> {
+    let len = buf.len().min(abi::SHM_USB_SIZE);
+    let n = transfer(slot, endpoint, len, timeout)?;
     buf[..n].copy_from_slice(&shm()[..n]);
     Ok(n)
 }
 
-fn transfer(slot: u8, endpoint: u8, len: usize) -> Result<usize> {
+/// After `Stalled`: the endpoint works again (both the host's side and the device's).
+pub fn clear_halt(slot: u8, endpoint: u8) -> Result<()> {
     let at = slot as u64 | (endpoint as u64) << 8;
+    usb()
+        .call(ipc::Op::Control, abi::usb::CLEAR_HALT, at, 0)
+        .map(drop)
+}
+
+fn transfer(slot: u8, endpoint: u8, len: usize, timeout: Option<Duration>) -> Result<usize> {
+    // At least 1 ms (0 is "none"), at most what 32 bits of ms hold.
+    let ms = timeout.map_or(0, |t| t.as_millis().clamp(1, u32::MAX as u128) as u64);
+    let at = slot as u64 | (endpoint as u64) << 8 | ms << 16;
     let n = usb().call(ipc::Op::Control, abi::usb::TRANSFER, at, len as u64)?;
     Ok((n as usize).min(len))
 }

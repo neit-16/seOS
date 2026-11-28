@@ -96,6 +96,8 @@ pub enum Status {
     Refused = 15,
     /// A symbolic link where a directory or file was wanted: `fs` follows none (ADR-41).
     Loop = 16,
+    /// A USB endpoint stalled: halted until `usb::CLEAR_HALT`.
+    Stalled = 17,
 }
 
 impl Status {
@@ -117,6 +119,7 @@ impl Status {
             14 => Status::TimedOut,
             15 => Status::Refused,
             16 => Status::Loop,
+            17 => Status::Stalled,
             _ => Status::BadRequest,
         }
     }
@@ -342,6 +345,7 @@ mod tests {
             Status::TimedOut,
             Status::Refused,
             Status::Loop,
+            Status::Stalled,
         ] {
             assert_eq!(Status::from_label(s as u64), s);
         }

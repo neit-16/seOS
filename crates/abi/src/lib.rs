@@ -59,9 +59,10 @@ pub const SHM_FS_SIZE: usize = 64 << 10;
 /// must cost at most 256 KiB; socket data moves 8 KiB per call.
 pub const SHM_NET: usize = 0x20_0004_0000;
 pub const SHM_NET_SIZE: usize = 8 << 10;
-/// Session with `usb` (ADR-49), made by `init::USB_CONNECT`: one transfer's data.
+/// Session with `usb` (ADR-49), made by `init::USB_CONNECT`: one transfer's data
+/// (`usb::TRANSFER_MAX`).
 pub const SHM_USB: usize = 0x20_0005_0000;
-pub const SHM_USB_SIZE: usize = PAGE;
+pub const SHM_USB_SIZE: usize = 64 << 10;
 /// Server side: the session region of client `i` (its process index, from the badge) is at
 /// `SESSIONS + i * SESSION_STRIDE`.
 pub const SESSIONS: usize = 0x30_0000_0000;
@@ -648,10 +649,16 @@ pub mod usb {
     /// `control` codes (USB pipes, `docs/ipc/usb.md`), root only. `LIST`: a `DEVICE_LEN`-byte
     /// record per device in the session; reply: how many.
     pub const LIST: u64 = 1;
-    /// `offset` = slot | endpoint << 8 (bit 7 of the endpoint: IN), `len` = bytes (at most
-    /// `SHM_USB_SIZE`): OUT sends the session's first `len` bytes, IN receives into it. Reply,
-    /// once the transfer ended: the bytes moved. Not on a HID device (`usb`'s own).
+    /// `offset` = slot | endpoint << 8 (bit 7 of the endpoint: IN) | timeout in ms << 16 (0:
+    /// none), `len` = bytes (at most `TRANSFER_MAX`): OUT sends the session's first `len`
+    /// bytes, IN receives into it. Reply, once the transfer ended: the bytes moved; `TimedOut`
+    /// (the transfer was cancelled), `Stalled`. Not on a HID device (`usb`'s own).
     pub const TRANSFER: u64 = 2;
+    /// `offset` = slot | endpoint << 8: after `Stalled`, clears the halt at both ends (the
+    /// controller's endpoint, and CLEAR_FEATURE(ENDPOINT_HALT) to the device).
+    pub const CLEAR_HALT: u64 = 3;
+    /// The most one `TRANSFER` moves on a bulk endpoint; 4 KiB on an interrupt one.
+    pub const TRANSFER_MAX: usize = 64 << 10;
     /// A `LIST` record: slot, port, class, subclass, protocol, endpoints (n ≤ 4), 2 zero
     /// bytes, vendor and product (u16 LE), 4 zero bytes; then per endpoint its address,
     /// attributes and max packet size (u16 LE).

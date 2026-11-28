@@ -871,12 +871,13 @@ fn qemu_disk() -> PathBuf {
     root().join("target/qemu/disk.img")
 }
 
-/// The USB stick's image (1 MiB of zeros), made when missing.
+/// The USB stick's image: 1 MiB holding byte `i % 251` at offset `i` (`usbtest` reads it).
 fn usb_stick() -> PathBuf {
     let path = root().join("target/qemu/usb-stick.img");
-    if !path.exists() {
+    let data: Vec<u8> = (0..1 << 20).map(|i: usize| (i % 251) as u8).collect();
+    if fs::read(&path).ok().as_ref() != Some(&data) {
         let _ = fs::create_dir_all(path.parent().unwrap());
-        let _ = fs::write(&path, vec![0u8; 1 << 20]);
+        let _ = fs::write(&path, data);
     }
     path
 }
@@ -927,17 +928,22 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
         .args([
             "-device",
-            "qemu-xhci,addr=0x3",
+            // 8 USB 2 ports (QEMU's default 4 made it add a hub for the fourth
+            // low or full speed device); they come after the 4 USB 3 ones, so the keyboard
+            // stays on port 5.
+            "qemu-xhci,addr=0x3,p2=8",
             "-device",
             "usb-kbd,id=kbd",
             "-device",
             "usb-tablet",
         ])
-        // a USB stick (mass storage, bulk-only SCSI) for the USB pipes' test
+        // a USB stick (mass storage, bulk-only SCSI) and a USB network adapter
+        // (whose status endpoint never has data: timeouts) for the USB pipes' test
         // (`usbtest`), after the keyboard and tablet so their ports stay the same.
         .arg("-drive")
         .arg(format!("file={},if=none,id=u0,format=raw", usb_stick().display()))
-        .args(["-device", "usb-storage,drive=u0"]);
+        .args(["-device", "usb-storage,drive=u0"])
+        .args(["-netdev", "user,id=u1", "-device", "usb-net,netdev=u1"]);
     match accel() {
         Some(accel) => cmd.args(["-accel", accel, "-cpu", "host"]),
         None => cmd.args(["-cpu", "cortex-a72"]),
@@ -4528,8 +4534,12 @@ fn qemu_net_steps() -> Vec<Step<'static>> {
         // ADR-49: USB pipes, with a stand-in class driver and QEMU's USB stick.
         Step::Send("usbtest\r"),
         Step::Expect("usbtest: a HID device's endpoint: Err(NotPermitted)"),
+        Step::Expect("usbtest: IN without a command: Err(Stalled)"),
+        Step::Expect("usbtest: clear halt: Ok(())"),
         Step::Expect("usbtest: INQUIRY: QEMU QEMU HARDDISK"),
         Step::Expect("status 0"),
+        Step::Expect("usbtest: READ(10): 65536 bytes in one transfer, pattern ok"),
+        Step::Expect("usbtest: interrupt IN with nothing to send: Err(TimedOut), Err(TimedOut)"),
         Step::Expect("> "),
     ]
 }

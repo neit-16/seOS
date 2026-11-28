@@ -156,9 +156,14 @@ impl Usb {
                     "usb: USB {what} on port {port} ({detail}, every {interval} ms)"
                 ));
             }
-            Err(xhci::Error::Unsupported) => log(&format!(
-                "usb: USB device on port {port} is not a keyboard or mouse"
-            )),
+            Err(xhci::Error::Unsupported) => {
+                let c = &self.xhci.last_config;
+                let hex: String = c.iter().take(64).map(|b| format!("{b:02x}")).collect();
+                log(&format!(
+                    "usb: USB device on port {port} is not a keyboard or mouse \
+                     (nor has endpoints for pipes; configuration {hex})"
+                ));
+            }
             Err(e) => log(&format!(
                 "usb: USB device on port {port} (speed {speed}): {e:?}"
             )),
@@ -169,6 +174,13 @@ impl Usb {
     /// unplugged devices are set up or forgotten.
     pub fn interrupt(&mut self, log: &mut dyn FnMut(&str)) -> Input {
         self.xhci.handle_interrupt();
+        let input = self.take_input(log);
+        ack_irq();
+        input
+    }
+
+    /// The events read already but not handled (also those a synchronous wait read).
+    pub fn take_input(&mut self, log: &mut dyn FnMut(&str)) -> Input {
         let mut input = Input::default();
         for e in self.xhci.take_events() {
             match e {
@@ -210,7 +222,6 @@ impl Usb {
                 }
             }
         }
-        ack_irq();
         input
     }
 
@@ -228,6 +239,22 @@ impl Usb {
         len: usize,
     ) -> Result<(), xhci::Error> {
         self.xhci.transfer(slot, ep, out, len)
+    }
+
+    /// Ends a pipe's transfer in flight (its caller's timeout passed).
+    pub fn cancel(&mut self, slot: u8, ep: u8) -> Result<(), xhci::Error> {
+        let r = self.xhci.cancel(slot, ep, &mut wait);
+        // `wait` acknowledges an interrupt before the next: the last one is acknowledged here,
+        // or the line stays held and no event comes again.
+        ack_irq();
+        r
+    }
+
+    /// After a stall: the endpoint works again.
+    pub fn clear_halt(&mut self, slot: u8, ep: u8) -> Result<(), xhci::Error> {
+        let r = self.xhci.clear_halt(slot, ep, &mut wait);
+        ack_irq();
+        r
     }
 
     /// `NOTIFY_TIMER`: the bytes of a held key, if its repeat is due.

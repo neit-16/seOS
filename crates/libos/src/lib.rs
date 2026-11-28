@@ -59,6 +59,8 @@ pub enum Error {
     NotExecutable,
     /// A symbolic link on the way, or opened: `fs` follows none (ADR-41).
     Loop,
+    /// A USB endpoint stalled: `usb::clear_halt` before using it again.
+    Stalled,
 }
 
 impl From<ipc::Status> for Error {
@@ -80,6 +82,7 @@ impl From<ipc::Status> for Error {
             TimedOut => Error::TimedOut,
             Refused => Error::Refused,
             Loop => Error::Loop,
+            Stalled => Error::Stalled,
             Ok | BadRequest => Error::BadRequest,
         }
     }

@@ -78,10 +78,14 @@ fn cpubench(only: &str) -> i64 {
 /// `blk` crashes while a 10 MiB file is written, and again
 /// while it is read back from the disk; the file must come back whole, with no error seen here.
 /// ADR-49: a stand-in class driver on USB pipes. Lists the devices; `usb`'s own
-/// keyboard is refused; then SCSI INQUIRY on a mass storage device (QEMU's `usb-storage`) over
-/// bulk-only transport: the command block out, 36 bytes of data in, the status in.
+/// keyboard is refused. On a mass storage device (QEMU's `usb-storage`), over bulk-only
+/// transport: an IN with no command stalls, and clearing the halt recovers; SCSI INQUIRY; 64 KiB
+/// of the stick in one transfer (its image holds byte `i % 251` at offset `i`). On a device
+/// whose interrupt endpoint never has data (QEMU's `usb-net`): a timeout, twice.
 fn usbtest() -> i64 {
+    use core::time::Duration;
     use libos::usb;
+    let second = Some(Duration::from_secs(1));
     if let Err(e) = usb::connect() {
         println!("usbtest: connect: {e:?}");
         return 1;
@@ -101,53 +105,123 @@ fn usbtest() -> i64 {
         );
     }
     if let Some(k) = devices.iter().find(|d| d.class.0 == 3) {
-        let r = usb::receive(k.slot, 0x81, &mut [0; 8]);
+        let r = usb::receive(k.slot, 0x81, &mut [0; 8], second);
         println!("usbtest: a HID device's endpoint: {:?}", r.map(drop));
     }
+    let endpoint = |d: &usb::Device, kind: u8, input: bool| {
+        d.endpoints[..d.endpoint_count]
+            .iter()
+            .find(|e| e.1 & 3 == kind && (e.0 & 0x80 != 0) == input)
+            .map(|e| e.0)
+    };
     let Some(d) = devices.iter().find(|d| d.class == (8, 6, 0x50)) else {
         println!("usbtest: no mass storage device (bulk-only SCSI)");
         return 1;
     };
-    let eps = &d.endpoints[..d.endpoint_count];
-    let bulk = |input: bool| {
-        eps.iter()
-            .find(|e| e.1 & 3 == 2 && (e.0 & 0x80 != 0) == input)
-            .map(|e| e.0)
-    };
-    let (Some(bulk_in), Some(bulk_out)) = (bulk(true), bulk(false)) else {
+    let (Some(bulk_in), Some(bulk_out)) = (endpoint(d, 2, true), endpoint(d, 2, false)) else {
         println!("usbtest: no bulk endpoints");
         return 1;
     };
-    let mut cbw = [0u8; 31];
-    cbw[..4].copy_from_slice(b"USBC");
-    cbw[4..8].copy_from_slice(&0x35u32.to_le_bytes()); // tag
-    cbw[8..12].copy_from_slice(&36u32.to_le_bytes()); // data length
-    cbw[12] = 0x80; // data in
-    cbw[14] = 6; // command block length
-    cbw[15..21].copy_from_slice(&[0x12, 0, 0, 0, 36, 0]); // INQUIRY
-    let (mut data, mut csw) = ([0u8; 36], [0u8; 13]);
-    let r = usb::send(d.slot, bulk_out, &cbw)
-        .and_then(|_| usb::receive(d.slot, bulk_in, &mut data))
-        .and_then(|n| usb::receive(d.slot, bulk_in, &mut csw).map(|m| (n, m)));
-    match r {
-        Ok((n, 13)) if &csw[..4] == b"USBS" && csw[4..8] == cbw[4..8] => {
-            fn text(b: &[u8]) -> &str {
-                core::str::from_utf8(b).unwrap_or("?").trim_end()
-            }
-            println!(
-                "usbtest: INQUIRY: {} {} {} ({n} bytes), status {}",
-                text(&data[8..16]),
-                text(&data[16..32]),
-                text(&data[32..36]),
-                csw[12]
-            );
-            (csw[12] != 0) as i64
+    // An IN before any command: the device stalls; once cleared, it takes commands again.
+    let r = usb::receive(d.slot, bulk_in, &mut [0; 13], second);
+    println!("usbtest: IN without a command: {:?}", r.map(drop));
+    println!(
+        "usbtest: clear halt: {:?}",
+        usb::clear_halt(d.slot, bulk_in)
+    );
+    // Bulk-only transport: the command block (CBW), the data, the status (CSW).
+    let scsi = |tag: u32, cb: &[u8], data: &mut [u8]| -> libos::Result<(usize, u8)> {
+        let mut cbw = [0u8; 31];
+        cbw[..4].copy_from_slice(b"USBC");
+        cbw[4..8].copy_from_slice(&tag.to_le_bytes());
+        cbw[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        cbw[12] = 0x80; // data in
+        cbw[14] = cb.len() as u8;
+        cbw[15..15 + cb.len()].copy_from_slice(cb);
+        let mut csw = [0u8; 13];
+        let step = |what: &str, e: libos::Error| {
+            println!("usbtest: {what}: {e:?}");
+            e
+        };
+        usb::send(d.slot, bulk_out, &cbw, second).map_err(|e| step("command block", e))?;
+        // No data phase when the command moves none (bulk-only transport §5.1).
+        let n = match data.is_empty() {
+            true => 0,
+            false => usb::receive(d.slot, bulk_in, data, second).map_err(|e| step("data", e))?,
+        };
+        let m = usb::receive(d.slot, bulk_in, &mut csw, second).map_err(|e| step("status", e))?;
+        if m != 13 || &csw[..4] != b"USBS" || csw[4..8] != tag.to_le_bytes() {
+            return Err(libos::Error::BadRequest);
         }
-        other => {
-            println!("usbtest: INQUIRY failed: {other:?}");
-            1
+        Ok((n, csw[12]))
+    };
+    fn text(b: &[u8]) -> &str {
+        core::str::from_utf8(b).unwrap_or("?").trim_end()
+    }
+    let mut inquiry = [0u8; 36];
+    match scsi(0x35, &[0x12, 0, 0, 0, 36, 0], &mut inquiry) {
+        Ok((n, status)) => println!(
+            "usbtest: INQUIRY: {} {} {} ({n} bytes), status {status}",
+            text(&inquiry[8..16]),
+            text(&inquiry[16..32]),
+            text(&inquiry[32..36])
+        ),
+        Err(e) => {
+            println!("usbtest: INQUIRY failed: {e:?}");
+            return 1;
         }
     }
+    // READ(10): 128 blocks of 512 bytes from block 0, in one transfer of 64 KiB. The first
+    // command after a reset gets CHECK CONDITION (unit attention): REQUEST SENSE, then again.
+    let mut data = alloc::vec![0u8; 64 << 10];
+    let read = [0x28, 0, 0, 0, 0, 0, 0, 0, 128, 0];
+    let mut result = scsi(0x36, &read, &mut data);
+    for tag in 0x40..0x42 {
+        if !matches!(result, Ok((_, 1))) {
+            break;
+        }
+        let mut sense = [0u8; 18];
+        let _ = scsi(tag, &[0x03, 0, 0, 0, 18, 0], &mut sense);
+        println!(
+            "usbtest: READ(10): check condition, sense key {:x}, code {:02x}",
+            sense[2] & 0xf,
+            sense[12]
+        );
+        result = scsi(tag + 0x10, &read, &mut data);
+    }
+    match result {
+        Ok((n, 0)) => {
+            let ok = n == data.len() && data.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8);
+            println!(
+                "usbtest: READ(10): {n} bytes in one transfer, pattern {}",
+                if ok { "ok" } else { "wrong" }
+            );
+            if !ok {
+                return 1;
+            }
+        }
+        other => {
+            println!("usbtest: READ(10) failed: {other:?}");
+            return 1;
+        }
+    }
+    // Nothing ever comes on usb-net's status endpoint: the transfer is cancelled at the
+    // timeout, and the endpoint takes the next one.
+    let Some((n, int_in)) = devices.iter().find_map(|n| {
+        endpoint(n, 3, true)
+            .filter(|_| n.class.0 != 3)
+            .map(|e| (n, e))
+    }) else {
+        println!("usbtest: no interrupt endpoint to time out on");
+        return 1;
+    };
+    let short = Some(Duration::from_millis(200));
+    let t0 = libos::now();
+    let a = usb::receive(n.slot, int_in, &mut [0; 8], short).map(drop);
+    let b = usb::receive(n.slot, int_in, &mut [0; 8], short).map(drop);
+    let ms = (libos::now() - t0).as_millis();
+    println!("usbtest: interrupt IN with nothing to send: {a:?}, {b:?} ({ms} ms)");
+    0
 }
 
 fn blkcrash() -> i64 {

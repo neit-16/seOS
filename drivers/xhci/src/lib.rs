@@ -37,12 +37,17 @@ const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
+const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_COMMAND_COMPLETION: u32 = 33;
 const TRB_PORT_STATUS_CHANGE: u32 = 34;
 
 const CC_SUCCESS: u32 = 1;
 const CC_SHORT_PACKET: u32 = 13;
+/// The device stalled the endpoint: it is halted until `clear_halt`.
+pub const CC_STALL: u32 = 6;
 
 const PORT_CCS: u32 = 1 << 0;
 const PORT_PED: u32 = 1 << 1;
@@ -60,6 +65,8 @@ pub enum Error {
     NoMemory,
     /// Not a device this driver handles (a hub, no HID interface).
     Unsupported,
+    /// The endpoint stalled and stays halted until `clear_halt`.
+    Halted,
 }
 
 /// What a device is good for.
@@ -85,8 +92,9 @@ pub struct Endpoint {
     pub interval: u8,
 }
 
-/// The size of one transfer: an endpoint's buffer is one page.
-pub const TRANSFER_MAX: usize = PAGE;
+/// The largest transfer: a bulk endpoint's buffer, physically contiguous and inside one
+/// 64 KiB-aligned block, so one TRB covers it. An interrupt endpoint's is one page.
+pub const TRANSFER_MAX: usize = 64 << 10;
 
 /// A configured endpoint of an `Other` device: its transfer ring and buffer.
 struct Pipe {
@@ -94,8 +102,11 @@ struct Pipe {
     dci: u8,
     ring: Ring,
     buf: (usize, u64),
+    buf_len: usize,
     /// The length of the transfer in flight.
     busy: Option<u32>,
+    /// It stalled: no transfer until `clear_halt`.
+    halted: bool,
 }
 
 /// An enumerated HID device with its interrupt-in endpoint.
@@ -115,6 +126,9 @@ pub struct Device {
     pub class: (u8, u8, u8),
     pub endpoints: Vec<Endpoint>,
     pipes: Vec<Pipe>,
+    /// Endpoint 0 and its buffer page, kept for `clear_halt`.
+    ep0: Option<Ring>,
+    ctrl_pa: u64,
     /// The HID interrupt-in endpoint's context index (0: none, an `Other` device).
     dci: u8,
     max_packet: u16,
@@ -219,6 +233,8 @@ pub struct Xhci {
     reset_done: bool,
     events: Vec<Event>,
     pub devices: Vec<Device>,
+    /// The last configuration descriptor read (what an unsupported device offers, for logs).
+    pub last_config: Vec<u8>,
 }
 
 impl Xhci {
@@ -244,6 +260,39 @@ impl Xhci {
     /// Bytes of the DMA region used so far (its high-water mark).
     pub fn dma_used(&self) -> usize {
         self.next_page * PAGE
+    }
+
+    /// `n` zeroed pages of the DMA region, physically contiguous inside one 64 KiB-aligned
+    /// block (`n` ≤ 16): a free block if one is whole again, else fresh pages from the end.
+    fn chunk(&mut self, n: usize) -> Result<(usize, u64), Error> {
+        const BLOCK: usize = 64 << 10;
+        let pages = |base: usize| (0..n).map(move |k| base + k * PAGE);
+        // Offsets of the region whose physical address is 64 KiB-aligned.
+        let first = (BLOCK - self.dma_pa as usize % BLOCK) % BLOCK;
+        let free = (first..self.next_page * PAGE)
+            .step_by(BLOCK)
+            .find(|&b| pages(b).all(|o| self.free_pages.contains(&o)));
+        let off = match free {
+            Some(b) => {
+                self.free_pages.retain(|o| !pages(b).any(|p| p == *o));
+                b
+            }
+            None => {
+                let from = self.next_page * PAGE;
+                let b = from + (BLOCK - (self.dma_pa as usize + from) % BLOCK) % BLOCK;
+                if b + n * PAGE > self.dma_len {
+                    return Err(Error::NoMemory);
+                }
+                // Pages skipped to align stay usable one at a time.
+                self.free_pages
+                    .extend((self.next_page * PAGE..b).step_by(PAGE));
+                self.next_page = b / PAGE + n;
+                b
+            }
+        };
+        // SAFETY: inside the DMA region, which only this driver uses.
+        unsafe { core::ptr::write_bytes((self.dma_va + off) as *mut u8, 0, n * PAGE) };
+        Ok((self.dma_va + off, self.dma_pa + off as u64))
     }
 
     /// A zeroed page of the DMA region: (virtual, physical).
@@ -298,6 +347,7 @@ impl Xhci {
             reset_done: false,
             events: Vec::new(),
             devices: Vec::new(),
+            last_config: Vec::new(),
         };
         let hcs1 = x.r32(mmio + 0x04);
         let hcs2 = x.r32(mmio + 0x08);
@@ -425,7 +475,8 @@ impl Xhci {
                 TRB_TRANSFER_EVENT => {
                     let (slot, dci) = ((control >> 24) as u8, ((control >> 16) & 0x1f) as u8);
                     if let Some(e) = self.pipe_done(slot, dci, code, status) {
-                        self.events.push(e);
+                        // A pipe's: a transfer's end, or (None) a cancelled one stopping.
+                        self.events.extend(e);
                         continue;
                     }
                     let Some(i) = self
@@ -473,11 +524,15 @@ impl Xhci {
         }
     }
 
-    /// A transfer event on a pipe of an `Other` device: what it moved.
-    fn pipe_done(&mut self, slot: u8, dci: u8, code: u32, status: u32) -> Option<Event> {
+    /// A transfer event on a pipe of an `Other` device: what it moved (`Some(None)`: the pipe's,
+    /// with no transfer waiting for it: one `cancel` stopped).
+    fn pipe_done(&mut self, slot: u8, dci: u8, code: u32, status: u32) -> Option<Option<Event>> {
         let d = self.devices.iter_mut().find(|d| d.slot == slot)?;
         let p = d.pipes.iter_mut().find(|p| p.dci == dci)?;
-        let len = p.busy.take()?;
+        let Some(len) = p.busy.take() else {
+            return Some(None);
+        };
+        p.halted |= code == CC_STALL;
         let result = match code {
             CC_SUCCESS | CC_SHORT_PACKET => {
                 let n = len.saturating_sub(status & 0xff_ffff);
@@ -492,11 +547,74 @@ impl Xhci {
             }
             c => Err(c),
         };
-        Some(Event::Transfer {
+        Some(Some(Event::Transfer {
             slot,
             endpoint: p.address,
             result,
-        })
+        }))
+    }
+
+    fn pipe(
+        &mut self,
+        slot: u8,
+        endpoint: u8,
+    ) -> Result<(&mut Pipe, &mut Option<Ring>, u64), Error> {
+        let d = self.devices.iter_mut().find(|d| d.slot == slot);
+        let d = d.ok_or(Error::Unsupported)?;
+        let p = d.pipes.iter_mut().find(|p| p.address == endpoint);
+        Ok((p.ok_or(Error::Unsupported)?, &mut d.ep0, d.ctrl_pa))
+    }
+
+    /// Ends the transfer in flight on a pipe (its caller gave up): Stop Endpoint, then the ring's
+    /// dequeue pointer moved past it, so the pipe takes new transfers.
+    pub fn cancel(&mut self, slot: u8, endpoint: u8, wait: &mut dyn FnMut()) -> Result<(), Error> {
+        let (p, _, _) = self.pipe(slot, endpoint)?;
+        if p.busy.take().is_none() {
+            return Ok(());
+        }
+        let dci = p.dci as u32;
+        let (at, cycle) = (p.ring.pa + (p.ring.next * 16) as u64, p.ring.cycle);
+        let target = (slot as u32) << 24 | dci << 16;
+        // A halted endpoint (a stall that came meanwhile) is already stopped.
+        let _ = self.command(0, TRB_STOP_EP << 10 | target, wait);
+        self.command(at | cycle as u64, TRB_SET_TR_DEQUEUE << 10 | target, wait)
+            .map(drop)
+    }
+
+    /// After a stall: Reset Endpoint, the dequeue pointer past what was left, then
+    /// CLEAR_FEATURE(ENDPOINT_HALT) to the device, so both ends start again (USB 2.0 §9.4.1).
+    pub fn clear_halt(
+        &mut self,
+        slot: u8,
+        endpoint: u8,
+        wait: &mut dyn FnMut(),
+    ) -> Result<(), Error> {
+        let (p, ep0, ctrl_pa) = self.pipe(slot, endpoint)?;
+        if p.busy.is_some() {
+            return Err(Error::NoMemory);
+        }
+        let dci = p.dci as u32;
+        let (at, cycle) = (p.ring.pa + (p.ring.next * 16) as u64, p.ring.cycle);
+        let mut ep0 = ep0.take().ok_or(Error::Unsupported)?;
+        let target = (slot as u32) << 24 | dci << 16;
+        let result = self
+            .command(0, TRB_RESET_EP << 10 | target, wait)
+            .or_else(|e| match e {
+                // Context State Error: it was not halted (a clear asked anyway).
+                Error::Completion(19, _) => Ok(0),
+                e => Err(e),
+            })
+            .and_then(|_| self.command(at | cycle as u64, TRB_SET_TR_DEQUEUE << 10 | target, wait))
+            .and_then(|_| {
+                let setup = [0x02, 1, 0, 0, endpoint, 0, 0, 0];
+                self.control(&mut ep0, slot, setup, ctrl_pa, wait)
+            });
+        let (p, ep0_slot, _) = self.pipe(slot, endpoint)?;
+        *ep0_slot = Some(ep0);
+        if result.is_ok() {
+            p.halted = false;
+        }
+        result
     }
 
     /// Starts a transfer on endpoint `endpoint` (bit 7: IN) of the `Other` device in `slot`:
@@ -513,7 +631,10 @@ impl Xhci {
         let p = d
             .and_then(|d| d.pipes.iter_mut().find(|p| p.address == endpoint))
             .ok_or(Error::Unsupported)?;
-        if p.busy.is_some() || len > TRANSFER_MAX || out.len() > TRANSFER_MAX {
+        if p.halted {
+            return Err(Error::Halted);
+        }
+        if p.busy.is_some() || len > p.buf_len || out.len() > p.buf_len {
             return Err(Error::NoMemory);
         }
         let len = if endpoint & 0x80 == 0 {
@@ -728,6 +849,7 @@ impl Xhci {
         let config =
             unsafe { core::slice::from_raw_parts(ctrl as *const u8, total as usize) }.to_vec();
         let interfaces = hid_interfaces(&config);
+        self.last_config.clone_from(&config);
         let Some(hid) = parse_config(&config) else {
             let other = parse_other(&config).ok_or(Error::Unsupported)?;
             read(self, &mut ep0, [0x00, 9, other.config, 0, 0, 0, 0, 0], wait)?;
@@ -750,6 +872,8 @@ impl Xhci {
                 class: other.class,
                 endpoints: other.endpoints,
                 pipes,
+                ep0: Some(ep0),
+                ctrl_pa,
                 dci: 0,
                 max_packet: 0,
                 int_in: Ring::new(int_page),
@@ -821,6 +945,8 @@ impl Xhci {
             class: (3, 0, 0),
             endpoints: Vec::new(),
             pipes: Vec::new(),
+            ep0: Some(ep0),
+            ctrl_pa,
             dci,
             max_packet: hid.max_packet,
             int_in,
@@ -842,15 +968,23 @@ impl Xhci {
         let ctx = self.ctx;
         let mut pipes = Vec::new();
         for e in endpoints {
-            let (ring, buf) = (self.page()?, self.page()?);
-            pages.extend([ring.0, buf.0]);
+            let n = if e.attributes & 3 == 2 {
+                TRANSFER_MAX / PAGE
+            } else {
+                1
+            };
+            let (ring, buf) = (self.page()?, self.chunk(n)?);
+            pages.push(ring.0);
+            pages.extend((0..n).map(|k| buf.0 + k * PAGE));
             let dci = (e.address & 0xf) * 2 + (e.address >> 7);
             pipes.push(Pipe {
                 address: e.address,
                 dci,
                 ring: Ring::new(ring),
                 buf,
+                buf_len: n * PAGE,
                 busy: None,
+                halted: false,
             });
         }
         let last = pipes.iter().map(|p| p.dci).max().unwrap_or(1);
@@ -1076,6 +1210,27 @@ mod tests {
             .map(|e| (e.address, e.attributes, e.max_packet))
             .collect();
         assert_eq!(eps, [(0x81, 2, 512), (0x02, 2, 512)]);
+    }
+
+    #[test]
+    fn finds_the_rndis_status_endpoint() {
+        // QEMU's usb-net, configuration index 0 (RNDIS, value 2): the communication interface
+        // with its class descriptors and interrupt IN 1, then the data interface (bulk 2).
+        let c = [
+            9, 2, 67, 0, 2, 2, 0, 0xc0, 0x32, //
+            9, 4, 0, 0, 1, 2, 2, 0xff, 0, //
+            5, 0x24, 0, 0x10, 1, //
+            5, 0x24, 1, 0, 1, //
+            4, 0x24, 2, 0, //
+            5, 0x24, 6, 0, 1, //
+            7, 5, 0x81, 3, 16, 0, 32, //
+            9, 4, 1, 0, 2, 0x0a, 0, 0, 0, //
+            7, 5, 0x82, 2, 0x40, 0, 0, //
+            7, 5, 0x02, 2, 0x40, 0, 0,
+        ];
+        let o = parse_other(&c).unwrap();
+        assert_eq!((o.config, o.class), (2, (2, 2, 0xff)));
+        assert_eq!(o.endpoints.len(), 1);
     }
 
     #[test]

@@ -63,12 +63,14 @@ fn log(line: &str) {
     println!("{line}");
 }
 
-/// A transfer in flight: device slot, endpoint, the caller waiting, and its badge.
+/// A transfer in flight: device slot, endpoint, the caller waiting, its badge, and when it
+/// gives up (µs, `usb::now_us`).
 struct Pending {
     slot: u8,
     endpoint: u8,
     token: Token,
     badge: u64,
+    deadline: Option<u64>,
 }
 
 struct Host {
@@ -106,32 +108,38 @@ impl Host {
         Ok(devices.len().min(abi::SHM_USB_SIZE / abi::usb::DEVICE_LEN) as u64)
     }
 
-    /// `TRANSFER`: checked, started, and answered when it ends (`notified`).
-    fn transfer(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
-        let (slot, endpoint, len) = (req.offset as u8, (req.offset >> 8) as u8, req.len as usize);
-        let refuse = |s| Reply::Now(Response::err(s));
-        if req.offset >> 16 != 0 {
-            return refuse(Status::BadRequest);
-        }
-        if len > abi::SHM_USB_SIZE {
-            return refuse(Status::TooLarge);
-        }
-        let Some(d) = self.usb.devices().iter().find(|d| d.slot == slot) else {
-            return refuse(Status::NotFound);
-        };
+    /// The pipe `offset` names (slot | endpoint << 8), if the caller may use it now.
+    fn pipe(&self, offset: u64) -> Result<(u8, u8), Status> {
+        let (slot, endpoint) = (offset as u8, (offset >> 8) as u8);
+        let d = self.usb.devices().iter().find(|d| d.slot == slot);
+        let d = d.ok_or(Status::NotFound)?;
         if d.kind != xhci::Kind::Other {
-            return refuse(Status::NotPermitted);
+            return Err(Status::NotPermitted);
         }
         if !d.endpoints.iter().any(|e| e.address == endpoint) {
-            return refuse(Status::NotFound);
+            return Err(Status::NotFound);
         }
-        if self
-            .pending
-            .iter()
-            .any(|p| p.slot == slot && p.endpoint == endpoint)
-        {
-            return refuse(Status::WouldBlock);
+        let busy = |p: &Pending| p.slot == slot && p.endpoint == endpoint;
+        if self.pending.iter().any(busy) {
+            return Err(Status::WouldBlock);
         }
+        Ok((slot, endpoint))
+    }
+
+    /// `TRANSFER`: checked, started, and answered when it ends or its timeout passes.
+    fn transfer(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+        let (len, ms) = (req.len as usize, (req.offset >> 16) as u32);
+        let refuse = |s| Reply::Now(Response::err(s));
+        if req.offset >> 48 != 0 {
+            return refuse(Status::BadRequest);
+        }
+        if len > abi::usb::TRANSFER_MAX {
+            return refuse(Status::TooLarge);
+        }
+        let (slot, endpoint) = match self.pipe(req.offset & 0xffff) {
+            Ok(p) => p,
+            Err(s) => return refuse(s),
+        };
         let Some(token) = ctx.defer() else {
             return refuse(Status::WouldBlock);
         };
@@ -142,15 +150,107 @@ impl Host {
             &[]
         };
         match self.usb.transfer(slot, endpoint, out, len) {
-            Ok(()) => self.pending.push(Pending {
-                slot,
-                endpoint,
-                token,
-                badge,
-            }),
-            Err(_) => ctx.respond(token, Response::err(Status::Refused)),
+            Ok(()) => {
+                let deadline = (ms != 0).then(|| usb::now_us() + ms as u64 * 1000);
+                if deadline.is_some() {
+                    usb::alarm(ms as u64 * 1000);
+                }
+                self.pending.push(Pending {
+                    slot,
+                    endpoint,
+                    token,
+                    badge,
+                    deadline,
+                });
+            }
+            Err(e) => ctx.respond(token, Response::err(status_of(e))),
         }
         Reply::Later
+    }
+
+    /// `CLEAR_HALT`: at once (a few commands and a control transfer).
+    fn clear_halt(&mut self, offset: u64) -> Result<u64, Status> {
+        if offset >> 16 != 0 {
+            return Err(Status::BadRequest);
+        }
+        let (slot, endpoint) = self.pipe(offset)?;
+        self.usb.clear_halt(slot, endpoint).map_err(status_of)?;
+        Ok(0)
+    }
+
+    /// What the controller reported (`t0`: when): transfers to their callers, unplugged
+    /// devices' callers told `Closed`, keys and pointer events to `ui`.
+    fn deliver(&mut self, ctx: &mut Ctx, input: usb::Input, t0: u64) {
+        let head = page().head.load(Relaxed);
+        for (slot, endpoint, result) in input.transfers {
+            let Some(i) = self
+                .pending
+                .iter()
+                .position(|p| p.slot == slot && p.endpoint == endpoint)
+            else {
+                continue; // its caller ended
+            };
+            let p = self.pending.remove(i);
+            let r = match result {
+                Ok((n, data)) => {
+                    session(p.badge)[..data.len()].copy_from_slice(&data);
+                    Response::ok(n as u64)
+                }
+                // The class driver decides what next (`CLEAR_HALT` after a stall).
+                Err(xhci::CC_STALL) => Response::err(Status::Stalled),
+                Err(_) => Response::err(Status::Refused),
+            };
+            ctx.respond(p.token, r);
+        }
+        self.pending.retain(|p| {
+            let gone = input.removed.contains(&p.slot);
+            if gone {
+                ctx.respond(p.token, Response::err(Status::Closed));
+            }
+            !gone
+        });
+        push_keys(t0, &input.bytes);
+        for (m, (mx, my)) in input.mice.into_iter().zip(input.max) {
+            let len = m.buttons as u32 | (m.wheel as u8 as u32) << 8;
+            let data = (m.x as u64) << 32 | m.y as u64;
+            push(t0, POINTER, len, data, (mx as u64) << 32 | my as u64);
+        }
+        if page().head.load(Relaxed) != head {
+            ipc().seL4_Signal(abi::usb::CAP_UI as seL4_Word);
+        }
+    }
+
+    /// Transfers whose timeout passed: cancelled, their callers told `TimedOut`; the alarm set
+    /// for the next one. Run on every signal: a synchronous wait (a device plugged in, a
+    /// cancel) may have taken the alarm's.
+    fn expire(&mut self, ctx: &mut Ctx) {
+        let now = usb::now_us();
+        let (late, rest): (alloc::vec::Vec<Pending>, _) = core::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.deadline.is_some_and(|d| d <= now));
+        self.pending = rest;
+        for p in late {
+            if let Err(e) = self.usb.cancel(p.slot, p.endpoint) {
+                eprintln!("usb: cancelling a transfer on slot {}: {e:?}", p.slot);
+            }
+            ctx.respond(p.token, Response::err(Status::TimedOut));
+        }
+        // What the cancels' waits read (other transfers that ended meanwhile).
+        let input = self.usb.take_input(&mut log);
+        self.deliver(ctx, input, now);
+        if let Some(next) = self.pending.iter().filter_map(|p| p.deadline).min() {
+            usb::alarm(next.saturating_sub(usb::now_us()).max(1000));
+        }
+    }
+}
+
+/// A driver error as the caller sees it.
+fn status_of(e: xhci::Error) -> Status {
+    match e {
+        xhci::Error::Halted | xhci::Error::Completion(xhci::CC_STALL, _) => Status::Stalled,
+        xhci::Error::NoMemory => Status::WouldBlock,
+        xhci::Error::Unsupported => Status::NotFound,
+        _ => Status::Refused,
     }
 }
 
@@ -166,14 +266,26 @@ impl Handler for Host {
                 Err(s) => Response::err(s),
             }),
             (Op::Control, abi::usb::TRANSFER) => self.transfer(ctx, badge, req),
+            (Op::Control, abi::usb::CLEAR_HALT) => {
+                let r = self.clear_halt(req.offset);
+                // What its waits read.
+                let input = self.usb.take_input(&mut log);
+                self.deliver(ctx, input, usb::now_us());
+                Reply::Now(match r {
+                    Ok(n) => Response::ok(n),
+                    Err(s) => Response::err(s),
+                })
+            }
+
             _ => Reply::Now(Response::err(Status::BadRequest)),
         }
     }
 
     fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
         // Clients that ended: their transfers are answered (to free the reply objects), and
-        // nothing is written into their sessions, which are gone.
-        if bits & abi::NOTIFY_CLIENTS != 0 {
+        // nothing is written into their sessions, which are gone. Looked at on every signal: a
+        // synchronous wait may have taken `NOTIFY_CLIENTS`.
+        {
             let ended: [u64; 4] = core::array::from_fn(|k| page().ended[k].swap(0, Acquire));
             self.pending.retain(|p| {
                 let c = ipc::badge_client(p.badge) as usize;
@@ -184,43 +296,12 @@ impl Handler for Host {
                 !gone
             });
         }
-        let head = page().head.load(Relaxed);
         if bits & abi::NOTIFY_IRQ != 0 {
             let t0 = usb::now_us();
             let input = self.usb.interrupt(&mut log);
-            for (slot, endpoint, result) in input.transfers {
-                let Some(i) = self
-                    .pending
-                    .iter()
-                    .position(|p| p.slot == slot && p.endpoint == endpoint)
-                else {
-                    continue; // its caller ended
-                };
-                let p = self.pending.remove(i);
-                let r = match result {
-                    Ok((n, data)) => {
-                        session(p.badge)[..data.len()].copy_from_slice(&data);
-                        Response::ok(n as u64)
-                    }
-                    // A stall or another USB error: the class driver decides what next.
-                    Err(_) => Response::err(Status::Refused),
-                };
-                ctx.respond(p.token, r);
-            }
-            self.pending.retain(|p| {
-                let gone = input.removed.contains(&p.slot);
-                if gone {
-                    ctx.respond(p.token, Response::err(Status::Closed));
-                }
-                !gone
-            });
-            push_keys(t0, &input.bytes);
-            for (m, (mx, my)) in input.mice.into_iter().zip(input.max) {
-                let len = m.buttons as u32 | (m.wheel as u8 as u32) << 8;
-                let data = (m.x as u64) << 32 | m.y as u64;
-                push(t0, POINTER, len, data, (mx as u64) << 32 | my as u64);
-            }
+            self.deliver(ctx, input, t0);
         }
+        let head = page().head.load(Relaxed);
         if bits & abi::NOTIFY_TIMER != 0 {
             let mut bytes = alloc::vec::Vec::new();
             self.usb.tick(&mut bytes);
@@ -229,6 +310,7 @@ impl Handler for Host {
         if page().head.load(Relaxed) != head {
             ipc().seL4_Signal(abi::usb::CAP_UI as seL4_Word);
         }
+        self.expire(ctx);
     }
 }
 
