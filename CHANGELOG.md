@@ -1,5 +1,12 @@
 # Changelog
 
+## the USB host as its own process, and USB pipes
+
+- `usb` (ADR-49) is the xHCI driver and the HID keyboards and pointers, a built-in service started after `blk`, on desktop and headless builds. `ui` reads keys and pointer events from a page `usb` fills (`abi::HidPage`, `docs/ipc/usb.md`), each event with the time of its interrupt; `ui` loses the caps `xhci`, `usb-irq` and `dma`. Key repeat moved with the keyboard.
+- `init` starts every driver with an interrupt (`blk`, `nic`, `usb`) again at once. `usb` is ready again in 30–70 ms; the tests check every start is within 2 s and that keys and the pointer work after `svc restart usb` and `kill usb`. Test builds let root `kill` a driver.
+- USB pipes: root's programs connect with `init::USB_CONNECT` and list devices, move up to 64 KiB per transfer on the bulk and interrupt endpoints of devices that are not HID (with a timeout), and clear a stall (`Status::Stalled`, `usb::CLEAR_HALT`). `libos::usb`; `bench usbtest` runs SCSI over a QEMU USB stick.
+- Fixed: the HID report descriptor parser could loop for good on a hostile descriptor; `svc list` positions shifted after a service with nothing to run on; `svcmgr` killed right after starting a daemon could start a second copy; the SQLite kill test raced its journal on a busy host.
+
 ## the disk's driver as its own process
 
 - `blk` (ADR-48) is the NVMe driver, a built-in service started after `devices` and before `fs`. `fs` keeps the file system and its cache and loses the caps `pci-device`, `pci-irq` and `dma`. The two share `init`'s disk region (the driver's queues and `fs`'s cache, which the disk reads and writes directly) and a page of 31 requests (`abi::BlkPage`, `docs/ipc/blk.md`), with a doorbell each way.
