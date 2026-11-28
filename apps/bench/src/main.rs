@@ -997,8 +997,16 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
                 (4, abi::ui::MOUSE),
             ],
         ),
+        // ADR-49: USB pipes, root only (`USB_CONNECT` first).
+        "usb" => {
+            if let Err(e) = libos::usb::connect() {
+                println!("fuzz usb: connect: {e:?}");
+                return 1;
+            }
+            (abi::CAP_USB, abi::SHM_USB, abi::SHM_USB_SIZE, &[])
+        }
         _ => {
-            eprintln!("usage: fuzz init|devices|fs|net|ui [seconds] [seed]");
+            eprintln!("usage: fuzz init|devices|fs|net|ui|usb [seconds] [seed]");
             return 2;
         }
     };
@@ -1041,6 +1049,11 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
         if server == "ui" && label == 2 {
             // Writes to the terminal: short ones, so the console is not flooded with megabytes.
             w[2] %= 256;
+        }
+        if server == "usb" && label == ipc::Op::Control as u64 && w[0] == abi::usb::TRANSFER {
+            // Every transfer with a timeout (1-50 ms): a device that never answers would keep
+            // the fuzzer waiting for good.
+            w[1] = w[1] & !(0xffff_ffff << 16) | (1 + rand() % 50) << 16;
         }
         // A skipped (label, code): code u64::MAX means every request with that label.
         if skip
@@ -1093,6 +1106,7 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
             .is_ok(),
         "fs" => libos::fs::metadata("/").is_ok(),
         "net" => libos::sys::net_info().is_ok(),
+        "usb" => libos::usb::list().is_ok(),
         _ => libos::Handle::from_slot(CAP_STDIN)
             .control(abi::ui::PENDING, 0)
             .is_ok(),

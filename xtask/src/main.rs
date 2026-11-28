@@ -4287,6 +4287,9 @@ fn demo_steps<'a>(
         Step::Send("id; echo top secret > secret.txt; chmod 600 secret.txt; ls -l\r"),
         Step::Expect("uid=1000(alice) gid=100(users)"),
         Step::Expect("-rw------- alice    users"),
+        // ADR-49: USB pipes are root's only.
+        Step::Send("usbtest\r"),
+        Step::Expect("usbtest: connect: NotPermitted"),
         Step::Send("cat /etc/users\r"),
         Step::Expect("cat: /etc/users: permission denied"),
         Step::Send("sudo whoami\r"),
@@ -7814,19 +7817,24 @@ fn fuzz_one(server: &str, secs: u64, seed: u64, trace: Option<&str>) -> Result {
     } else {
         format!("fuzz {server} {secs} {seed} {}\r", trace.unwrap_or(""))
     };
+    // USB pipes are root's only; every other server is fuzzed as bob.
+    let (user, password, prompt) = match server {
+        "usb" => ("root\r", "root-pw\r", "/root> "),
+        _ => ("bob\r", "bob-pw\r", "/home/bob> "),
+    };
     let result = boot(
         &format!("fuzz-{server}"),
         &loader,
         &[
             Step::Expect("login: "),
-            Step::Send("bob\r"),
+            Step::Send(user),
             Step::Expect("Password: "),
-            Step::Send("bob\r"),
+            Step::Send(user),
             Step::Expect("New password: "),
-            Step::Send("bob-pw\r"),
+            Step::Send(password),
             Step::Expect("Retype new password: "),
-            Step::Send("bob-pw\r"),
-            Step::Expect("/home/bob> "),
+            Step::Send(password),
+            Step::Expect(prompt),
             Step::Send(&cmd),
             Step::Expect("FUZZ "),
             Step::Expect("> "),

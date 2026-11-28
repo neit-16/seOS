@@ -307,7 +307,7 @@ pub mod init {
     /// mounting and whenever `FsPage::want_net` is set.
     pub const NET_IMAGE: u64 = 20;
     /// From `devices` only, once it has started (and printed what it prints at start):
-    /// `init` gives `ui` a handle to `devices` and tells it to start USB.
+    /// `init` gives `ui` a handle to `devices` (USB moved to `usb`).
     pub const DEVICES_READY: u64 = 21;
     /// Servers only: maps BAR `offset >> 8` of PCI function `offset & 0xff` (bus 0) into the
     /// caller at the next free place of its `MMIO` window. Reply: the address. BAR 6 means the
