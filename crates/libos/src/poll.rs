@@ -61,6 +61,13 @@ fn arm(source: Source, events: u64) -> Result<u64> {
     }
 }
 
+/// Blocks until a server signals the ready notification (after `Status::Pending`, ADR-50).
+/// Not cleared first: a signal sent since the `Pending` reply must not be lost; an older one
+/// costs one more round.
+pub(crate) fn wait_ready() {
+    ipc().seL4_Wait(abi::CAP_READY as sel4_sys::seL4_Word);
+}
+
 /// Waits until one of `fds` is ready, or `timeout` passes (`None`: no limit; zero: just look).
 /// Returns how many are ready (0: the timeout); each one's `ready` says what.
 pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {

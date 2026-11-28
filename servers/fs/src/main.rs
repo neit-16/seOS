@@ -22,7 +22,7 @@ use core::sync::atomic::Ordering;
 
 use abi::fs as api;
 use libos::{eprintln, println};
-use server::{Ctx, Handler, Op, Reply, Request, Response, Status, Token};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 
 use cache::{Cache, dma};
 use disk::{Disk, wait_disk};
@@ -65,21 +65,11 @@ struct Open {
     pipe: Option<usize>,
 }
 
-/// A request waiting on a pipe: its reply, client badge, and session region range.
-struct Waiting {
-    token: Token,
-    badge: u64,
-    off: usize,
-    len: usize,
-}
-
 struct Pipe {
     buf: VecDeque<u8>,
     /// Open read and write ends, shared tokens included.
     readers: u32,
     writers: u32,
-    reader: Option<Waiting>,
-    writer: Option<Waiting>,
 }
 
 /// Who is asking: the user id from the badge (ADR-6), its primary group and
@@ -558,11 +548,11 @@ impl Fs {
     }
 
     /// Closes handle slot `i` (pipe ends wake whoever waits on the other end).
-    fn close(&mut self, ctx: &mut Ctx, i: usize) {
+    fn close(&mut self, i: usize) {
         self.armed.retain(|&(_, j, _)| j != i);
         if let Some(open) = self.opens[i].take() {
             match open.pipe {
-                Some(p) => self.release_end(ctx, p, open.write),
+                Some(p) => self.release_end(p, open.write),
                 None => self.forget(open.mount, open.ino),
             }
         }
@@ -599,64 +589,27 @@ impl Fs {
     }
 
     /// One reference to a pipe end is gone (a closed handle or a dropped token).
-    fn release_end(&mut self, ctx: &mut Ctx, p: usize, write: bool) {
+    fn release_end(&mut self, p: usize, write: bool) {
         let Some(pipe) = self.pipes[p].as_mut() else {
             return;
         };
+        // A reader or writer waiting on the other end learns it through `wake_armed`.
         if write {
             pipe.writers -= 1;
         } else {
             pipe.readers -= 1;
-        }
-        if pipe.writers == 0
-            && pipe.buf.is_empty()
-            && let Some(w) = pipe.reader.take()
-        {
-            ctx.respond(w.token, Response::ok(0)); // end of file
-        }
-        if pipe.readers == 0
-            && let Some(w) = pipe.writer.take()
-        {
-            ctx.respond(w.token, Response::err(Status::Closed));
         }
         if pipe.readers == 0 && pipe.writers == 0 {
             self.pipes[p] = None;
         }
     }
 
-    /// Moves bytes between a pipe and whoever waits on it.
-    fn serve_pipe(&mut self, ctx: &mut Ctx, p: usize) {
-        let Some(pipe) = self.pipes[p].as_mut() else {
-            return;
-        };
-        if let Some(w) = pipe.reader.as_ref()
-            && (!pipe.buf.is_empty() || pipe.writers == 0)
-        {
-            let n = w.len.min(pipe.buf.len());
-            let shm = server::shm(w.badge);
-            for (dst, b) in shm[w.off..w.off + n].iter_mut().zip(pipe.buf.drain(..n)) {
-                *dst = b;
-            }
-            let w = pipe.reader.take().unwrap();
-            ctx.respond(w.token, Response::ok(n as u64));
-        }
-        if let Some(w) = pipe.writer.as_ref() {
-            let space = api::PIPE_SIZE - pipe.buf.len();
-            if space > 0 {
-                let n = w.len.min(space);
-                pipe.buf.extend(&server::shm(w.badge)[w.off..w.off + n]);
-                let w = pipe.writer.take().unwrap();
-                ctx.respond(w.token, Response::ok(n as u64));
-            }
-        }
-    }
-
-    /// `read` and `write` on a pipe end: at once if there is data (or room), else later.
-    fn pipe_io(&mut self, ctx: &mut Ctx, badge: u64, i: usize, req: Request) -> Reply {
+    /// `read` and `write` on a pipe end: at once if there is data (or room); else `Pending`
+    /// (ADR-50), the handle armed, and the client asks again once `wake_armed` signals it.
+    fn pipe_io(&mut self, badge: u64, i: usize, req: Request) -> Reply {
         let open = self.opened(i);
         let (p, write) = (open.pipe.unwrap(), open.write);
-        let (off, len) = (req.offset as usize, req.len as usize);
-        let Ok(r) = region(off, len) else {
+        let Ok(r) = region(req.offset as usize, req.len as usize) else {
             return Reply::Now(Response::err(Status::TooLarge));
         };
         match (req.op, write) {
@@ -667,37 +620,32 @@ impl Fs {
         if write && pipe.readers == 0 {
             return Reply::Now(Response::err(Status::Closed));
         }
-        let ready = if write {
-            pipe.buf.len() < api::PIPE_SIZE || len == 0
+        let shm = &mut server::shm(badge)[r.clone()];
+        let n = if write {
+            let n = shm.len().min(api::PIPE_SIZE - pipe.buf.len());
+            pipe.buf.extend(&shm[..n]);
+            n
         } else {
-            !pipe.buf.is_empty() || pipe.writers == 0 || len == 0
+            let n = shm.len().min(pipe.buf.len());
+            for (dst, b) in shm.iter_mut().zip(pipe.buf.drain(..n)) {
+                *dst = b;
+            }
+            n
         };
-        let busy = if write {
-            pipe.writer.is_some()
-        } else {
-            pipe.reader.is_some()
-        };
-        if !ready && busy {
-            return Reply::Now(Response::err(Status::WouldBlock)); // one waiter per end
+        // Nothing moved on a request for something: wait (a read with no writer left is the
+        // end of the file instead).
+        if n == 0 && !r.is_empty() && (write || pipe.writers > 0) {
+            let client = ipc::badge_client(badge);
+            let events = if write {
+                abi::poll::WRITE
+            } else {
+                abi::poll::READ
+            };
+            self.armed.retain(|&(c, j, _)| !(c == client && j == i));
+            self.armed.push((client, i, events));
+            return Reply::Now(Response::err(Status::Pending));
         }
-        let Some(token) = ctx.defer() else {
-            return Reply::Now(Response::err(Status::WouldBlock));
-        };
-        let w = Waiting {
-            token,
-            badge,
-            off: r.start,
-            len,
-        };
-        if write {
-            pipe.writer = Some(w);
-        } else {
-            pipe.reader = Some(w);
-        }
-        // Serve at once if possible (also wakes the other end), else the request waits.
-        self.serve_pipe(ctx, p);
-        self.serve_pipe(ctx, p);
-        Reply::Later
+        Reply::Now(Response::ok(n as u64))
     }
 
     /// The table index of handle `h`, if it belongs to `client`.
@@ -742,7 +690,7 @@ impl Fs {
         Ok(used)
     }
 
-    fn request_inner(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Result<u64, Status> {
+    fn request_inner(&mut self, badge: u64, req: Request) -> Result<u64, Status> {
         let client = ipc::badge_client(badge);
         let (off, len) = (req.offset as usize, req.len as usize);
         let shm = server::shm(badge);
@@ -755,7 +703,7 @@ impl Fs {
             }
             Op::Close => {
                 let i = self.handle(client, req.handle)?;
-                self.close(ctx, i);
+                self.close(i);
                 Ok(0)
             }
             Op::Read => {
@@ -819,13 +767,12 @@ impl Fs {
                 put_stat(shm, at, &st, m);
                 Ok(0)
             }
-            Op::Control => self.control(ctx, &c, client, req, shm, now),
+            Op::Control => self.control(&c, client, req, shm, now),
         }
     }
 
     fn control(
         &mut self,
-        ctx: &mut Ctx,
         c: &Cred,
         client: u64,
         req: Request,
@@ -856,8 +803,6 @@ impl Fs {
                     buf: VecDeque::new(),
                     readers: 1,
                     writers: 1,
-                    reader: None,
-                    writer: None,
                 });
                 let end = |write| Open {
                     client,
@@ -880,7 +825,7 @@ impl Fs {
                     }
                     (r, _) => {
                         if let Ok(r) = r {
-                            self.close(ctx, r as usize - 1);
+                            self.close(r as usize - 1);
                         }
                         self.pipes[p] = None;
                         Err(Status::NoSpace)
@@ -926,7 +871,7 @@ impl Fs {
                     Ok(h) => Ok(h),
                     Err(e) => {
                         if let Some(p) = open.pipe {
-                            self.release_end(ctx, p, open.write);
+                            self.release_end(p, open.write);
                         }
                         Err(e)
                     }
@@ -936,7 +881,7 @@ impl Fs {
                 if let Some(k) = self.shared.iter().position(|s| s.token == req.offset) {
                     let open = self.shared.swap_remove(k).open;
                     if let Some(p) = open.pipe {
-                        self.release_end(ctx, p, open.write);
+                        self.release_end(p, open.write);
                     }
                 }
                 Ok(0)
@@ -1151,7 +1096,7 @@ impl Fs {
 
     /// After every request and signal: write back within a second of the first change, and
     /// handle signals that arrived while waiting for the disk.
-    fn after(&mut self, ctx: &mut Ctx) {
+    fn after(&mut self) {
         let Some(d) = self.disk.as_mut() else {
             return;
         };
@@ -1160,7 +1105,7 @@ impl Fs {
         let other = core::mem::take(&mut cache.other_signals);
         let dirty = cache.dirty_count != 0;
         if other & abi::NOTIFY_CLIENTS != 0 {
-            self.close_ended(ctx);
+            self.close_ended();
         }
         if other & abi::NOTIFY_POWER != 0 {
             self.power_off();
@@ -1235,7 +1180,7 @@ impl Fs {
 
     /// Closes the handles of the clients `init` reported ended, forgets their waiting requests
     /// and the tokens they shared but nobody redeemed.
-    fn close_ended(&mut self, ctx: &mut Ctx) {
+    fn close_ended(&mut self) {
         // init asks for the network service's image this way too (it never calls fs).
         if page().want_net.swap(0, Ordering::AcqRel) != 0 {
             send_image(self, "/sbin/net", abi::init::NET_IMAGE);
@@ -1245,17 +1190,9 @@ impl Fs {
             *e = w.swap(0, Ordering::AcqRel);
         }
         let gone = |client: u64| ended[(client / 64) as usize % 4] & (1 << (client % 64)) != 0;
-        for pipe in self.pipes.iter_mut().flatten() {
-            for w in [&mut pipe.reader, &mut pipe.writer] {
-                if w.as_ref().is_some_and(|w| gone(ipc::badge_client(w.badge))) {
-                    // Its reply cap died with it; this only frees the slot.
-                    ctx.respond(w.take().unwrap().token, Response::err(Status::Closed));
-                }
-            }
-        }
         for i in 0..self.opens.len() {
             if self.opens[i].as_ref().is_some_and(|o| gone(o.client)) {
-                self.close(ctx, i);
+                self.close(i);
             }
         }
         let mut k = 0;
@@ -1263,7 +1200,7 @@ impl Fs {
             if gone(self.shared[k].issuer) {
                 let open = self.shared.swap_remove(k).open;
                 match open.pipe {
-                    Some(p) => self.release_end(ctx, p, open.write),
+                    Some(p) => self.release_end(p, open.write),
                     None => self.forget(open.mount, open.ino),
                 }
             } else {
@@ -1319,7 +1256,7 @@ fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat, m: Mount) {
 }
 
 impl Handler for Fs {
-    fn request(&mut self, ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
+    fn request(&mut self, _ctx: &mut Ctx, badge: u64, req: Request) -> Reply {
         let client = ipc::badge_client(badge);
         let pipe = match req.op {
             Op::Read | Op::Write => self
@@ -1329,20 +1266,20 @@ impl Handler for Fs {
             _ => None,
         };
         let reply = match pipe {
-            Some(i) => self.pipe_io(ctx, badge, i, req),
-            None => Reply::Now(match self.request_inner(ctx, badge, req) {
+            Some(i) => self.pipe_io(badge, i, req),
+            None => Reply::Now(match self.request_inner(badge, req) {
                 Ok(v) => Response::ok(v),
                 Err(s) => Response::err(s),
             }),
         };
-        self.after(ctx);
+        self.after();
         self.wake_armed();
         reply
     }
 
-    fn notified(&mut self, ctx: &mut Ctx, bits: u64) {
+    fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
         if bits & abi::NOTIFY_CLIENTS != 0 {
-            self.close_ended(ctx);
+            self.close_ended();
         }
         if bits & abi::NOTIFY_POWER != 0 {
             self.power_off();
@@ -1355,7 +1292,7 @@ impl Handler for Fs {
         {
             d.blocks_mut().timer_pending = true;
         }
-        self.after(ctx);
+        self.after();
     }
 }
 

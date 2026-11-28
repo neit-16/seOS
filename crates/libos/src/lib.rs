@@ -83,6 +83,8 @@ impl From<ipc::Status> for Error {
             Refused => Error::Refused,
             Loop => Error::Loop,
             Stalled => Error::Stalled,
+            // `Handle::call` asks again; any other path sees a request that would wait.
+            Pending => Error::WouldBlock,
             Ok | BadRequest => Error::BadRequest,
         }
     }
@@ -100,6 +102,8 @@ impl Handle {
     }
 
     /// One request round trip: label + 3 words, reply label + 1 word; registers only (ADR-13).
+    /// `Pending` (ADR-50: a passive server keeps no caller waiting): wait for the ready
+    /// notification, then the same request again.
     pub fn call(self, op: ipc::Op, word: u64, offset: u64, len: u64) -> Result<u64> {
         let (label, [w0, w1, w2]) = ipc::Request {
             op,
@@ -108,18 +112,22 @@ impl Handle {
             len,
         }
         .encode();
-        let (mut m0, mut m1, mut m2, mut m3) = (w0, w1, w2, 0);
-        let info = sel4_sys::seL4_CallWithMRsWithoutIPCBuffer(
-            self.0,
-            seL4_MessageInfo::new(label, 0, 0, 3),
-            Some(&mut m0),
-            Some(&mut m1),
-            Some(&mut m2),
-            Some(&mut m3),
-        );
-        ipc::Response::decode(info.get_label(), [m0])
-            .result()
-            .map_err(Error::from)
+        loop {
+            let (mut m0, mut m1, mut m2, mut m3) = (w0, w1, w2, 0);
+            let info = sel4_sys::seL4_CallWithMRsWithoutIPCBuffer(
+                self.0,
+                seL4_MessageInfo::new(label, 0, 0, 3),
+                Some(&mut m0),
+                Some(&mut m1),
+                Some(&mut m2),
+                Some(&mut m3),
+            );
+            let r = ipc::Response::decode(info.get_label(), [m0]);
+            if r.status != ipc::Status::Pending {
+                return r.result().map_err(Error::from);
+            }
+            poll::wait_ready();
+        }
     }
 
     pub fn read(self, offset: usize, len: usize) -> Result<usize> {

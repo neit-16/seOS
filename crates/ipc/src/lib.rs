@@ -98,6 +98,9 @@ pub enum Status {
     Loop = 16,
     /// A USB endpoint stalled: halted until `usb::CLEAR_HALT`.
     Stalled = 17,
+    /// ADR-50: not yet; the server signals the caller's ready notification when it
+    /// may ask again (the same request). `libos` waits and asks again; programs never see it.
+    Pending = 18,
 }
 
 impl Status {
@@ -120,6 +123,7 @@ impl Status {
             15 => Status::Refused,
             16 => Status::Loop,
             17 => Status::Stalled,
+            18 => Status::Pending,
             _ => Status::BadRequest,
         }
     }
@@ -346,6 +350,7 @@ mod tests {
             Status::Refused,
             Status::Loop,
             Status::Stalled,
+            Status::Pending,
         ] {
             assert_eq!(Status::from_label(s as u64), s);
         }
