@@ -44,6 +44,8 @@ const QUEUES: usize = 4;
 struct Queue {
     index: u16,
     size: u16,
+    /// The shadow's available index at the last `SYNC`: none is needed while it is the same.
+    synced: u16,
     object: u64,
     shadow: u64,
 }
@@ -93,6 +95,7 @@ static STATE: Global = Global(UnsafeCell::new(State {
     queues: [Queue {
         index: 0,
         size: 0,
+        synced: 0,
         object: 0,
         shadow: 0,
     }; QUEUES],
@@ -149,11 +152,25 @@ fn slot_of(va: usize) -> (u8, u64) {
     (slot, (va - base) as u64)
 }
 
-/// Shows the queues' new entries to the device (`SYNC`, each queue); `dmaguard` notifies it.
+/// Shows the queues' new entries to the device (`SYNC`, each queue that has some);
+/// `dmaguard` notifies it.
 pub fn sync() {
     let s = state();
-    for q in &s.queues[..s.nqueues] {
+    for k in 0..s.nqueues {
+        sync_queue(s, k);
+    }
+}
+
+/// `SYNC` of queue `k`, if the crate made entries available since the last one (an IPC saved
+/// per batch otherwise: `dmaguard` checks whatever it copies either way).
+fn sync_queue(s: &mut State, k: usize) {
+    let q = &mut s.queues[k];
+    let at = s.va + q.shadow as usize + 16 * q.size as usize + 2;
+    // SAFETY: the available ring's index, in the queue's shadow in the DMA region.
+    let idx = unsafe { core::ptr::read_volatile(at as *const u16) };
+    if idx != q.synced {
         guard(g::SYNC, q.object, q.shadow);
+        q.synced = idx;
     }
 }
 
@@ -494,8 +511,8 @@ impl T for Bus {
     /// The crate's notification: the queue's new entries, through `dmaguard` (which notifies).
     fn notify(&mut self, queue: u16) {
         let s = state();
-        if let Some(q) = s.queues[..s.nqueues].iter().find(|q| q.index == queue) {
-            guard(g::SYNC, q.object, q.shadow);
+        if let Some(k) = s.queues[..s.nqueues].iter().position(|q| q.index == queue) {
+            sync_queue(s, k);
         }
     }
     fn get_status(&self) -> DeviceStatus {
@@ -537,6 +554,7 @@ impl T for Bus {
             s.queues[s.nqueues] = Queue {
                 index: queue,
                 size: size as u16,
+                synced: 0,
                 object,
                 shadow,
             };
