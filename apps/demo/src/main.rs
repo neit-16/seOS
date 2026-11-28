@@ -44,6 +44,11 @@ fn main(args: libos::Args) -> i64 {
         }
         "ipc-server" => server::run_passive(&mut Echo),
         "ipc-client" => ipc_client(),
+        // ADR-50: a request the server works on for 300 ms, on this program's
+        // scheduling context.
+        "ipc-slow" => libos::connected()
+            .call(Op::Control, 1, 300, 0)
+            .map_or(1, |_| 0),
         "greet" => greet(),
         "typing" => typing(),
         "parent" => parent(),
@@ -124,6 +129,12 @@ impl Handler for Echo {
             Op::Write => {
                 let sum: u64 = region.iter().map(|&b| b as u64).sum();
                 Reply::Now(Response::ok(sum))
+            }
+            // Control 1: busy for `offset` ms, then answer (the earlier rescue test).
+            Op::Control if req.handle == 1 => {
+                let end = libos::now() + Duration::from_millis(req.offset);
+                while libos::now() < end {}
+                Reply::Now(Response::ok(0))
             }
             _ => Reply::Now(Response::err(Status::BadRequest)),
         }

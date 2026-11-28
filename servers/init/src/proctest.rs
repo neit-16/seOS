@@ -36,6 +36,7 @@ pub fn run_all(pm: &mut Processes) {
     scheduling(pm);
     memory_budget(pm);
     ipc_benchmark(pm);
+    rescue(pm);
     assert_eq!(pm.alive(), 0, "processes left behind");
     log::info!("PROCESS TESTS: PASS");
 }
@@ -228,6 +229,34 @@ fn memory_budget(pm: &mut Processes) {
         reserved >> 20,
         (init_after - init_before) >> 10
     );
+}
+
+/// ADR-50: a client killed while a passive server works on its request, on the
+/// client's scheduling context. `init` gives the server its own; it serves the next client.
+fn rescue(pm: &mut Processes) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let before = crate::process::RESCUES.load(Relaxed);
+    let server = pm
+        .spawn("ipc-server", &[], None, Priority::Focus)
+        .expect("ipc-server");
+    let slow = pm
+        .spawn("ipc-slow", &[], Some(server), Priority::Focus)
+        .expect("ipc-slow");
+    // `counter 1` sleeps 100 ms: the server is then 100 ms into the 300 ms request.
+    assert_eq!(run(pm, "counter", &["1"]), Exit::Code(0));
+    pm.kill(slow);
+    assert_eq!(
+        crate::process::RESCUES.load(Relaxed),
+        before + 1,
+        "no server rescued"
+    );
+    // The next client's request is served (after the rest of the first: no benchmark here).
+    let next = pm
+        .spawn("ipc-slow", &[], Some(server), Priority::Focus)
+        .expect("ipc-slow");
+    assert_eq!(pm.wait(next), Exit::Code(0));
+    pm.kill(server);
+    log::info!("rescue: a client killed in a passive server's request; the server served the next");
 }
 
 /// handle requests between two programs (fastpath, ADR-13): a 0-byte read and a

@@ -49,6 +49,7 @@ const PROGRAMS: &[&str] = &[
     "pause",
     "ipc-server",
     "ipc-client",
+    "ipc-slow",
     "greet",
     "typing",
     "parent",
@@ -91,6 +92,10 @@ const INIT_NET_PAGE: usize = 0x62_0000_3000;
 const INIT_BLK_PAGE: usize = 0x62_0000_4000;
 /// `init`'s mapping of the `HidPage`: it marks the ended clients of `usb` there.
 const INIT_HID_PAGE: usize = 0x62_0000_5000;
+
+/// Passive servers given their own scheduling context back when a program ended under them
+/// (ADR-50), for the self-test.
+pub static RESCUES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// `init`'s mapping of the system log ring it shares with `fs` (`abi::LOG_PAGES` pages).
 const INIT_LOG: usize = 0x62_0010_0000;
 /// Exit codes kept for a later `wait`.
@@ -2505,6 +2510,7 @@ impl Processes {
     /// of its request) would stop for good once that context is freed. The one holding it, if
     /// any, gets its own (its notification's) until it waits again (ADR-50).
     fn rescue_servers(&self, sc: Slot) {
+        // (`RESCUES` counts them, for the self-test.)
         for (j, q) in self.procs.iter().enumerate() {
             let Some(q) = q.as_ref().filter(|q| q.passive) else {
                 continue;
@@ -2520,6 +2526,7 @@ impl Processes {
             });
             if r == 0 {
                 log::warn!("process {j} ran on an ending program's time: on its own now");
+                RESCUES.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
