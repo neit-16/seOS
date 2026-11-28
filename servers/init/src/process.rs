@@ -2181,9 +2181,12 @@ impl Processes {
             // Its drivers' windows went with it: they end, and start again with new ones.
             Which::Dmaguard => {
                 self.restart_service(which);
-                let guarded: Vec<usize> = (0..self.procs.len())
+                let mut guarded: Vec<usize> = (0..self.procs.len())
                     .filter(|&j| self.procs[j].as_ref().is_some_and(|p| p.window.is_some()))
                     .collect();
+                // `ui` last: the drivers start again through it (desktop: ramfb is guarded).
+                guarded
+                    .sort_by_key(|&j| self.procs[j].as_ref().is_some_and(|p| p.kind == Kind::Ui));
                 for j in guarded {
                     self.end(j, abi::init::KILLED);
                 }
