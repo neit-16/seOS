@@ -1,12 +1,12 @@
 # System services and the system log
 
-seOS runs these system services: `ui` (the console), `devices` (time, power, randomness, PCI), `fs` (the disk and files), `net` (the network card and TCP/IP, started from `/sbin/net` once the disk is mounted), `login` (the login screen) and `svcmgr` (the service manager). `init` starts them in that order. When one ends, `svcmgr` decides whether and when it starts again (ADR-46), and `init` starts it. After `net` starts again, programs' open connections report `connection closed`.
+seOS runs these system services: `ui` (the console), `devices` (time, power, randomness, PCI), `blk` (the disk's driver), `usb` (the USB controller: keyboards, pointers, USB pipes), `fs` (files), `net` (the network card and TCP/IP, started from `/sbin/net` once the disk is mounted), `login` (the login screen) and `svcmgr` (the service manager). `init` starts them in that order. When one ends, `svcmgr` decides whether and when it starts again (ADR-46), and `init` starts it. After `net` starts again, programs' open connections report `connection closed`.
 
 `svcmgr` is supervised by `init`: if it ends, `init` starts it again a second later, and the new one takes over the services and the daemons, which keep running meanwhile.
 
 ## If a service crashes
 
-It starts again at once. If it crashes again, the next start waits 100 ms, then 400 ms, then 1.6 s. The 5th crash within one minute stops it for good (until the next boot), and `svcmgr` says so on the console. `devices` is the exception: it is the clock the waits are measured with, so `init` starts it again at once. Programs that were waiting for the service get an error (`Closed`) instead of hanging; their open files and console keep working with the new instance. Leaving a session (`exit`) is not a crash: the login screen comes back at once.
+It starts again at once. If it crashes again, the next start waits 100 ms, then 400 ms, then 1.6 s. The 5th crash within one minute stops it for good (until the next boot), and `svcmgr` says so on the console. `devices` is the exception: it is the clock the waits are measured with, so `init` starts it again at once. So are the drivers with an interrupt, `blk`, `nic` and `usb`, unless they ended because their device is missing (exit code 1). Programs that were waiting for the service get an error (`Closed`) instead of hanging; their open files and console keep working with the new instance. Leaving a session (`exit`) is not a crash: the login screen comes back at once.
 
 ## `svc`
 
@@ -21,6 +21,7 @@ SERVICE    STATE         PID RESTARTS     MEMORY
 ui         running         1        0   2048 KiB
 devices    running         2        0   2048 KiB
 blk        running         3        0   1024 KiB
+usb        running         4        0   2048 KiB
 fs         running        12        0   6144 KiB
 login      running        40        0  16384 KiB
 nic0       running         5        0   2048 KiB
@@ -29,6 +30,8 @@ nic0       running         5        0   2048 KiB
 `nic0`, `nic1`... drive the network cards, one each; `net` keeps TCP/IP. `svc restart nic0` (or a crash) starts the card's driver again: open connections and SSH sessions carry on, and TCP sends again what was lost. A `[nic]` block in `/etc/services` sets them all.
 
 `blk` drives the disk; `fs` keeps the files and their cache. `svc restart blk` (or a crash) starts the disk's driver again: reads and writes in progress are sent to the disk again, and programs see only a short wait.
+
+`usb` drives the USB controller: the keyboards and pointers, whose input it hands to `ui`, and USB pipes for root's programs (`docs/ipc/usb.md`). `svc restart usb` (or a crash) starts it again: it finds the devices again within 2 s, keys and the pointer come back, and pipe transfers in progress end with `Closed`.
 
 ## `/etc/services`
 

@@ -9,12 +9,13 @@ seL4 runs in the kernel; everything else is in user space and written in Rust (A
 | Process | Source | Does |
 |---|---|---|
 | `init` (root task) | `servers/init` | Gets all memory and devices from seL4 at boot, starts the services, creates and ends every process, checks memory budgets, restarts crashed services, handles faults (ADR-2, ADR-23) |
-| `ui` | `servers/ui` | The console (serial PL011 and the screen), USB keyboard and tablet (xHCI), terminals, the login screen, the desktop and its windows (ADR-25, ADR-26) |
+| `ui` | `servers/ui` | The console (serial PL011 and the screen), keyboard and pointer input from `usb`, terminals, the login screen, the desktop and its windows (ADR-25, ADR-26) |
+| `usb` | `servers/usb` | The xHCI controller, USB keyboards and tablets (their input goes to `ui`), USB pipes for root's programs (ADR-49, `docs/ipc/usb.md`) |
 | `devices` | `servers/devices` | Time (timer, RTC), random numbers, PCI configuration, the power button, shutdown and reboot (ADR-20) |
 | `fs` | `servers/fs` | The NVMe disk, the ext2 file system, pipes, permissions (ADR-21, ADR-22) |
 | `net` | `servers/net` (`/sbin/net`) | virtio-net and TCP/IP (smoltcp): DHCP, DNS, TCP, UDP, ping (ADR-24) |
 
-These five are the system processes (ADR-3); `login` is the first program `init` starts from the disk. `servers/init/services.conf` lists the services, their order, memory budget and the capabilities each gets.
+These, with `blk`, `nic` and `svcmgr`, are the system processes (ADR-3, ADR-49); `login` is the first program `init` starts from the disk. `servers/init/services.conf` lists the services, their order, memory budget and the capabilities each gets.
 
 ### Capabilities and identity
 
@@ -39,7 +40,7 @@ No paging (ADR-12). `init` charges every page, including page tables and kernel 
 | PCIe (ECAM) | yes | yes | `devices` |
 | NVMe | yes | yes | `drivers/nvme` in `fs` |
 | virtio-net (PCI) | yes | yes | `drivers/virtio-net` in `net` |
-| xHCI, USB keyboard and tablet | yes | yes | `drivers/xhci`, `drivers/usb-hid` in `ui` |
+| xHCI, USB keyboard and tablet | yes | yes | `drivers/xhci`, `drivers/usb-hid` in `usb` |
 | ramfb via fw_cfg | `QemuRamFB` | `-device ramfb` | `drivers/fw-cfg`, `drivers/ramfb` in `ui` |
 
 Device addresses and interrupts come from the device tree built into the kernel (`kernel/vbox-arm.dts` or the one QEMU dumps; ADR-16). VirtualBox removes the PL011 when its serial port is off and moves the RTC, the GPIO and the PCIe interrupts down one place; `init` finds out at start by probing the PL011's ID registers (`servers/init/src/console.rs`, `dtb.rs`; ADR-27).

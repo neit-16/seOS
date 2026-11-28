@@ -29,29 +29,32 @@ Key repeat is `usb`'s, on its own alarm from `devices` (`devices::ALARM` with `l
 
 Class drivers in other processes move data on the bulk and interrupt endpoints of USB devices `usb` does not use itself (anything but the HID keyboards and pointers). The first user will be USB mass storage; the test is `usbtest` (in `bench`), which sends SCSI INQUIRY to QEMU's `usb-storage`.
 
-**Who:** root's programs only (and `init`'s services, which run as root). A program asks `init` for a handle (`init::USB_CONNECT`): `init` refuses any other uid, then puts a handle to `usb` at `CAP_USB` and maps a session of `SHM_USB_SIZE` (4 KiB) at `SHM_USB` in the program and in `usb`. `usb` checks the uid in the badge again on every request.
+**Who:** root's programs only (and `init`'s services, which run as root). A program asks `init` for a handle (`init::USB_CONNECT`): `init` refuses any other uid, then puts a handle to `usb` at `CAP_USB` and maps a session of `SHM_USB_SIZE` (64 KiB) at `SHM_USB` in the program and in `usb`. `usb` checks the uid in the badge again on every request.
 
 | `control` code | `offset` | `len` | Reply |
 |---|---|---|---|
 | `usb::LIST` (1) | 0 | 0 | How many `DEVICE_LEN` (32-byte) records `usb` wrote into the session |
-| `usb::TRANSFER` (2) | slot \| endpoint << 8 (bit 7: IN) | bytes, at most 4 KiB | The bytes moved, once the transfer ended |
+| `usb::TRANSFER` (2) | slot \| endpoint << 8 (bit 7: IN) \| timeout in ms << 16 (0: none) | bytes, at most `TRANSFER_MAX` (64 KiB; 4 KiB on an interrupt endpoint) | The bytes moved, once the transfer ended |
+| `usb::CLEAR_HALT` (3) | slot \| endpoint << 8 | 0 | 0, once the halt is cleared at both ends |
 
 A `LIST` record: slot, port, class, subclass, protocol, endpoint count (at most 4), two zero bytes, vendor and product (u16 LE), four zero bytes; then per endpoint its address, attributes (2 bulk, 3 interrupt) and max packet size (u16 LE). HID devices are listed (class 3) but refused.
 
-`TRANSFER` sends the session's first `len` bytes (OUT) or receives up to `len` bytes into it (IN). The caller waits until the transfer ends; a device that sends nothing keeps it waiting. Errors:
+`TRANSFER` sends the session's first `len` bytes (OUT) or receives up to `len` bytes into it (IN). The caller waits until the transfer ends, or until its timeout: then `usb` cancels the transfer on the controller (Stop Endpoint, then Set TR Dequeue Pointer past it) and the endpoint takes the next one. Without a timeout, a device that sends nothing keeps the caller waiting. Errors:
 
 | Status | When |
 |---|---|
 | `NotPermitted` | Not root; or a HID device |
 | `NotFound` | No such device or endpoint |
-| `TooLarge` | `len` over 4 KiB |
-| `WouldBlock` | A transfer is already in flight on that endpoint |
-| `Refused` | The device stalled, or another USB error (the class driver decides what next) |
+| `TooLarge` | `len` over 64 KiB |
+| `WouldBlock` | A transfer is already in flight on that endpoint; or `len` over the endpoint's buffer (4 KiB on an interrupt endpoint) |
+| `TimedOut` | The timeout passed; the transfer was cancelled |
+| `Stalled` | The device stalled the endpoint: it refuses transfers until `CLEAR_HALT` (Reset Endpoint, Set TR Dequeue Pointer, CLEAR_FEATURE(ENDPOINT_HALT) to the device) |
+| `Refused` | Another USB error (the class driver decides what next) |
 | `Closed` | The device was unplugged, or `usb` ended (its pending callers all get it) |
 
-`libos::usb` wraps it: `connect`, `list`, `send`, `receive`.
+`libos::usb` wraps it: `connect`, `list`, `send` and `receive` (each with an optional timeout), `clear_halt`.
 
-The driver configures the first interface (alternate setting 0) that is neither HID nor a hub: its bulk and interrupt endpoints, up to four, each with a transfer ring and a one-page buffer in `usb`'s DMA region. `usb` copies between that buffer and the session.
+The driver configures the first interface (alternate setting 0) that is neither HID nor a hub: its bulk and interrupt endpoints, up to four, each with a transfer ring and a buffer in `usb`'s DMA region: 64 KiB for a bulk endpoint, physically contiguous inside one aligned 64 KiB block so one TRB covers a whole transfer; a page for an interrupt endpoint. `usb` copies between that buffer and the session.
 
 ## Restarts
 

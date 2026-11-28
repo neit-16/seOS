@@ -1,6 +1,6 @@
 # The `ui` protocol
 
-`ui` is the console: the PL011 serial port, the USB keyboard and pointer (xHCI, ADR-25), and the screen (`ramfb`) with its compositor. Every program has three handles to it, stdin, stdout and stderr (`CAP_STDIN` … `CAP_STDERR`, badge = process index and handle 0-2), and a 16 KiB session region at `SHM_UI`. Programs use `libos` (`read_stdin`, `print!`, `set_raw`, `stdio::read_mouse`) rather than this protocol.
+`ui` is the console: the PL011 serial port, the USB keyboard and pointer (ADR-25; their input comes from `usb`, `docs/ipc/usb.md`), and the screen (`ramfb`) with its compositor. Every program has three handles to it, stdin, stdout and stderr (`CAP_STDIN` … `CAP_STDERR`, badge = process index and handle 0-2), and a 16 KiB session region at `SHM_UI`. Programs use `libos` (`read_stdin`, `print!`, `set_raw`, `stdio::read_mouse`) rather than this protocol.
 
 ## Output
 
@@ -26,7 +26,7 @@ USB keys become the bytes a terminal sends (US layout): letters, digits and symb
 
 ## Speed
 
-From the xHCI interrupt to the event in the reader's hands (budget 2 ms), `ui` prints `METRIC usb_key_latency_us` / `usb_mouse_latency_us` for the first events of a boot: 20-100 µs on QEMU + HVF, 30-70 µs on VirtualBox.
+From the xHCI interrupt (the time `usb` stamps on each event) to the event in the reader's hands (budget 2 ms), `ui` prints `METRIC usb_key_latency_us` / `usb_mouse_latency_us` for the first events of a boot: 20-100 µs on QEMU + HVF, 30-70 µs on VirtualBox.
 
 `usb_pointer_to_screen_us` (interrupt to the pointer drawn) and `usb_key_to_screen_us` (interrupt to the screen showing what the key changed, through the program's echo in raw mode). At start, `screen_redraw_us` (the whole screen drawn once) and `screen_copy_mib_s` (copying inside the framebuffer).
 
