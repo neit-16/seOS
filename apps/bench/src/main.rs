@@ -1325,6 +1325,8 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
             if let Err(what) = chaos_crash(rand()) {
                 data_error(&what);
             }
+            // /tmp is fs's RAM: gone when fs was the one killed.
+            let _ = fs::create_dir("/tmp/soak");
             crashed.set(Some(libos::now()));
         }
         let m = (libos::now() - start).as_secs() / 60;

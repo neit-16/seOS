@@ -7935,6 +7935,8 @@ fn vbox_idle_cpu() -> Result {
 fn chaos(hours: u64) -> Result {
     host_server()?;
     let loader = build(Platform::Qemu, false, true)?;
+    // A fresh disk, as every suite's (an older one may be another file system, or full).
+    disk_image(&qemu_disk(), None)?;
     let secs = hours * 3600;
     SESSION_SECS.store(secs + 900, Ordering::Relaxed);
     let cmd: &'static str = Box::leak(format!("soak {secs} 38 chaos\r").into_boxed_str());
