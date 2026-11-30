@@ -3900,7 +3900,9 @@ fn drive(
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(SESSION_SECS.load(Ordering::Relaxed));
+    // Read at every check: a step may lengthen the session (`chaos` once it is logged in).
+    let started = Instant::now();
+    let deadline = || started + Duration::from_secs(SESSION_SECS.load(Ordering::Relaxed));
     let (mut out, mut cursor) = (String::new(), 0);
     // Bytes of a UTF-8 character cut between two reads, kept for the next one.
     let mut partial: Vec<u8> = Vec::new();
@@ -3933,7 +3935,7 @@ fn drive(
                 }
             }
             Step::Off => loop {
-                let left = deadline.saturating_duration_since(Instant::now());
+                let left = deadline().saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     result = Err("timed out waiting for the machine to power off".into());
                     break 'steps;
@@ -3963,7 +3965,7 @@ fn drive(
                             break 'attempt;
                         }
                         let now = Instant::now();
-                        if now >= deadline {
+                        if now >= deadline() {
                             result = Err(format!("timed out waiting for {want:?}"));
                             break 'steps;
                         }
@@ -4013,7 +4015,7 @@ fn drive(
                         cursor += pos + want.len();
                         break;
                     }
-                    if Instant::now() >= give_up.min(deadline) {
+                    if Instant::now() >= give_up.min(deadline()) {
                         result = Err(format!("no {want:?} within 5 s of sending {send:?}"));
                         break 'steps;
                     }
@@ -4097,7 +4099,7 @@ fn drive(
                     from -= 1;
                 }
                 cursor = from;
-                let left = deadline.saturating_duration_since(Instant::now());
+                let left = deadline().saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     result = Err(format!(
                         "timed out waiting for {want:?} (the session's {} s limit)",
@@ -7938,17 +7940,27 @@ fn chaos(hours: u64) -> Result {
     // A fresh disk, as every suite's (an older one may be another file system, or full).
     disk_image(&qemu_disk(), None)?;
     let secs = hours * 3600;
-    SESSION_SECS.store(secs + 900, Ordering::Relaxed);
+    // Short until soak runs: a failed login fails in minutes, not after the whole night.
+    SESSION_SECS.store(600, Ordering::Relaxed);
     let cmd: &'static str = Box::leak(format!("soak {secs} 38 chaos\r").into_boxed_str());
     let out = boot(
         "chaos",
         &loader,
         &[
+            // The fresh disk's root must choose a new password at the first login.
             Step::Expect("login: "),
             Step::Send("root\r"),
             Step::Expect("Password: "),
+            Step::Send("root\r"),
+            Step::Expect("New password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("Retype new password: "),
             Step::Send("root-pw\r"),
             Step::Expect("/root> "),
+            Step::Do(Box::leak(Box::new(move || {
+                SESSION_SECS.store(600 + secs + 900, Ordering::Relaxed);
+                Ok(())
+            }))),
             Step::Send(cmd),
             Step::Expect("SOAK: "),
             Step::Expect("> "),
