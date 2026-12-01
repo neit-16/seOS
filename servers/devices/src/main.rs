@@ -58,6 +58,8 @@ struct Backup {
 const RTC_DR: usize = 0x00;
 const RTC_MR: usize = 0x04;
 const RTC_IMSC: usize = 0x10;
+const RTC_RIS: usize = 0x14;
+const RTC_MIS: usize = 0x18;
 const RTC_ICR: usize = 0x1c;
 const RTC_PERIPH_ID0: usize = 0xfe0;
 
@@ -69,6 +71,26 @@ fn rtc_read(reg: usize) -> u32 {
 fn rtc_write(reg: usize, v: u32) {
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile((abi::RTC + reg) as *mut u32, v) }
+}
+
+/// Clears the PL031's interrupt and acknowledges it; false if the device cannot be a backup.
+/// VirtualBox's PL031 ignores RTCICR (its line stays up after the first match) and inverts
+/// IMSC: masking it then takes whichever IMSC value drops the line, and the interrupt is not
+/// acknowledged unless the line is down (acknowledged up, it stormed `devices`, which starved
+/// `fs` at boot).
+fn rtc_clear() -> bool {
+    rtc_write(RTC_ICR, 1);
+    let usable = rtc_read(RTC_RIS) == 0;
+    if !usable {
+        rtc_write(RTC_IMSC, 0);
+        if rtc_read(RTC_MIS) != 0 {
+            rtc_write(RTC_IMSC, 1);
+        }
+    }
+    if rtc_read(RTC_MIS) == 0 {
+        ipc().seL4_IRQHandler_Ack(abi::CAP_RTC_IRQ as seL4_Word);
+    }
+    usable
 }
 
 /// The timer thread's target (`usertimer`), and its stack.
@@ -246,8 +268,10 @@ impl Devices {
     /// The PL031's alarm: if the timer is over a second late, it is armed again (it fires at
     /// once).
     fn backup_fired(&mut self) {
-        rtc_write(RTC_ICR, 1);
-        ipc().seL4_IRQHandler_Ack(abi::CAP_RTC_IRQ as seL4_Word);
+        if !rtc_clear() {
+            self.backup = None;
+            return;
+        }
         let now = ticks();
         if let Some(b) = self.backup.as_mut() {
             b.base = (rtc_read(RTC_DR) as u64).saturating_sub(now / self.hz);
@@ -504,10 +528,10 @@ fn main(args: libos::Args) -> i64 {
         rescues: 0,
     };
     // The backup alarm, if init gave the PL031's interrupt and the device is a PL031.
-    if args.iter().any(|a| a == "rtc-alarm") && rtc_read(RTC_PERIPH_ID0) & 0xff == 0x31 {
+    if args.iter().any(|a| a == "rtc-alarm") && rtc_read(RTC_PERIPH_ID0) & 0xff == 0x31 && {
         rtc_write(RTC_IMSC, 0);
-        rtc_write(RTC_ICR, 1);
-        ipc().seL4_IRQHandler_Ack(abi::CAP_RTC_IRQ as seL4_Word);
+        rtc_clear()
+    } {
         devices.backup = Some(Backup {
             base: (rtc_read(RTC_DR) as u64).saturating_sub(ticks() / hz),
             set: None,
