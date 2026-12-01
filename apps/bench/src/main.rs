@@ -44,6 +44,7 @@ fn main(args: libos::Args) -> i64 {
         "shrink" => shrink(),
         "membench" => membench(),
         "sectest" => sectest(args.get(1)),
+        "timers" => timers(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         "stress" => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
         "soak" => soak(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
@@ -1390,6 +1391,61 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
 /// activity from outside. Waits for the pipe at most 60 s at a time: a pipe found ready only by
 /// asking again is a lost wakeup; a pipe still empty is nudged server by server, to name the
 /// one whose wakeup went missing.
+/// `bench timers <secs>` (`cargo xtask timers`): sleeps of 1-300 ms with nothing
+/// else running, for `secs`. A missed timer interrupt shows as a sleep over a second late and a
+/// rescue by `devices`' PL031 backup (without it, a hang until another interrupt).
+fn timers(secs: u64) -> i64 {
+    use core::time::Duration;
+    let start = libos::now();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let (mut n, mut max, mut over, mut minute) = (0u64, Duration::ZERO, 0u64, 0);
+    while (libos::now() - start).as_secs() < secs {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let want = Duration::from_millis(1 + x % 300);
+        let t0 = libos::now();
+        if let Err(e) = libos::sleep(want) {
+            eprintln!("timers: sleep: {e:?}");
+            return 1;
+        }
+        let late = (libos::now() - t0).saturating_sub(want);
+        n += 1;
+        max = max.max(late);
+        if late >= Duration::from_secs(1) {
+            over += 1;
+            eprintln!(
+                "timers: a {} ms sleep woke {} ms late; {}",
+                want.as_millis(),
+                late.as_millis(),
+                timer_late()
+            );
+        }
+        let m = (libos::now() - start).as_secs() / 60;
+        if m > minute {
+            minute = m;
+            println!(
+                "timers: {minute} min, {n} sleeps, max late {} ms; {}",
+                max.as_millis(),
+                timer_late()
+            );
+        }
+    }
+    println!(
+        "timers: {n} sleeps in {secs} s, max late {} ms, {over} over a second; {}",
+        max.as_millis(),
+        timer_late()
+    );
+    // The backup wakes a missed timer within about 4 s; later means nothing woke it.
+    if max < Duration::from_secs(5) {
+        println!("TIMERS: PASS");
+        0
+    } else {
+        println!("TIMERS: FAIL");
+        1
+    }
+}
+
 /// How late `devices`' timer has been at most (`devices::TIMER_LATE`): its thread late means
 /// the kernel woke it late; only its sleepers late, `devices` itself. And how often the PL031
 /// backup woke it (`TIMER_RESCUES`). Both count since `devices` last started.

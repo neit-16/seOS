@@ -325,6 +325,10 @@ fn main() {
         Some("release") => make_release(),
         Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("chaos") => chaos(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
+        Some("timers") => timers(
+            args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30),
+            args.iter().any(|a| a == "--tcg"),
+        ),
         Some("fuzz-ssh") => fuzz_ssh(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("fuzz") => fuzz_one(
             args.get(1).map_or("ui", String::as_str),
@@ -865,9 +869,14 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
     Ok(build.join("elfloader/elfloader"))
 }
 
+/// `timers --tcg`: QEMU emulates the CPU, without the host's hypervisor.
+static TCG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hardware acceleration for an aarch64 guest on this host, if any.
 fn accel() -> Option<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if TCG.load(Ordering::Relaxed) {
+        None
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("hvf")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64"))
         && Path::new("/dev/kvm").exists()
@@ -1051,13 +1060,18 @@ fn input(events: &'static str) -> Step<'static> {
 
 /// Runs one command on the monitor of the QEMU being tested.
 fn qemu_monitor(command: &str) -> Result {
+    qemu_monitor_text(command).map(drop)
+}
+
+/// `qemu_monitor`, returning what the command printed.
+fn qemu_monitor_text(command: &str) -> Result<String> {
     use std::io::{Read, Write};
     let mut m =
         std::net::TcpStream::connect(QEMU_MONITOR).map_err(|e| format!("QEMU monitor: {e}"))?;
     m.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| e.to_string())?;
     let mut seen = Vec::new();
-    let mut prompt = |m: &mut std::net::TcpStream| -> Result {
+    let mut prompt = |m: &mut std::net::TcpStream| -> Result<String> {
         let mut b = [0u8; 256];
         while !String::from_utf8_lossy(&seen).contains("(qemu)") {
             let n = m.read(&mut b).map_err(|e| format!("QEMU monitor: {e}"))?;
@@ -1066,8 +1080,9 @@ fn qemu_monitor(command: &str) -> Result {
             }
             seen.extend_from_slice(&b[..n]);
         }
+        let text = String::from_utf8_lossy(&seen).into_owned();
         seen.clear();
-        Ok(())
+        Ok(text)
     };
     prompt(&mut m)?;
     writeln!(m, "{command}").map_err(|e| e.to_string())?;
@@ -3896,9 +3911,29 @@ fn drive(
 ) -> Result<String> {
     let probe = host_probe(log);
     let (tx, rx) = mpsc::channel();
+    // the console as it comes, each line with the host's UTC time: a long run can be
+    // followed, and a hang placed in time (`<log>.log` is written only at the end).
+    let live = log_dir().join(format!("{log}-live.log"));
     thread::spawn(move || {
+        let mut file = fs::create_dir_all(log_dir())
+            .and_then(|()| fs::File::create(&live))
+            .ok();
+        let mut line_start = true;
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = console.read(&mut buf) {
+            if let Some(f) = file.as_mut() {
+                let mut stamped = Vec::with_capacity(n + 64);
+                for &b in &buf[..n] {
+                    if line_start {
+                        let t = unix_secs() % 86400;
+                        let at = format!("{:02}:{:02}:{:02} ", t / 3600, t / 60 % 60, t % 60);
+                        stamped.extend_from_slice(at.as_bytes());
+                    }
+                    stamped.push(b);
+                    line_start = b == b'\n';
+                }
+                let _ = f.write_all(&stamped);
+            }
             if tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
@@ -4125,8 +4160,8 @@ fn drive(
                             }
                             let quiet = QUIET_SECS.load(Ordering::Relaxed);
                             if quiet > 0 && heard.elapsed().as_secs() >= quiet {
+                                let mut seen = hang_capture(log, &rx, &mut |c| take(&mut out, c));
                                 // From outside the stuck console: every process, then fs and net alone.
-                                let mut seen = String::new();
                                 for c in ["ps", "ls /tmp", "ping -c 1 10.0.2.2"] {
                                     let o = ssh_run(&["root@127.0.0.1", c], &[], Some("root-pw"))
                                         .map_or_else(|e| e, |(_, o)| o);
@@ -4188,6 +4223,69 @@ fn drive(
             path.display()
         )),
     }
+}
+
+/// a silent console, seen first without touching the guest. `sample` shows where
+/// QEMU's threads are (a vCPU thread asleep in its WFI wait while a guest deadline has passed
+/// is a missed timer interrupt); its full output goes to `<log>-qemu-sample.txt`. Then the
+/// monitor reads the vCPU's registers, which takes the vCPU out of its wait: whether the
+/// console moves in the next 10 s says if that alone freed the guest. Only then ssh (its
+/// packets are interrupts, which freed every hang so far).
+fn hang_capture(log: &str, rx: &mpsc::Receiver<Vec<u8>>, take: &mut dyn FnMut(Vec<u8>)) -> String {
+    let mut seen = String::new();
+    let pid = Command::new("pgrep")
+        .args(["-n", "qemu-system-aarch64"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match pid {
+        Some(pid) => {
+            let file = log_dir().join(format!("{log}-qemu-sample.txt"));
+            // The system one: a Python package may put its own `sample` first on PATH.
+            let r = Command::new("/usr/bin/sample")
+                .args([pid.as_str(), "3", "-file"])
+                .arg(&file)
+                .output();
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            // Where the vCPU thread was. QEMU 11.1 lets Hypervisor.framework wait out a WFI
+            // (`Hv::Vcpu::run` -> `wait_for_interrupt`; a sample of an idle guest);
+            // older QEMUs wait in `hvf_wfi`.
+            let found: Vec<&str> = [
+                "Hv::Vcpu::run",
+                "wait_for_interrupt",
+                "hvf_wfi",
+                "hvf_wait_for_ipi",
+            ]
+            .into_iter()
+            .filter(|f| text.contains(f))
+            .collect();
+            seen.push_str(&format!(
+                "$ sample {pid} 3 ({}): frames seen: {found:?}; full: {}\n",
+                r.map_or_else(|e| e.to_string(), |o| o.status.to_string()),
+                file.display()
+            ));
+        }
+        None => seen.push_str("no qemu-system-aarch64 to sample\n"),
+    }
+    let regs = qemu_monitor_text("info registers").unwrap_or_else(|e| e);
+    seen.push_str(&format!("$ (monitor) info registers\n{regs}\n"));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut moved = 0;
+    while let Ok(chunk) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        moved += chunk.len();
+        take(chunk);
+    }
+    seen.push_str(&format!(
+        "console after the monitor's read, 10 s: {moved} bytes{}\n",
+        if moved > 0 {
+            " (the read freed the guest)"
+        } else {
+            ""
+        }
+    ));
+    seen
 }
 
 /// 10 KB of junk for the shell: control bytes, stray escapes, printable text; no Enter, and no
@@ -7981,42 +8079,8 @@ fn vbox_idle_cpu() -> Result {
 /// with a random service, driver or WebAssembly module killed every 5 minutes (`soak … chaos`).
 /// Passes on `SOAK: PASS`: no data error, every service back each time, memory given back.
 fn chaos(hours: u64) -> Result {
-    host_server()?;
-    let loader = build(Platform::Qemu, false, true)?;
-    // A fresh disk, as every suite's (an older one may be another file system, or full).
-    disk_image(&qemu_disk(), None)?;
     let secs = hours * 3600;
-    // Short until soak runs: a failed login fails in minutes, not after the whole night.
-    SESSION_SECS.store(600, Ordering::Relaxed);
-    let cmd: &'static str = Box::leak(format!("soak {secs} 38 chaos\r").into_boxed_str());
-    let out = boot(
-        "chaos",
-        &loader,
-        &[
-            // The fresh disk's root must choose a new password at the first login.
-            Step::Expect("login: "),
-            Step::Send("root\r"),
-            Step::Expect("Password: "),
-            Step::Send("root\r"),
-            Step::Expect("New password: "),
-            Step::Send("root-pw\r"),
-            Step::Expect("Retype new password: "),
-            Step::Send("root-pw\r"),
-            Step::Expect("/root> "),
-            Step::Do(Box::leak(Box::new(move || {
-                SESSION_SECS.store(600 + secs + 900, Ordering::Relaxed);
-                // soak prints every minute, and its crashes more often.
-                QUIET_SECS.store(180, Ordering::Relaxed);
-                Ok(())
-            }))),
-            Step::Send(cmd),
-            Step::Expect("SOAK: "),
-            Step::Expect("> "),
-        ],
-    );
-    QUIET_SECS.store(0, Ordering::Relaxed);
-    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
-    let out = out?;
+    let out = long_run("chaos", secs, &format!("soak {secs} 38 chaos"), "SOAK: ")?;
     // The crashes, and soak's summary at the end.
     let lines: Vec<&str> = out.lines().filter(|l| l.contains("chaos:")).collect();
     for line in &lines {
@@ -8037,6 +8101,68 @@ fn chaos(hours: u64) -> Result {
     }
     println!("CHAOS {hours} h: PASS");
     Ok(())
+}
+
+/// `timers <minutes> [--tcg]`: the guest idles in short sleeps of random length;
+/// every sleep's lateness, and how often `devices`' PL031 backup had to wake its timer (a
+/// missed timer interrupt). Run on HVF and on TCG, it says which layer misses them.
+fn timers(minutes: u64, tcg: bool) -> Result {
+    TCG.store(tcg, Ordering::Relaxed);
+    let secs = minutes * 60;
+    let out = long_run("timers", secs, &format!("bench timers {secs}"), "TIMERS: ");
+    TCG.store(false, Ordering::Relaxed);
+    let out = out?;
+    for line in out.lines().filter(|l| l.contains("timers: ")) {
+        println!("{}", line.trim_end());
+    }
+    if !out.contains("TIMERS: PASS") {
+        return Err("timers: FAIL (see the log)".into());
+    }
+    println!(
+        "TIMERS {minutes} min ({}): PASS",
+        if tcg { "TCG" } else { "HVF" }
+    );
+    Ok(())
+}
+
+/// A fresh QEMU disk, root's first login, then `cmd` for about `secs`, until it prints `done`
+/// and the prompt. A console silent for 3 minutes fails at once (`hang_capture`, then ssh).
+fn long_run(log: &str, secs: u64, cmd: &str, done: &'static str) -> Result<String> {
+    host_server()?;
+    let loader = build(Platform::Qemu, false, true)?;
+    // A fresh disk, as every suite's (an older one may be another file system, or full).
+    disk_image(&qemu_disk(), None)?;
+    // Short until the command runs: a failed login fails in minutes, not after the whole night.
+    SESSION_SECS.store(600, Ordering::Relaxed);
+    let cmd: &'static str = Box::leak(format!("{cmd}\r").into_boxed_str());
+    let out = boot(
+        log,
+        &loader,
+        &[
+            // The fresh disk's root must choose a new password at the first login.
+            Step::Expect("login: "),
+            Step::Send("root\r"),
+            Step::Expect("Password: "),
+            Step::Send("root\r"),
+            Step::Expect("New password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("Retype new password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("/root> "),
+            Step::Do(Box::leak(Box::new(move || {
+                SESSION_SECS.store(600 + secs + 900, Ordering::Relaxed);
+                // soak prints every minute, and its crashes more often.
+                QUIET_SECS.store(180, Ordering::Relaxed);
+                Ok(())
+            }))),
+            Step::Send(cmd),
+            Step::Expect(done),
+            Step::Expect("> "),
+        ],
+    );
+    QUIET_SECS.store(0, Ordering::Relaxed);
+    SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    out
 }
 
 fn soak(minutes: u64) -> Result {
