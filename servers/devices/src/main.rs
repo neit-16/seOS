@@ -268,6 +268,10 @@ impl Devices {
     /// The PL031's alarm: if the timer is over a second late, it is armed again (it fires at
     /// once).
     fn backup_fired(&mut self) {
+        // No backup (any more): the line is masked; touching IMSC again would raise it.
+        if self.backup.is_none() {
+            return;
+        }
         if !rtc_clear() {
             self.backup = None;
             return;
