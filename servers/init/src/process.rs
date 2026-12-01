@@ -703,8 +703,14 @@ impl Processes {
         if let (Some((_, spi)), Some(_)) = (hw.gpio, hw.power) {
             self.gpio_irq = Some(handler(spi)?);
         }
-        // Not fatal: `devices` then has no backup for its timer.
-        self.rtc_irq = hw.rtc_spi.and_then(|spi| handler(spi).ok());
+        // Not fatal: `devices` then has no backup for its timer. QEMU only (`fw_cfg`): the
+        // missed timer interrupts are QEMU's, and VirtualBox's PL031 cannot serve (it inverts
+        // IMSC and ignores RTCICR, so its line stays up after the first match; it stormed
+        // `devices`).
+        self.rtc_irq = hw
+            .rtc_spi
+            .filter(|_| hw.fw_cfg.is_some())
+            .and_then(|spi| handler(spi).ok());
         if let Some(pcie) = &hw.pcie {
             for i in 0..4 {
                 self.pci_irqs[i] = Some(handler(pcie.irq + i)?);
