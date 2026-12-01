@@ -19,16 +19,37 @@ pub fn kernel_us(us: u64, hz: u64) -> u64 {
     (us as u128 * hz as u128).div_ceil(KERNEL_TIMER_HZ) as u64
 }
 
-/// The timer thread's CPU budget each period: enough to get in and out of the kernel.
+/// The timer thread's CPU budget each period, at least: enough to get in and out of the kernel.
 pub const BUDGET_US: u64 = 200;
+
+/// The most budget a period gets (half the period up to this). a thread
+/// that overruns its budget is put off by a whole period, and the period is the whole wait:
+/// 200 µs overran when the host took the vCPU away mid-run (on TCG, every few seconds), and a
+/// 116 s wait woke 116 s late.
+const BUDGET_MAX_US: u64 = 5000;
+
+/// Woken this close before its target (the kernel releases up to its timer precision early),
+/// the thread waits it out instead of yielding a whole period again.
+const SPIN_US: u64 = 200;
 
 /// How late the thread has fired at most, in counter ticks: the kernel releasing it late (its
 /// timer interrupt missed) shows here; `devices` reports it (`devices::TIMER_LATE`).
 pub static LATE: AtomicU64 = AtomicU64::new(0);
 
+/// How often the thread, woken for a target not yet come, yielded another period
+/// (`devices::TIMER_RESCUES`, high half).
+pub static REYIELDS: AtomicU64 = AtomicU64::new(0);
+
 /// The longest period armed at once: the kernel refuses periods over an hour
 /// (`KernelStaticMaxPeriodUs`); a later deadline takes several.
 const MAX_WAIT_US: u64 = 30 * 60 * 1_000_000;
+
+fn frequency() -> u64 {
+    let hz: u64;
+    // SAFETY: CNTFRQ_EL0 is readable from EL0 whenever the counter is.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
+    hz
+}
 
 fn counter() -> u64 {
     let ticks: u64;
@@ -42,14 +63,21 @@ fn counter() -> u64 {
 /// configures its scheduling context ([`Timer::arm`]). Registers only: no IPC buffer, no TLS,
 /// a small stack.
 pub extern "C" fn thread(arm: seL4_CPtr, fire: seL4_CPtr, target: &'static AtomicU64) -> ! {
+    let spin = frequency() * SPIN_US / 1_000_000;
     loop {
         sel4_sys::seL4_WaitWithMRsWithoutIPCBuffer(arm, None, None, None, None);
+        // The target the thread last yielded for: woken again for it, it came too early.
+        let mut yielded_for = u64::MAX;
         loop {
             let t = target.load(Ordering::Acquire);
             if t == u64::MAX {
                 break;
             }
-            let now = counter();
+            let mut now = counter();
+            while now < t && t - now <= spin && target.load(Ordering::Acquire) == t {
+                core::hint::spin_loop();
+                now = counter();
+            }
             if now >= t {
                 LATE.fetch_max(now - t, Ordering::Relaxed);
                 // Not if the owner set another target meanwhile.
@@ -64,6 +92,10 @@ pub extern "C" fn thread(arm: seL4_CPtr, fire: seL4_CPtr, target: &'static Atomi
                 }
                 break;
             }
+            if t == yielded_for {
+                REYIELDS.fetch_add(1, Ordering::Relaxed);
+            }
+            yielded_for = t;
             // Until the next replenishment: one period after the context was configured.
             sel4_sys::seL4_Yield();
         }
@@ -90,15 +122,17 @@ impl Timer {
         let now = counter();
         let max = MAX_WAIT_US as u128 * self.hz as u128 / 1_000_000;
         let target = deadline.min(now.saturating_add(max as u64));
-        let us = ((target.saturating_sub(now)) as u128 * 1_000_000).div_ceil(self.hz as u128);
-        let period = kernel_us((us as u64).max(2 * BUDGET_US), self.hz);
+        let us =
+            ((target.saturating_sub(now)) as u128 * 1_000_000).div_ceil(self.hz as u128) as u64;
+        let budget = (us / 2).clamp(BUDGET_US, BUDGET_MAX_US);
+        let period = kernel_us(us.max(2 * budget), self.hz);
         self.target.store(target, Ordering::Release);
         let check = |e: u32| if e == 0 { Ok(()) } else { Err(e as u64) };
         check(ipc.seL4_SchedContext_Unbind(self.sc))?;
         check(ipc.seL4_SchedControl_ConfigureFlags(
             self.sched_control,
             self.sc,
-            kernel_us(BUDGET_US, self.hz),
+            kernel_us(budget, self.hz),
             period,
             0,
             0,

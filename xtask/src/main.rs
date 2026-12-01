@@ -4269,7 +4269,13 @@ fn hang_capture(log: &str, rx: &mpsc::Receiver<Vec<u8>>, take: &mut dyn FnMut(Ve
         }
         None => seen.push_str("no qemu-system-aarch64 to sample\n"),
     }
-    let regs = qemu_monitor_text("info registers").unwrap_or_else(|e| e);
+    // The monitor echoes each typed key with cursor moves: keep its answer only.
+    let regs = qemu_monitor_text("info registers")
+        .unwrap_or_else(|e| e)
+        .lines()
+        .filter(|l| !l.contains('\x1b') && !l.starts_with("(qemu)"))
+        .collect::<Vec<_>>()
+        .join("\n");
     seen.push_str(&format!("$ (monitor) info registers\n{regs}\n"));
     let until = Instant::now() + Duration::from_secs(10);
     let mut moved = 0;
@@ -6449,6 +6455,8 @@ const BENCH_COMMANDS: &[&str] = &[
     "stress",
     "fuzz",
     "soak",
+    // idle sleeps counting missed timer interrupts (`cargo xtask timers`).
+    "timers",
 ];
 
 /// `/bin`: `core` and a `#!/bin/core` stub per command of apps/coreutils/commands.txt,
@@ -8109,7 +8117,7 @@ fn chaos(hours: u64) -> Result {
 fn timers(minutes: u64, tcg: bool) -> Result {
     TCG.store(tcg, Ordering::Relaxed);
     let secs = minutes * 60;
-    let out = long_run("timers", secs, &format!("bench timers {secs}"), "TIMERS: ");
+    let out = long_run("timers", secs, &format!("timers {secs}"), "TIMERS: ");
     TCG.store(false, Ordering::Relaxed);
     let out = out?;
     for line in out.lines().filter(|l| l.contains("timers: ")) {
@@ -8129,11 +8137,16 @@ fn timers(minutes: u64, tcg: bool) -> Result {
 /// and the prompt. A console silent for 3 minutes fails at once (`hang_capture`, then ssh).
 fn long_run(log: &str, secs: u64, cmd: &str, done: &'static str) -> Result<String> {
     host_server()?;
-    let loader = build(Platform::Qemu, false, true)?;
+    // Without the self-tests on TCG: their timing bounds are for a hardware-run vCPU (the
+    // time slice measured 15.06 ms there, over the 15 ms bound).
+    let tcg = TCG.load(Ordering::Relaxed);
+    let loader = build(Platform::Qemu, false, !tcg)?;
     // A fresh disk, as every suite's (an older one may be another file system, or full).
     disk_image(&qemu_disk(), None)?;
     // Short until the command runs: a failed login fails in minutes, not after the whole night.
-    SESSION_SECS.store(600, Ordering::Relaxed);
+    // TCG boots many times slower.
+    let login = if tcg { 3600 } else { 600 };
+    SESSION_SECS.store(login, Ordering::Relaxed);
     let cmd: &'static str = Box::leak(format!("{cmd}\r").into_boxed_str());
     let out = boot(
         log,
@@ -8150,7 +8163,7 @@ fn long_run(log: &str, secs: u64, cmd: &str, done: &'static str) -> Result<Strin
             Step::Send("root-pw\r"),
             Step::Expect("/root> "),
             Step::Do(Box::leak(Box::new(move || {
-                SESSION_SECS.store(600 + secs + 900, Ordering::Relaxed);
+                SESSION_SECS.store(login + secs + 900, Ordering::Relaxed);
                 // soak prints every minute, and its crashes more often.
                 QUIET_SECS.store(180, Ordering::Relaxed);
                 Ok(())

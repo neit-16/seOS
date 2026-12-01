@@ -367,7 +367,14 @@ impl Handler for Devices {
                 let thread = usertimer::LATE.load(Ordering::Relaxed);
                 Reply::Now(Response::ok(ms(thread) << 32 | ms(self.late)))
             }
-            (Op::Control, abi::devices::TIMER_RESCUES) => Reply::Now(Response::ok(self.rescues)),
+            (Op::Control, abi::devices::TIMER_RESCUES) => {
+                let again = usertimer::REYIELDS
+                    .load(Ordering::Relaxed)
+                    .min(u32::MAX as u64);
+                Reply::Now(Response::ok(
+                    again << 32 | self.rescues.min(u32::MAX as u64),
+                ))
+            }
             (Op::Control, abi::devices::SHUTDOWN) => {
                 psci(PSCI_SYSTEM_OFF);
                 Reply::Now(Response::err(Status::NotPermitted))

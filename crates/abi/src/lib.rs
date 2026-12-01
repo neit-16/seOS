@@ -404,7 +404,9 @@ pub mod devices {
     /// after its target in the high 32 bits, ms a sleeper was woken after its deadline in the
     /// low 32.
     pub const TIMER_LATE: u64 = 15;
-    /// Reply: how often the PL031's alarm found the timer more than a second late (    /// the kernel missed its timer interrupt) and woke it.
+    /// Reply: how often the PL031's alarm found the timer more than a second late and woke it
+    /// (low 32 bits), and how often the timer thread, woken before its target, yielded another
+    /// period (high 32).
     pub const TIMER_RESCUES: u64 = 16;
     /// Sources of the wall clock.
     pub mod clock {

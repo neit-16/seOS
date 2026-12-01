@@ -1451,12 +1451,14 @@ fn timers(secs: u64) -> i64 {
 /// backup woke it (`TIMER_RESCUES`). Both count since `devices` last started.
 fn timer_late() -> alloc::string::String {
     let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
-    let rescues = devices.control(abi::devices::TIMER_RESCUES, 0).unwrap_or(0);
+    let r = devices.control(abi::devices::TIMER_RESCUES, 0).unwrap_or(0);
     match devices.control(abi::devices::TIMER_LATE, 0) {
         Ok(v) => alloc::format!(
-            "timer late at most: thread {} ms, sleepers {} ms; rescued by the RTC {rescues} times",
+            "timer late at most: thread {} ms, sleepers {} ms; rescued by the RTC {} times; yielded again {} times",
             v >> 32,
-            v & 0xffff_ffff
+            v & 0xffff_ffff,
+            r & 0xffff_ffff,
+            r >> 32
         ),
         Err(e) => alloc::format!("timer late: {e:?}"),
     }
