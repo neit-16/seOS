@@ -4132,6 +4132,28 @@ fn drive(
                                         .map_or_else(|e| e, |(_, o)| o);
                                     seen.push_str(&format!("$ {c}\n{o}\n"));
                                 }
+                                // Kill the stuck programs (not the session's own): what the waiting one
+                                // then prints names the step that hung.
+                                let session =
+                                    ["ps", "shell", "session", "sshd", "httpd", "soak", "login"];
+                                for line in seen.clone().lines() {
+                                    let f: Vec<&str> = line.split_whitespace().collect();
+                                    if let [pid, "running", _, _, name] = f[..]
+                                        && !session.contains(&name)
+                                    {
+                                        let c = format!("kill {pid}");
+                                        let o =
+                                            ssh_run(&["root@127.0.0.1", &c], &[], Some("root-pw"))
+                                                .map_or_else(|e| e, |(_, o)| o);
+                                        seen.push_str(&format!("$ {c} ({name})\n{o}\n"));
+                                    }
+                                }
+                                let until = Instant::now() + Duration::from_secs(30);
+                                while let Ok(chunk) =
+                                    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                                {
+                                    take(&mut out, chunk);
+                                }
                                 result = Err(format!(
                                     "the console was silent for {quiet} s while waiting for {want:?}; over ssh:\n{seen}"
                                 ));
