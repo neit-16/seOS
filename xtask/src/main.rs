@@ -1524,6 +1524,7 @@ fn ssh_tool_at(
     match askpass {
         Some(pw) => {
             let script = log_dir().join("ssh/askpass.sh");
+            fs::create_dir_all(log_dir().join("ssh")).map_err(|e| e.to_string())?;
             fs::write(&script, format!("#!/bin/sh\necho '{pw}'\n")).map_err(|e| e.to_string())?;
             sh(Command::new("chmod").arg("700").arg(&script))?;
             cmd.args([
@@ -4124,11 +4125,15 @@ fn drive(
                             }
                             let quiet = QUIET_SECS.load(Ordering::Relaxed);
                             if quiet > 0 && heard.elapsed().as_secs() >= quiet {
-                                // What every process is doing, from outside the stuck console.
-                                let ps = ssh_run(&["root@127.0.0.1", "ps"], &[], Some("root-pw"))
-                                    .map_or_else(|e| e, |(_, o)| o);
+                                // From outside the stuck console: every process, then fs and net alone.
+                                let mut seen = String::new();
+                                for c in ["ps", "ls /tmp", "ping -c 1 10.0.2.2"] {
+                                    let o = ssh_run(&["root@127.0.0.1", c], &[], Some("root-pw"))
+                                        .map_or_else(|e| e, |(_, o)| o);
+                                    seen.push_str(&format!("$ {c}\n{o}\n"));
+                                }
                                 result = Err(format!(
-                                    "the console was silent for {quiet} s while waiting for {want:?}; ps over ssh:\n{ps}"
+                                    "the console was silent for {quiet} s while waiting for {want:?}; over ssh:\n{seen}"
                                 ));
                                 break 'steps;
                             }
