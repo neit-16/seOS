@@ -22,6 +22,10 @@ pub fn kernel_us(us: u64, hz: u64) -> u64 {
 /// The timer thread's CPU budget each period: enough to get in and out of the kernel.
 pub const BUDGET_US: u64 = 200;
 
+/// How late the thread has fired at most, in counter ticks: the kernel releasing it late (its
+/// timer interrupt missed) shows here; `devices` reports it (`devices::TIMER_LATE`).
+pub static LATE: AtomicU64 = AtomicU64::new(0);
+
 /// The longest period armed at once: the kernel refuses periods over an hour
 /// (`KernelStaticMaxPeriodUs`); a later deadline takes several.
 const MAX_WAIT_US: u64 = 30 * 60 * 1_000_000;
@@ -45,7 +49,9 @@ pub extern "C" fn thread(arm: seL4_CPtr, fire: seL4_CPtr, target: &'static Atomi
             if t == u64::MAX {
                 break;
             }
-            if counter() >= t {
+            let now = counter();
+            if now >= t {
+                LATE.fetch_max(now - t, Ordering::Relaxed);
                 // Not if the owner set another target meanwhile.
                 if target
                     .compare_exchange(t, u64::MAX, Ordering::AcqRel, Ordering::Acquire)

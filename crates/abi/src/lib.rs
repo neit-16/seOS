@@ -396,6 +396,10 @@ pub mod devices {
     /// `offset` = microseconds from now (0: cancel): then the caller's `CAP_READY` is signalled
     /// (`poll::FROM_DEVICES`). One per program; a new one replaces the old (ADR-30).
     pub const READY_AT: u64 = 12;
+    /// Reply: how late `devices`' timer has been at most (chaos): ms its thread woke
+    /// after its target in the high 32 bits, ms a sleeper was woken after its deadline in the
+    /// low 32.
+    pub const TIMER_LATE: u64 = 15;
     /// Sources of the wall clock.
     pub mod clock {
         /// The PL031 real-time clock, read at boot.

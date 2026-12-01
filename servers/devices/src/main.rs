@@ -34,6 +34,8 @@ struct Devices {
     timer: usertimer::Timer,
     /// The target the timer thread has, until it fires.
     armed: Option<u64>,
+    /// The most a sleeper was woken after its deadline (ticks; `TIMER_LATE`).
+    late: u64,
 }
 
 /// The timer thread's target (`usertimer`), and its stack.
@@ -254,6 +256,11 @@ impl Handler for Devices {
                 self.rearm();
                 Reply::Now(Response::ok(0))
             }
+            (Op::Control, abi::devices::TIMER_LATE) => {
+                let ms = |t: u64| (micros(t, self.hz) / 1000).min(u32::MAX as u64);
+                let thread = usertimer::LATE.load(Ordering::Relaxed);
+                Reply::Now(Response::ok(ms(thread) << 32 | ms(self.late)))
+            }
             (Op::Control, abi::devices::SHUTDOWN) => {
                 psci(PSCI_SYSTEM_OFF);
                 Reply::Now(Response::err(Status::NotPermitted))
@@ -347,6 +354,7 @@ impl Handler for Devices {
             if let Some((deadline, token)) = *s
                 && deadline <= now
             {
+                self.late = self.late.max(now - deadline);
                 match token {
                     Wake::Caller(token) => ctx.respond(token, Response::ok(0)),
                     Wake::Fs => ipc().seL4_Signal(abi::CAP_ALARM as seL4_Word),
@@ -409,6 +417,7 @@ fn main(args: libos::Args) -> i64 {
             hz,
         },
         armed: None,
+        late: 0,
     };
     start_timer();
     let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);

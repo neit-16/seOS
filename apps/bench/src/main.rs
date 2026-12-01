@@ -1238,6 +1238,7 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
     };
     let mut next_crash = start + core::time::Duration::from_secs(CHAOS_EVERY);
     let mut crashes = 0u64;
+    let mut late_seen = 0u64;
     let free_start = libos::sys::meminfo().map_or(0, |m| m.free >> 10);
     let crash = "/usr/share/wasm/crash.wasm";
     while (libos::now() - start).as_secs() < seconds {
@@ -1322,6 +1323,14 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
             },
         }
         ops += 1;
+        // A timer over a second late, when it happens (the lateness survives the stall).
+        let late = libos::Handle::from_slot(abi::CAP_DEVICES)
+            .control(abi::devices::TIMER_LATE, 0)
+            .unwrap_or(0);
+        if late != late_seen && ((late >> 32) > 1000 || (late & 0xffff_ffff) > 1000) {
+            late_seen = late;
+            eprintln!("soak: {}", timer_late());
+        }
         if chaos && libos::now() >= next_crash {
             next_crash += core::time::Duration::from_secs(CHAOS_EVERY);
             crashes += 1;
@@ -1366,6 +1375,7 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
             excused.get()
         );
     }
+    println!("soak: {}", timer_late());
     // Chaos restarts services on purpose; without it, any restart is a failure.
     if errors == 0 && (chaos || restarted == 0) {
         println!("SOAK: PASS");
@@ -1380,6 +1390,19 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
 /// activity from outside. Waits for the pipe at most 60 s at a time: a pipe found ready only by
 /// asking again is a lost wakeup; a pipe still empty is nudged server by server, to name the
 /// one whose wakeup went missing.
+/// How late `devices`' timer has been at most (`devices::TIMER_LATE`): its thread late means
+/// the kernel woke it late; only its sleepers late, `devices` itself.
+fn timer_late() -> alloc::string::String {
+    match libos::Handle::from_slot(abi::CAP_DEVICES).control(abi::devices::TIMER_LATE, 0) {
+        Ok(v) => alloc::format!(
+            "timer late at most: thread {} ms, sleepers {} ms",
+            v >> 32,
+            v & 0xffff_ffff
+        ),
+        Err(e) => alloc::format!("timer late: {e:?}"),
+    }
+}
+
 fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
     use core::time::Duration;
     use libos::{PollFd, poll};
@@ -1393,13 +1416,17 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
         (0, _) => {}
         (_, s) if s >= 59 => {
             eprintln!(
-                "soak: stuck: {prog} (pid {pid}): its pipe was ready, seen only by asking again after {s} s"
+                "soak: stuck: {prog} (pid {pid}): a 60 s poll of its pipe returned after {s} s; {}",
+                timer_late()
             );
             return;
         }
         _ => return,
     }
-    eprintln!("soak: stuck: {prog} (pid {pid}): nothing on its pipe for 60 s");
+    eprintln!(
+        "soak: stuck: {prog} (pid {pid}): nothing on its pipe for 60 s; {}",
+        timer_late()
+    );
     let nudges: [(&str, &dyn Fn()); 3] = [
         ("fs", &|| {
             let _ = libos::fs::statfs();
@@ -1414,7 +1441,10 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
     for (name, nudge) in nudges {
         nudge();
         if ready(5).0 != 0 {
-            eprintln!("soak: stuck: {prog} (pid {pid}): its pipe moved after nudging {name}");
+            eprintln!(
+                "soak: stuck: {prog} (pid {pid}): its pipe moved after nudging {name}; {}",
+                timer_late()
+            );
             return;
         }
     }
