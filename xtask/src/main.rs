@@ -8028,7 +8028,11 @@ fn chaos(hours: u64) -> Result {
     {
         println!("{}", line.trim_end());
     }
-    if !out.contains("SOAK: PASS") {
+    // A step stuck and freed later still fails (soak names it: `soak: stuck: ...`).
+    for line in out.lines().filter(|l| l.contains("soak: stuck")) {
+        println!("{}", line.trim_end());
+    }
+    if !out.contains("SOAK: PASS") || out.contains("soak: stuck") {
         return Err("chaos: SOAK: FAIL (see the log)".into());
     }
     println!("CHAOS {hours} h: PASS");

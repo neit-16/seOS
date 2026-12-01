@@ -1199,6 +1199,7 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
         drop(w);
         let (mut buf, mut total) = ([0u8; 1024], 0);
         loop {
+            stuck_check(prog, pid, &r);
             match r.read(&mut buf)? {
                 0 => break,
                 n => total += n,
@@ -1373,6 +1374,51 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
         println!("SOAK: FAIL");
         1
     }
+}
+
+/// chaos runs hung for good on a child's pipe (soak min 12 to 276), freed only by
+/// activity from outside. Waits for the pipe at most 60 s at a time: a pipe found ready only by
+/// asking again is a lost wakeup; a pipe still empty is nudged server by server, to name the
+/// one whose wakeup went missing.
+fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
+    use core::time::Duration;
+    use libos::{PollFd, poll};
+    let ready = |secs| {
+        let mut fds = [PollFd::new(r.source(), libos::poll::READ)];
+        let t0 = libos::now();
+        let n = poll(&mut fds, Some(Duration::from_secs(secs))).unwrap_or(1);
+        (n, (libos::now() - t0).as_secs())
+    };
+    match ready(60) {
+        (0, _) => {}
+        (_, s) if s >= 59 => {
+            eprintln!(
+                "soak: stuck: {prog} (pid {pid}): its pipe was ready, seen only by asking again after {s} s"
+            );
+            return;
+        }
+        _ => return,
+    }
+    eprintln!("soak: stuck: {prog} (pid {pid}): nothing on its pipe for 60 s");
+    let nudges: [(&str, &dyn Fn()); 3] = [
+        ("fs", &|| {
+            let _ = libos::fs::statfs();
+        }),
+        ("devices", &|| {
+            let _ = libos::random(&mut [0u8; 8]);
+        }),
+        ("net", &|| {
+            let _ = libos::sys::ping(core::net::Ipv4Addr::new(10, 0, 2, 2).into(), 1);
+        }),
+    ];
+    for (name, nudge) in nudges {
+        nudge();
+        if ready(5).0 != 0 {
+            eprintln!("soak: stuck: {prog} (pid {pid}): its pipe moved after nudging {name}");
+            return;
+        }
+    }
+    eprintln!("soak: stuck: {prog} (pid {pid}): no nudge moved it; waiting on");
 }
 
 /// One chaos crash, chosen by `r`: a running service or driver (never `login`, which holds this
