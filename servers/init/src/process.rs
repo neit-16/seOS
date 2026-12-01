@@ -304,6 +304,7 @@ struct Hw {
     uart_spi: Option<usize>,
     uart_quirk: bool,
     rtc: u64,
+    rtc_spi: Option<usize>,
     /// The PL061's address and interrupt, when it has a power button.
     gpio: Option<(u64, usize)>,
     power: Option<u32>,
@@ -473,6 +474,8 @@ pub struct Processes {
     ui_page: Option<Slot>,
     ui_irq: Option<Slot>,
     gpio_irq: Option<Slot>,
+    /// The PL031's alarm interrupt: `devices`' backup for its timer.
+    rtc_irq: Option<Slot>,
     dev_page: Option<Slot>,
     /// Send cap to `devices`' notification (`NOTIFY_INIT_TIMER`).
     dev_signal: Option<Slot>,
@@ -562,6 +565,7 @@ impl Processes {
             ui_page: None,
             ui_irq: None,
             gpio_irq: None,
+            rtc_irq: None,
             dev_page: None,
             dev_signal: None,
             init_ntfn: None,
@@ -679,6 +683,7 @@ impl Processes {
             uart_spi: pl011.and_then(|d| d.irq),
             uart_quirk: crate::dtb::has_property(dtb, "arm,pl011", "os,imsc-inverted"),
             rtc: rtc.paddr,
+            rtc_spi: rtc.irq,
             power: crate::dtb::power_button_pin(dtb).filter(|_| gpio.is_some()),
             gpio: gpio.and_then(|g| Some((g.paddr, g.irq?))),
             pcie: crate::dtb::pcie(dtb),
@@ -698,6 +703,8 @@ impl Processes {
         if let (Some((_, spi)), Some(_)) = (hw.gpio, hw.power) {
             self.gpio_irq = Some(handler(spi)?);
         }
+        // Not fatal: `devices` then has no backup for its timer.
+        self.rtc_irq = hw.rtc_spi.and_then(|spi| handler(spi).ok());
         if let Some(pcie) = &hw.pcie {
             for i in 0..4 {
                 self.pci_irqs[i] = Some(handler(pcie.irq + i)?);
@@ -905,6 +912,7 @@ impl Processes {
         let restart = self.devices_started;
         let hw = self.hw.clone().ok_or(SpawnError::NoSuchProgram)?;
         let power_arg = hw.power.map(|pin| alloc::format!("power={pin}"));
+        let rtc_arg = self.rtc_irq.map(|_| String::from("rtc-alarm"));
         let pci_args = hw.pcie.as_ref().map(|p| {
             [
                 alloc::format!("pci-mmio={:#x}:{:#x}", p.mmio, p.mmio_len),
@@ -913,6 +921,7 @@ impl Processes {
         });
         let strings: Vec<&str> = core::iter::once("devices")
             .chain(power_arg.iter().map(String::as_str))
+            .chain(rtc_arg.iter().map(String::as_str))
             .chain(pci_args.iter().flatten().map(String::as_str))
             .collect();
         let ui = self.ui.ok_or(SpawnError::NoSuchProgram)?;
@@ -926,6 +935,7 @@ impl Processes {
             .and_then(|n| self.procs[n].as_ref())
             .and_then(|p| p.ntfn);
         let (gpio_irq, init_ntfn, page) = (self.gpio_irq, self.init_ntfn, self.dev_page);
+        let rtc_irq = self.rtc_irq;
         if let Some(old) = self.dev_signal.take() {
             let _ = res::delete(old);
         }
@@ -963,6 +973,9 @@ impl Processes {
                     let frame = r.alloc_device(owner, device, paddr)?;
                     vspace::map(r, owner, p.vspace, frame, abi::GPIO, Rights::Device)?;
                     bind_irq(r, owner, p, irq, ntfn)?;
+                }
+                if let Some(irq) = rtc_irq {
+                    bind_irq_as(r, owner, p, irq, ntfn, abi::CAP_RTC_IRQ, abi::NOTIFY_RTC)?;
                 }
                 if let Some(pcie) = &hw.pcie {
                     // Bus 0 of the ECAM: the only bus with devices on both targets.
@@ -4815,18 +4828,27 @@ fn bind_irq(
     irq: Slot,
     ntfn: Slot,
 ) -> Result<(), SpawnError> {
+    bind_irq_as(r, owner, p, irq, ntfn, abi::CAP_IRQ, abi::NOTIFY_IRQ)
+}
+
+/// `bind_irq`, with the handler at `slot` signalling `bit`.
+fn bind_irq_as(
+    r: &mut Allocator<Sel4>,
+    owner: Owner,
+    p: &Built,
+    irq: Slot,
+    ntfn: Slot,
+    slot: usize,
+    bit: u64,
+) -> Result<(), SpawnError> {
     let irq_ntfn = r.alloc_copy(owner)?;
     abs(irq_ntfn)
-        .mint(
-            &abs(ntfn),
-            CapRights::write_only(),
-            abi::NOTIFY_BADGE | abi::NOTIFY_IRQ,
-        )
+        .mint(&abs(ntfn), CapRights::write_only(), abi::NOTIFY_BADGE | bit)
         .map_err(kernel)?;
     cap::<sel4::cap_type::IrqHandler>(irq)
         .irq_handler_set_notification(cap(irq_ntfn))
         .map_err(kernel)?;
-    p.copy(abi::CAP_IRQ, irq)
+    p.copy(slot, irq)
 }
 
 impl Built {

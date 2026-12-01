@@ -36,6 +36,39 @@ struct Devices {
     armed: Option<u64>,
     /// The most a sleeper was woken after its deadline (ticks; `TIMER_LATE`).
     late: u64,
+    /// The PL031's alarm, the timer's backup, when `init` gave its interrupt (`rtc-alarm`).
+    backup: Option<Backup>,
+    /// How often the backup found the timer over a second late (`TIMER_RESCUES`).
+    rescues: u64,
+}
+
+/// QEMU on Hypervisor.framework can miss the kernel's timer
+/// interrupt while the guest idles (the timer thread woke 116 s late; any other interrupt
+/// freed it). The PL031's alarm is QEMU's own timer: armed 1–3 s after the target, its
+/// interrupt enters the kernel, which then releases the timer thread; if the thread still has
+/// not fired, `devices` arms it again, which runs it at once.
+struct Backup {
+    /// RTC seconds at counter 0, as last measured.
+    base: u64,
+    /// The match register as last written; `None`: the alarm is masked.
+    set: Option<u64>,
+}
+
+// PL031 registers.
+const RTC_DR: usize = 0x00;
+const RTC_MR: usize = 0x04;
+const RTC_IMSC: usize = 0x10;
+const RTC_ICR: usize = 0x1c;
+const RTC_PERIPH_ID0: usize = 0xfe0;
+
+fn rtc_read(reg: usize) -> u32 {
+    // SAFETY: init maps the PL031's registers at abi::RTC for devices alone.
+    unsafe { core::ptr::read_volatile((abi::RTC + reg) as *const u32) }
+}
+
+fn rtc_write(reg: usize, v: u32) {
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile((abi::RTC + reg) as *mut u32, v) }
 }
 
 /// The timer thread's target (`usertimer`), and its stack.
@@ -164,8 +197,13 @@ impl Devices {
         now
     }
 
-    /// Arms the timer thread for the earliest pending deadline, or disarms it.
+    /// Arms the timer thread for the earliest pending deadline, or disarms it, and its backup.
     fn rearm(&mut self) {
+        self.arm_timer();
+        self.backup();
+    }
+
+    fn arm_timer(&mut self) {
         let Some(next) = self.sleepers.iter().flatten().map(|&(d, _)| d).min() else {
             self.timer.disarm();
             self.armed = None;
@@ -180,6 +218,46 @@ impl Devices {
             // init logs the code and starts devices again.
             Err(_) => libos::exit(70),
         }
+    }
+
+    /// The backup alarm for the target armed: in RTC seconds, from the target alone (so a
+    /// target armed again writes nothing), never in the past (the PL031 would wait a lap).
+    fn backup(&mut self) {
+        let hz = self.hz;
+        let armed = self.armed;
+        let Some(b) = self.backup.as_mut() else {
+            return;
+        };
+        let want = armed.map(|t| b.base + t.div_ceil(hz) + 2);
+        if want == b.set {
+            return;
+        }
+        match want {
+            Some(m) => {
+                let m = m.max(rtc_read(RTC_DR) as u64 + 1);
+                rtc_write(RTC_MR, m as u32);
+                rtc_write(RTC_IMSC, 1);
+            }
+            None => rtc_write(RTC_IMSC, 0),
+        }
+        b.set = want;
+    }
+
+    /// The PL031's alarm: if the timer is over a second late, it is armed again (it fires at
+    /// once).
+    fn backup_fired(&mut self) {
+        rtc_write(RTC_ICR, 1);
+        ipc().seL4_IRQHandler_Ack(abi::CAP_RTC_IRQ as seL4_Word);
+        let now = ticks();
+        if let Some(b) = self.backup.as_mut() {
+            b.base = (rtc_read(RTC_DR) as u64).saturating_sub(now / self.hz);
+            b.set = None;
+        }
+        if self.armed.is_some_and(|t| now > t + self.hz) {
+            self.rescues += 1;
+            self.armed = None;
+        }
+        self.rearm();
     }
 }
 
@@ -261,6 +339,7 @@ impl Handler for Devices {
                 let thread = usertimer::LATE.load(Ordering::Relaxed);
                 Reply::Now(Response::ok(ms(thread) << 32 | ms(self.late)))
             }
+            (Op::Control, abi::devices::TIMER_RESCUES) => Reply::Now(Response::ok(self.rescues)),
             (Op::Control, abi::devices::SHUTDOWN) => {
                 psci(PSCI_SYSTEM_OFF);
                 Reply::Now(Response::err(Status::NotPermitted))
@@ -344,6 +423,9 @@ impl Handler for Devices {
             }
             self.rearm();
         }
+        if bits & abi::NOTIFY_RTC != 0 {
+            self.backup_fired();
+        }
         if bits & NOTIFY_TIMER == 0 {
             return;
         }
@@ -418,7 +500,19 @@ fn main(args: libos::Args) -> i64 {
         },
         armed: None,
         late: 0,
+        backup: None,
+        rescues: 0,
     };
+    // The backup alarm, if init gave the PL031's interrupt and the device is a PL031.
+    if args.iter().any(|a| a == "rtc-alarm") && rtc_read(RTC_PERIPH_ID0) & 0xff == 0x31 {
+        rtc_write(RTC_IMSC, 0);
+        rtc_write(RTC_ICR, 1);
+        ipc().seL4_IRQHandler_Ack(abi::CAP_RTC_IRQ as seL4_Word);
+        devices.backup = Some(Backup {
+            base: (rtc_read(RTC_DR) as u64).saturating_sub(ticks() / hz),
+            set: None,
+        });
+    }
     start_timer();
     let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);
     // The network cards, for init to start a `nic` for each.
@@ -436,6 +530,20 @@ fn main(args: libos::Args) -> i64 {
         }
         Err("none") => {}
         Err(e) => libos::println!("devices: virtio-rng not used: {e}"),
+    }
+    // A devices started again has none of the old one's deadlines: each alarm client is woken
+    // once to ask again (they check what is due). NBSend: a slot init left empty is ignored.
+    for cap in [
+        abi::CAP_ALARM,
+        abi::CAP_NET_ALARM,
+        abi::CAP_UI_ALARM,
+        abi::CAP_USB_ALARM,
+        abi::CAP_INIT_ALARM,
+    ] {
+        ipc().seL4_NBSend(
+            cap as seL4_Word,
+            libos::sel4::seL4_MessageInfo::new(0, 0, 0, 0),
+        );
     }
     // Nothing is printed from here on (prints go through ui, which may now call devices).
     let _ = libos::Handle::from_slot(abi::CAP_INIT).control(abi::init::DEVICES_READY, 0);

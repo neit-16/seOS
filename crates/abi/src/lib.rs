@@ -152,6 +152,10 @@ pub const NOTIFY_CLIENTS: u64 = 8;
 pub const NOTIFY_POWER: u64 = 16;
 /// `devices` only: `init` set a new `DevPage::init_deadline`.
 pub const NOTIFY_INIT_TIMER: u64 = 32;
+/// `devices` only: the PL031's alarm, its timer's backup (`CAP_RTC_IRQ`).
+pub const NOTIFY_RTC: u64 = 128;
+/// `devices` only: the PL031's interrupt handler, when the DTB names its line.
+pub const CAP_RTC_IRQ: usize = 29;
 /// A send cap to `init`'s own notification (`devices` only), signalled at `init_deadline`.
 pub const CAP_INIT_ALARM: usize = 22;
 /// `devices` only: a send cap to `net`'s notification (`NOTIFY_TIMER`), for `ALARM` with
@@ -400,6 +404,8 @@ pub mod devices {
     /// after its target in the high 32 bits, ms a sleeper was woken after its deadline in the
     /// low 32.
     pub const TIMER_LATE: u64 = 15;
+    /// Reply: how often the PL031's alarm found the timer more than a second late (    /// the kernel missed its timer interrupt) and woke it.
+    pub const TIMER_RESCUES: u64 = 16;
     /// Sources of the wall clock.
     pub mod clock {
         /// The PL031 real-time clock, read at boot.

@@ -75,7 +75,11 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
     let mut timer = false;
     loop {
         // Signals left from earlier rounds; anything new arrives after this.
-        ipc().seL4_Poll(abi::CAP_READY as sel4_sys::seL4_Word);
+        let (_, badge) = ipc().seL4_Poll(abi::CAP_READY as sel4_sys::seL4_Word);
+        // A server started again (`init`): a new `devices` has no deadline of ours.
+        if badge & abi::poll::FROM_INIT != 0 {
+            timer = false;
+        }
         let mut n = 0;
         for fd in fds.iter_mut() {
             // A handle whose server went away is "hung up": reading it says why.
@@ -96,6 +100,9 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> Result<usize> {
                 timer = true;
             }
         }
-        ipc().seL4_Wait(abi::CAP_READY as sel4_sys::seL4_Word);
+        let (_, badge) = ipc().seL4_Wait(abi::CAP_READY as sel4_sys::seL4_Word);
+        if badge & abi::poll::FROM_INIT != 0 {
+            timer = false;
+        }
     }
 }

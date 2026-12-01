@@ -1391,11 +1391,14 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
 /// asking again is a lost wakeup; a pipe still empty is nudged server by server, to name the
 /// one whose wakeup went missing.
 /// How late `devices`' timer has been at most (`devices::TIMER_LATE`): its thread late means
-/// the kernel woke it late; only its sleepers late, `devices` itself.
+/// the kernel woke it late; only its sleepers late, `devices` itself. And how often the PL031
+/// backup woke it (`TIMER_RESCUES`). Both count since `devices` last started.
 fn timer_late() -> alloc::string::String {
-    match libos::Handle::from_slot(abi::CAP_DEVICES).control(abi::devices::TIMER_LATE, 0) {
+    let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
+    let rescues = devices.control(abi::devices::TIMER_RESCUES, 0).unwrap_or(0);
+    match devices.control(abi::devices::TIMER_LATE, 0) {
         Ok(v) => alloc::format!(
-            "timer late at most: thread {} ms, sleepers {} ms",
+            "timer late at most: thread {} ms, sleepers {} ms; rescued by the RTC {rescues} times",
             v >> 32,
             v & 0xffff_ffff
         ),
