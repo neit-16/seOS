@@ -1265,6 +1265,8 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
                 let want = 1 + (r >> 8) % (64 << 10);
                 let got = TcpStream::connect(SocketAddrV4::new(host, 18081).into(), None).and_then(
                     |mut s| {
+                        // A stalled transfer is an error, not a soak stuck for the night.
+                        s.set_read_timeout(Some(core::time::Duration::from_secs(30)))?;
                         s.write_all(
                             alloc::format!("GET /bytes/{want} HTTP/1.1\r\nHost: h\r\n\r\n")
                                 .as_bytes(),

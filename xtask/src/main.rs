@@ -123,6 +123,9 @@ fn engine_label() -> &'static str {
     }
 }
 
+/// a session whose console stays silent this long (s) while waiting fails at once,
+/// with `ps` taken over ssh (0: never). `chaos` sets it once soak runs.
+static QUIET_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How long one console session may take; `stress` raises it.
 static SESSION_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(BOOT_TIMEOUT.as_secs());
@@ -4087,40 +4090,56 @@ fn drive(
                     break 'steps;
                 }
             }
-            Step::Expect(want) => loop {
-                if let Some(pos) = out[cursor..].find(want) {
-                    cursor += pos + want.len();
-                    break;
-                }
-                // Only new text can hold a match from now on: keep the search linear when a
-                // program floods the console (the `ui` fuzzer).
-                let mut from = out.len().saturating_sub(want.len()).max(cursor);
-                while !out.is_char_boundary(from) {
-                    from -= 1;
-                }
-                cursor = from;
-                let left = deadline().saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    result = Err(format!(
-                        "timed out waiting for {want:?} (the session's {} s limit)",
-                        SESSION_SECS.load(Ordering::Relaxed)
-                    ));
-                    break 'steps;
-                }
-                match rx.recv_timeout(left.min(Duration::from_secs(1))) {
-                    Ok(chunk) => take(&mut out, chunk),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Err(e) = alive() {
-                            result = Err(e);
+            Step::Expect(want) => {
+                let mut heard = Instant::now();
+                loop {
+                    if let Some(pos) = out[cursor..].find(want) {
+                        cursor += pos + want.len();
+                        break;
+                    }
+                    // Only new text can hold a match from now on: keep the search linear when a
+                    // program floods the console (the `ui` fuzzer).
+                    let mut from = out.len().saturating_sub(want.len()).max(cursor);
+                    while !out.is_char_boundary(from) {
+                        from -= 1;
+                    }
+                    cursor = from;
+                    let left = deadline().saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        result = Err(format!(
+                            "timed out waiting for {want:?} (the session's {} s limit)",
+                            SESSION_SECS.load(Ordering::Relaxed)
+                        ));
+                        break 'steps;
+                    }
+                    match rx.recv_timeout(left.min(Duration::from_secs(1))) {
+                        Ok(chunk) => {
+                            heard = Instant::now();
+                            take(&mut out, chunk)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Err(e) = alive() {
+                                result = Err(e);
+                                break 'steps;
+                            }
+                            let quiet = QUIET_SECS.load(Ordering::Relaxed);
+                            if quiet > 0 && heard.elapsed().as_secs() >= quiet {
+                                // What every process is doing, from outside the stuck console.
+                                let ps = ssh_run(&["root@127.0.0.1", "ps"], &[], Some("root-pw"))
+                                    .map_or_else(|e| e, |(_, o)| o);
+                                result = Err(format!(
+                                    "the console was silent for {quiet} s while waiting for {want:?}; ps over ssh:\n{ps}"
+                                ));
+                                break 'steps;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            result = Err(format!("console closed while waiting for {want:?}"));
                             break 'steps;
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        result = Err(format!("console closed while waiting for {want:?}"));
-                        break 'steps;
-                    }
                 }
-            },
+            }
         }
     }
     let path = log_dir().join(format!("{log}.log"));
@@ -7959,14 +7978,18 @@ fn chaos(hours: u64) -> Result {
             Step::Expect("/root> "),
             Step::Do(Box::leak(Box::new(move || {
                 SESSION_SECS.store(600 + secs + 900, Ordering::Relaxed);
+                // soak prints every minute, and its crashes more often.
+                QUIET_SECS.store(180, Ordering::Relaxed);
                 Ok(())
             }))),
             Step::Send(cmd),
             Step::Expect("SOAK: "),
             Step::Expect("> "),
         ],
-    )?;
+    );
+    QUIET_SECS.store(0, Ordering::Relaxed);
     SESSION_SECS.store(BOOT_TIMEOUT.as_secs(), Ordering::Relaxed);
+    let out = out?;
     // The crashes, and soak's summary at the end.
     let lines: Vec<&str> = out.lines().filter(|l| l.contains("chaos:")).collect();
     for line in &lines {
