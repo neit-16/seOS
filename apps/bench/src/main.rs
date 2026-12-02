@@ -1196,7 +1196,8 @@ impl Chaos {
         }
         let (name, every) = arg.strip_prefix("chaos=")?.split_once(':')?;
         Some(Chaos {
-            only: Some(name.into()),
+            // `*`: any, as `chaos`, only more often.
+            only: (name != "*").then(|| name.into()),
             every: every.parse().ok().filter(|&s| s > 0)?,
         })
     }
@@ -1514,6 +1515,30 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
         "soak: stuck: {prog} (pid {pid}): nothing on its pipe for 60 s; {}",
         timer_late()
     );
+    // What fs and init know, before anything is nudged.
+    let fs = libos::Handle::from_slot(abi::CAP_FS);
+    match fs.call(ipc::Op::Control, abi::fs::PIPE_STATE, 0, r.handle()) {
+        Ok(v) => eprintln!(
+            "soak: stuck: its pipe: {} bytes, {} readers, {} writers, {} armed ({} ours), {} handles, a writer is client {}",
+            v & 0xffff,
+            v >> 16 & 0xff,
+            v >> 24 & 0xff,
+            v >> 32 & 0xff,
+            v >> 40 & 0xff,
+            v >> 48 & 0xff,
+            v >> 56
+        ),
+        Err(e) => eprintln!("soak: stuck: its pipe: {e:?}"),
+    }
+    let mut list = [abi::ProcInfo::default(); 64];
+    let n = libos::sys::ps(&mut list).unwrap_or(0);
+    match list[..n].iter().find(|p| p.pid == pid) {
+        Some(p) => eprintln!(
+            "soak: stuck: pid {pid}: state {}, client {}",
+            p.state, p.index
+        ),
+        None => eprintln!("soak: stuck: pid {pid}: not running (ended)"),
+    }
     let nudges: [(&str, &dyn Fn()); 3] = [
         ("fs", &|| {
             let _ = libos::fs::statfs();

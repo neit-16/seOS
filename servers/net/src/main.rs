@@ -518,8 +518,9 @@ impl Net {
 
     fn port(&self) -> u16 {
         let p = self.next_port.get();
-        self.next_port
-            .set(if p == u16::MAX { EPHEMERAL } else { p + 1 });
+        let next = if p == u16::MAX { EPHEMERAL } else { p + 1 };
+        self.next_port.set(next);
+        net_page().next_port.store(next as u32, Ordering::Relaxed);
         p
     }
 
@@ -3106,7 +3107,11 @@ fn setup() -> Box<Net> {
         ident,
         info: abi::NetInfo::default(),
         alarm: None,
-        next_port: Cell::new(EPHEMERAL + (now_us() % 1000) as u16),
+        // Where the last `net` left off, if this one started again (`NetPage::next_port`).
+        next_port: Cell::new(match net_page().next_port.load(Ordering::Relaxed) {
+            p if (EPHEMERAL as u32..=u16::MAX as u32).contains(&p) => p as u16,
+            _ => EPHEMERAL + (now_us() % 1000) as u16,
+        }),
         ntp: None,
         armed: Vec::new(),
         raw4,

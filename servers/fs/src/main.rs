@@ -790,6 +790,30 @@ impl Fs {
                 }
                 Ok(ready)
             }
+            api::PIPE_STATE => {
+                let i = self.handle(client, req.len)?;
+                let p = self.opened(i).pipe.ok_or(Status::BadRequest)?;
+                let pipe = self.pipes[p].as_ref().ok_or(Status::NotFound)?;
+                let on = |j: usize| self.opens[j].as_ref().is_some_and(|o| o.pipe == Some(p));
+                let armed = self.armed.iter().filter(|&&(_, j, _)| on(j)).count();
+                let mine = self
+                    .armed
+                    .iter()
+                    .filter(|&&(c, j, _)| c == client && j == i)
+                    .count();
+                let opens = (0..self.opens.len()).filter(|&j| on(j)).count();
+                let writer = (0..self.opens.len())
+                    .find(|&j| on(j) && self.opened(j).write)
+                    .map_or(255, |j| self.opened(j).client & 0xff);
+                let b = |v: usize| v.min(255) as u64;
+                Ok(pipe.buf.len().min(0xffff) as u64
+                    | b(pipe.readers as usize) << 16
+                    | b(pipe.writers as usize) << 24
+                    | b(armed) << 32
+                    | b(mine) << 40
+                    | b(opens) << 48
+                    | writer << 56)
+            }
             api::PIPE => {
                 let p = match self.pipes.iter().position(Option::is_none) {
                     Some(p) => p,

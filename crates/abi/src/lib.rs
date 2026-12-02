@@ -473,6 +473,11 @@ pub mod fs {
     /// Test builds only: `blk` panics with its next disk commands in flight, to
     /// test that `fs` and its callers go on.
     pub const BLK_CRASH: u64 = 98;
+    /// Diagnosis (a reader waiting on a pipe for good): `len` = a pipe end. Reply:
+    /// bytes buffered (bits 0-15), readers (16-23), writers (24-31), armed waits on the pipe
+    /// (32-39), the caller's on this end (40-47), open handles on it (48-55), and the client
+    /// number of a write end's holder, mod 256 (56-63; 255: none).
+    pub const PIPE_STATE: u64 = 97;
     /// A pipe (`PIPE_SIZE` bytes of buffer): its read and write handles, two u64 at session
     /// offset 0.
     pub const PIPE: u64 = 10;
@@ -566,6 +571,10 @@ pub struct NetPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
     /// the cards `init` starts a `nic` for (written before `net` starts).
     pub ports: core::sync::atomic::AtomicU32,
+    /// the next local port `net` gives out (0: none yet), kept for the next `net`.
+    /// A `net` started again from a random port reused ports the last one had just used, and
+    /// the host's NAT (QEMU's slirp) still held those connections: its SYNs went unanswered.
+    pub next_port: core::sync::atomic::AtomicU32,
 }
 
 /// ADR-35: a network card's driver (`nic`, one process per card) and `net` share a

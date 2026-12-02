@@ -325,11 +325,14 @@ fn main() {
         Some("release") => make_release(),
         Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("chaos") => chaos(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
-        Some("chaos-one") => chaos_one(
+        Some("chaos-one") => {
+            PCAP.store(args.iter().any(|a| a == "--pcap"), Ordering::Relaxed);
+            chaos_one(
             args.get(1).map_or("dmaguard", |s| s.as_str()),
             args.get(2).and_then(|n| n.parse().ok()).unwrap_or(30),
             args.get(3).and_then(|n| n.parse().ok()).unwrap_or(20),
-        ),
+            )
+        }
         Some("timers") => timers(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30),
             args.iter().any(|a| a == "--tcg"),
@@ -877,6 +880,9 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
 /// `timers --tcg`: QEMU emulates the CPU, without the host's hypervisor.
 static TCG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `--pcap` on `chaos-one`/`timers`: QEMU dumps card 0's frames (`qemu_machine`).
+static PCAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Hardware acceleration for an aarch64 guest on this host, if any.
 fn accel() -> Option<&'static str> {
     if TCG.load(Ordering::Relaxed) {
@@ -940,7 +946,17 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             // UDP 5353 for asking the guest's mDNS responder from the host.
             "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::8443-:8443,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18481-:81,hostfwd=tcp:127.0.0.1:18482-:82,hostfwd=udp:127.0.0.1:15353-:5353"
         })
-        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"])
+        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"]);
+    // `--pcap`: card 0's frames, headers only, to `logs/<run>/qemu-n0.pcap`.
+    if PCAP.load(Ordering::Relaxed) {
+        let file = log_dir().join("qemu-n0.pcap");
+        let _ = fs::create_dir_all(log_dir());
+        cmd.arg("-object").arg(format!(
+            "filter-dump,id=dump0,netdev=n0,file={},maxlen=128",
+            file.display()
+        ));
+    }
+    cmd
         // a second card, on virtio-mmio and its own network:
         // eth1, 10.0.3.15, the host at 10.0.3.2; its SSH port at the host's 2223.
         .arg("-netdev")
@@ -971,7 +987,10 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
         // (whose status endpoint never has data: timeouts) for the USB pipes' test
         // (`usbtest`), after the keyboard and tablet so their ports stay the same.
         .arg("-drive")
-        .arg(format!("file={},if=none,id=u0,format=raw", usb_stick().display()))
+        .arg(format!(
+            "file={},if=none,id=u0,format=raw",
+            usb_stick().display()
+        ))
         .args(["-device", "usb-storage,drive=u0"])
         .args(["-netdev", "user,id=u1", "-device", "usb-net,netdev=u1"]);
     match accel() {
