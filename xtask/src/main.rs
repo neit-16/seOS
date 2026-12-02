@@ -325,6 +325,11 @@ fn main() {
         Some("release") => make_release(),
         Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("chaos") => chaos(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
+        Some("chaos-one") => chaos_one(
+            args.get(1).map_or("dmaguard", |s| s.as_str()),
+            args.get(2).and_then(|n| n.parse().ok()).unwrap_or(30),
+            args.get(3).and_then(|n| n.parse().ok()).unwrap_or(20),
+        ),
         Some("timers") => timers(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30),
             args.iter().any(|a| a == "--tcg"),
@@ -4160,7 +4165,9 @@ fn drive(
                             }
                             let quiet = QUIET_SECS.load(Ordering::Relaxed);
                             if quiet > 0 && heard.elapsed().as_secs() >= quiet {
-                                let mut seen = hang_capture(log, &rx, &mut |c| take(&mut out, c));
+                                let console = out.clone();
+                                let mut seen =
+                                    hang_capture(log, &console, &rx, &mut |c| take(&mut out, c));
                                 // From outside the stuck console: every process, then fs and net alone.
                                 for c in ["ps", "ls /tmp", "ping -c 1 10.0.2.2"] {
                                     let o = ssh_run(&["root@127.0.0.1", c], &[], Some("root-pw"))
@@ -4231,8 +4238,13 @@ fn drive(
 /// monitor reads the vCPU's registers, which takes the vCPU out of its wait: whether the
 /// console moves in the next 10 s says if that alone freed the guest. Only then ssh (its
 /// packets are interrupts, which freed every hang so far).
-fn hang_capture(log: &str, rx: &mpsc::Receiver<Vec<u8>>, take: &mut dyn FnMut(Vec<u8>)) -> String {
-    let mut seen = String::new();
+fn hang_capture(
+    log: &str,
+    console: &str,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    take: &mut dyn FnMut(Vec<u8>),
+) -> String {
+    let mut seen = black_box(log, console);
     let pid = Command::new("pgrep")
         .args(["-n", "qemu-system-aarch64"])
         .output()
@@ -4277,6 +4289,47 @@ fn hang_capture(log: &str, rx: &mpsc::Receiver<Vec<u8>>, take: &mut dyn FnMut(Ve
         .collect::<Vec<_>>()
         .join("\n");
     seen.push_str(&format!("$ (monitor) info registers\n{regs}\n"));
+    // A guest that loops: where, over 2 s (PC and LR; EL0t is a program, EL1h the kernel).
+    let mut where_ = String::new();
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(200));
+        let r = qemu_monitor_text("info registers").unwrap_or_default();
+        let field = |k: &str| {
+            r.split_whitespace()
+                .find_map(|w| w.strip_prefix(k))
+                .unwrap_or("?")
+                .to_string()
+        };
+        let el = if r.contains("EL0t") { "EL0" } else { "EL1" };
+        where_.push_str(&format!(" {el} pc {} lr {}\n", field("PC="), field("X30=")));
+    }
+    seen.push_str(&format!("$ (monitor) 10 samples, 200 ms apart:\n{where_}"));
+    // The console's UART (QEMU virt: PL011 at 0x9000000, SPI 1 = INTID 33) and its line in
+    // the GIC distributor: a TX interrupt that never comes stalls `ui`'s output. Reading these
+    // registers changes nothing (not the data register).
+    let mut uart = String::new();
+    for (name, addr) in [
+        ("UARTFR", 0x0900_0018u64),
+        ("UARTCR", 0x0900_0030),
+        ("UARTIMSC", 0x0900_0038),
+        ("UARTRIS", 0x0900_003c),
+        ("UARTMIS", 0x0900_0040),
+        ("GICD_ISENABLER1", 0x0800_0104),
+        ("GICD_ISPENDR1", 0x0800_0204),
+        ("GICD_ISACTIVER1", 0x0800_0304),
+    ] {
+        let v = qemu_monitor_text(&format!("xp /1wx {addr:#x}")).unwrap_or_else(|e| e);
+        let v = v
+            .lines()
+            .find(|l| l.contains(": 0x"))
+            .unwrap_or("?")
+            .trim()
+            .to_string();
+        uart.push_str(&format!(" {name} {v}\n"));
+    }
+    seen.push_str(&format!(
+        "$ (monitor) the console's UART and its interrupt (bit 1 = INTID 33):\n{uart}"
+    ));
     let until = Instant::now() + Duration::from_secs(10);
     let mut moved = 0;
     while let Ok(chunk) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -4292,6 +4345,71 @@ fn hang_capture(log: &str, rx: &mpsc::Receiver<Vec<u8>>, take: &mut dyn FnMut(Ve
         }
     ));
     seen
+}
+
+/// Reads guest physical memory through the monitor: `n` 64-bit words from `at`.
+fn guest_words(at: u64, n: usize) -> Vec<u64> {
+    let text = qemu_monitor_text(&format!("xp /{n}gx {at:#x}")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once(": "))
+        .flat_map(|(_, v)| v.split_whitespace())
+        .filter_map(|w| u64::from_str_radix(w.trim_start_matches("0x"), 16).ok())
+        .take(n)
+        .collect()
+}
+
+/// `init`'s black box (`abi::DevPage::black_box`, its address logged at boot): every
+/// process's TCB object, as the kernel keeps it (saved registers, thread state, scheduling
+/// context), into `<log>-tcbs.txt`. Read while the guest is stuck, before anything wakes it.
+fn black_box(log: &str, console: &str) -> String {
+    let Some(at) = console.lines().rev().find_map(|l| {
+        let rest = l.split("black box at paddr 0x").nth(1)?;
+        u64::from_str_radix(rest.split_whitespace().next()?, 16).ok()
+    }) else {
+        return "no black box address in the console\n".into();
+    };
+    // `ended` and `ended_next` follow the slots (abi::DevPage).
+    let words = guest_words(at, 64 * 3 + 16 * 3 + 1);
+    let (slots, rest) = words.split_at(words.len().min(64 * 3));
+    let mut ended = String::new();
+    if rest.len() == 16 * 3 + 1 {
+        let next = rest[48] as usize;
+        for k in (0..16.min(next)).rev() {
+            let e = &rest[((next - 1 - k) % 16) * 3..][..3];
+            let name = String::from_utf8_lossy(&e[0].to_le_bytes())
+                .trim_end_matches('\0')
+                .to_string();
+            ended.push_str(&format!(" {name}({}) {}", e[1], e[2] as i64));
+        }
+    }
+    let words = slots;
+    let mut dump = String::new();
+    let mut names = Vec::new();
+    for (i, slot) in words.chunks(3).enumerate() {
+        let [name, pid, tcb] = slot else { continue };
+        if *tcb == 0 {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&name.to_le_bytes())
+            .trim_end_matches('\0')
+            .to_string();
+        names.push(format!("{name}({pid})"));
+        // The TCB object: its CNode slots, then `tcb_t` (seL4's TCB_OFFSET, 1 KiB on aarch64).
+        let t = guest_words(tcb + 1024, 128);
+        dump.push_str(&format!("slot {i} {name} pid {pid} tcb {tcb:#x}\n"));
+        for (k, w) in t.chunks(4).enumerate() {
+            let row: Vec<String> = w.iter().map(|x| format!("{x:016x}")).collect();
+            dump.push_str(&format!("  +{:03x}: {}\n", k * 32, row.join(" ")));
+        }
+    }
+    let file = log_dir().join(format!("{log}-tcbs.txt"));
+    let _ = fs::write(&file, dump);
+    format!(
+        "black box at {at:#x}: {} processes ({}); TCBs in {}\nlast ended, oldest first:{ended}\n",
+        names.len(),
+        names.join(" "),
+        file.display()
+    )
 }
 
 /// 10 KB of junk for the shell: control bytes, stray escapes, printable text; no Enter, and no
@@ -8108,6 +8226,34 @@ fn chaos(hours: u64) -> Result {
         return Err("chaos: SOAK: FAIL (see the log)".into());
     }
     println!("CHAOS {hours} h: PASS");
+    Ok(())
+}
+
+/// `chaos-one <service> <minutes> <every s>`: soak killing that one service every
+/// few seconds, to reproduce in minutes what `chaos` met once in hours.
+fn chaos_one(service: &str, minutes: u64, every: u64) -> Result {
+    // svcmgr stops a service that ended 5 times in a minute (by design): a test that kills
+    // more often only meets that.
+    if every < 13 {
+        return Err("chaos-one: every must be 13 s or more (svcmgr's 5 ends in a minute)".into());
+    }
+    let secs = minutes * 60;
+    let out = long_run(
+        "chaos-one",
+        secs,
+        &format!("soak {secs} 38 chaos={service}:{every}"),
+        "SOAK: ",
+    )?;
+    for line in out
+        .lines()
+        .filter(|l| l.contains("soak: ") && !l.contains(" min, "))
+    {
+        println!("{}", line.trim_end());
+    }
+    if !out.contains("SOAK: PASS") || out.contains("soak: stuck") {
+        return Err("chaos-one: SOAK: FAIL (see the log)".into());
+    }
+    println!("CHAOS-ONE {service} every {every} s, {minutes} min: PASS");
     Ok(())
 }
 

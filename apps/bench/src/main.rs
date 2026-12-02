@@ -49,7 +49,7 @@ fn main(args: libos::Args) -> i64 {
         "soak" => soak(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60),
             args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1),
-            args.get(3) == Some("chaos"),
+            args.get(3).and_then(Chaos::parse),
         ),
         "fuzz" => fuzz(
             args.get(1).unwrap_or(""),
@@ -1179,7 +1179,30 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
 const CHAOS_EVERY: u64 = 300;
 const CHAOS_BACK: u64 = 10;
 
-fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
+/// `chaos`: a random service, driver or module every `CHAOS_EVERY`; `chaos=<name>:<s>` (earlier
+/// , to reproduce a hang in minutes): that service only, every `s` seconds.
+struct Chaos {
+    only: Option<alloc::string::String>,
+    every: u64,
+}
+
+impl Chaos {
+    fn parse(arg: &str) -> Option<Chaos> {
+        if arg == "chaos" {
+            return Some(Chaos {
+                only: None,
+                every: CHAOS_EVERY,
+            });
+        }
+        let (name, every) = arg.strip_prefix("chaos=")?.split_once(':')?;
+        Some(Chaos {
+            only: Some(name.into()),
+            every: every.parse().ok().filter(|&s| s > 0)?,
+        })
+    }
+}
+
+fn soak(seconds: u64, seed: u64, chaos: Option<Chaos>) -> i64 {
     use core::net::{Ipv4Addr, SocketAddrV4};
     use libos::{Command, Stdio, fs, net::TcpStream};
     let host = Ipv4Addr::new(10, 0, 2, 2);
@@ -1237,7 +1260,10 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
         eprintln!("soak: {what}");
         errors.set(errors.get() + 1);
     };
-    let mut next_crash = start + core::time::Duration::from_secs(CHAOS_EVERY);
+    let every = chaos.as_ref().map_or(CHAOS_EVERY, |c| c.every);
+    let only = chaos.as_ref().and_then(|c| c.only.clone());
+    let chaos = chaos.is_some();
+    let mut next_crash = start + core::time::Duration::from_secs(every);
     let mut crashes = 0u64;
     let mut late_seen = 0u64;
     let free_start = libos::sys::meminfo().map_or(0, |m| m.free >> 10);
@@ -1333,9 +1359,9 @@ fn soak(seconds: u64, seed: u64, chaos: bool) -> i64 {
             eprintln!("soak: {}", timer_late());
         }
         if chaos && libos::now() >= next_crash {
-            next_crash += core::time::Duration::from_secs(CHAOS_EVERY);
+            next_crash += core::time::Duration::from_secs(every);
             crashes += 1;
-            if let Err(what) = chaos_crash(rand()) {
+            if let Err(what) = chaos_crash(rand(), only.as_deref()) {
                 data_error(&what);
             }
             // /tmp is fs's RAM: gone when fs was the one killed.
@@ -1515,7 +1541,7 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
 /// One chaos crash, chosen by `r`: a running service or driver (never `login`, which holds this
 /// session), or a WebAssembly module started for it. Then every service that ran must run
 /// again within `CHAOS_BACK`.
-fn chaos_crash(r: u64) -> Result<(), alloc::string::String> {
+fn chaos_crash(r: u64, only: Option<&str>) -> Result<(), alloc::string::String> {
     use alloc::format;
     let mut list = [abi::ServiceInfo::default(); 16];
     let n = libos::sys::services(&mut list).unwrap_or(0);
@@ -1531,7 +1557,14 @@ fn chaos_crash(r: u64) -> Result<(), alloc::string::String> {
     let running: alloc::vec::Vec<alloc::string::String> =
         targets.iter().map(|t| t.0.clone()).collect();
     let t0 = libos::now();
-    match r as usize % (targets.len() + 1) {
+    let pick = match only {
+        Some(o) => targets
+            .iter()
+            .position(|t| t.0 == o)
+            .ok_or_else(|| format!("chaos: no running {o}"))?,
+        None => r as usize % (targets.len() + 1),
+    };
+    match pick {
         k if k < targets.len() => {
             let (who, pid) = &targets[k];
             libos::sys::kill(*pid).map_err(|e| format!("chaos: cannot kill {who}: {e:?}"))?;

@@ -737,6 +737,13 @@ impl Processes {
         crate::console::set_log(INIT_LOG);
         dev_page().init_deadline.store(u64::MAX, Ordering::Release);
         (self.init_ntfn, self.dev_page) = (Some(ntfn), Some(page));
+        if let Some(at) = res::with(|r| r.paddr(page)) {
+            log::info!(
+                "black box at paddr {:#x} ({} slots: name, pid, TCB paddr)",
+                at + core::mem::offset_of!(abi::DevPage, black_box) as u64,
+                abi::BLACK_BOX_SLOTS
+            );
+        }
         self.hw = Some(hw);
         // Before every driver: they call it from their start (ui too, for its screen).
         self.start_dmaguard()?;
@@ -2807,6 +2814,17 @@ impl Processes {
         cap::<sel4::cap_type::Tcb>(b.tcb)
             .tcb_resume()
             .expect("start process");
+        if self.dev_page.is_some()
+            && let Some(slot) = dev_page().black_box.get(index)
+        {
+            let mut head = [0u8; 8];
+            let n = name.len().min(8);
+            head[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let tcb = res::with(|r| r.paddr(b.tcb)).unwrap_or(0);
+            slot[0].store(u64::from_le_bytes(head), Ordering::Relaxed);
+            slot[1].store(pid, Ordering::Relaxed);
+            slot[2].store(tcb, Ordering::Release);
+        }
         self.next_pid += 1;
         // Names longer than 16 bytes are cut (on a character boundary) for `ps`.
         let mut cut = name.len().min(16);
@@ -2939,6 +2957,18 @@ impl Processes {
             self.rescue_servers(self.procs[index].as_ref().unwrap().sc);
         }
         let p = self.procs[index].take().expect("live process");
+        if self.dev_page.is_some() {
+            let d = dev_page();
+            if let Some(slot) = d.black_box.get(index) {
+                slot[2].store(0, Ordering::Release);
+            }
+            let k = d.ended_next.fetch_add(1, Ordering::Relaxed) as usize % d.ended.len();
+            let mut head = [0u8; 8];
+            head.copy_from_slice(&p.name[..8]);
+            d.ended[k][0].store(u64::from_le_bytes(head), Ordering::Relaxed);
+            d.ended[k][1].store(p.pid, Ordering::Relaxed);
+            d.ended[k][2].store(code as u64, Ordering::Release);
+        }
         self.svcmgr_orphans.retain(|&i| i != index);
         // ADR-51: its window first, while the device may still reach memory:
         // dmaguard may tidy up through it (NVMe: the I/O queues deleted).

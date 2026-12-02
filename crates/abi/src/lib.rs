@@ -190,7 +190,19 @@ pub struct DevPage {
     /// the virtio-net cards `devices` found on PCI bus 0, as `bdf + 1` (0: none),
     /// written before `DEVICES_READY`. `init` starts a `nic` for each.
     pub nics: [core::sync::atomic::AtomicU32; nic::MAX],
+    /// earlier, a black box for hangs: per process slot (`init`'s index), the first 8 bytes
+    /// of its name, its pid and the physical address of its TCB object (0: none). `init` logs
+    /// where this lies at boot; on a silent console `xtask` reads it, and the TCBs (the
+    /// kernel's saved registers and thread state), through QEMU's monitor.
+    pub black_box: [[core::sync::atomic::AtomicU64; 3]; BLACK_BOX_SLOTS],
+    /// The last processes that ended, oldest overwritten: name's first 8 bytes, pid, exit code
+    /// (`ended_next` counts them all).
+    pub ended: [[core::sync::atomic::AtomicU64; 3]; 16],
+    pub ended_next: core::sync::atomic::AtomicU64,
 }
+
+/// Processes the black box covers (`DevPage::black_box`).
+pub const BLACK_BOX_SLOTS: usize = 64;
 
 /// Where `devices` maps its `DevPage`.
 pub const DEV_PAGE: usize = 0x40_0004_0000;
