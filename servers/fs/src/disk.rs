@@ -87,17 +87,27 @@ impl Disk {
         {
             return Err(Error::BadRequest);
         }
+        let op = if write {
+            abi::blk::WRITE
+        } else {
+            abi::blk::READ
+        };
+        self.post(op, lba, len, pages)
+    }
+
+    /// queues a Flush: the writes completed before it are durable once it is done
+    /// (`blk` completes it at once on a disk without a volatile cache).
+    pub fn submit_flush(&mut self) -> Result<u16, Error> {
+        self.post(abi::blk::FLUSH, 0, 0, &[])
+    }
+
+    fn post(&mut self, op: u32, lba: u64, len: usize, pages: &[usize]) -> Result<u16, Error> {
         let i = (!self.in_flight).trailing_zeros() as usize;
         if i >= REQS {
             return Err(Error::Busy);
         }
         let p = page();
         let r = &p.reqs[i];
-        let op = if write {
-            abi::blk::WRITE
-        } else {
-            abi::blk::READ
-        };
         r.op.store(op, Relaxed);
         r.len.store(len as u32, Relaxed);
         r.lba.store(lba, Relaxed);

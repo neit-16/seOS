@@ -94,6 +94,9 @@ pub struct Nvme {
     in_flight: u32,
     pub blocks: u64,
     pub block_size: u32,
+    /// the controller has a volatile write cache (Identify VWC bit 0): a write is
+    /// durable only after a Flush.
+    pub vwc: bool,
     model: [u8; 40],
 }
 
@@ -150,6 +153,7 @@ impl Nvme {
         for i in 0..n.model.len() {
             n.model[i] = n.ctl_read8(n.identify + 24 + i);
         }
+        n.vwc = n.ctl_read8(n.identify + 525) & 1 != 0;
         // Identify namespace 1 (CNS 0): size and block size.
         cmd[1] = 1;
         cmd[10] = 0;
@@ -222,6 +226,7 @@ impl Nvme {
             in_flight: 0,
             blocks: 0,
             block_size: 0,
+            vwc: false,
             model: [b' '; 40],
         }
     }
@@ -288,6 +293,21 @@ impl Nvme {
         cmd[10] = lba as u32;
         cmd[11] = (lba >> 32) as u32;
         cmd[12] = (len / bs - 1) as u32;
+        self.in_flight |= 1 << id;
+        self.push(true, cmd);
+        Ok(id as u16)
+    }
+
+    /// queues a Flush (namespace 1): the writes completed before it are durable
+    /// when it completes. Returns the command id, as [`Nvme::submit`].
+    pub fn submit_flush(&mut self) -> Result<u16, Error> {
+        let id = (!self.in_flight).trailing_zeros() as usize;
+        if id >= QUEUE - 1 {
+            return Err(Error::Busy);
+        }
+        let mut cmd = [0u32; 16];
+        cmd[0] = (id as u32) << 16;
+        cmd[1] = 1;
         self.in_flight |= 1 << id;
         self.push(true, cmd);
         Ok(id as u16)

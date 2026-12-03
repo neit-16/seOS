@@ -434,6 +434,16 @@ fn main(_args: libos::Args) -> i64 {
                 services.iter().position(|s| s.name == down.name)
             });
         if let Some(i) = which.filter(|_| !daemons.iter().any(|d| d.pid == Some(pid))) {
+            // `init` starts some services again itself (`dmaguard`, a crashed
+            // driver); already running under a new pid, there is nothing to decide.
+            let name = &services[i].name;
+            if fresh
+                .iter()
+                .any(|f| &f.name == name && f.pid.is_some_and(|p| p != pid))
+            {
+                refresh(&mut services, &policy);
+                continue;
+            }
             match ended(&mut services[i], code) {
                 Some(wait) => due.push((libos::now() + wait, Due::Service(i))),
                 None => refresh(&mut services, &policy),

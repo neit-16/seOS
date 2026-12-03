@@ -138,6 +138,16 @@ impl Cache {
         result
     }
 
+    /// makes the writes completed so far durable (an NVMe Flush when the disk has a
+    /// volatile cache), so the journal's steps reach the medium in order.
+    fn barrier(&mut self) -> Result<(), nvme::Error> {
+        if self.disk.in_flight().count_ones() as usize >= nvme::QUEUE - 1 {
+            self.wait_all()?;
+        }
+        self.disk.submit_flush()?;
+        self.wait_all()
+    }
+
     /// Changes the number of cache slots (after writing everything back).
     pub fn set_slots(&mut self, slots: usize) {
         if self.flush().is_err() {
@@ -222,6 +232,10 @@ impl Cache {
             self.write_all(data.iter().map(|&(b, s)| (b, slot_at(s))).collect())?;
             self.journal_meta(&meta)?;
         }
+        // What `sync` and `fsync` promise: on the medium, not in the disk's cache.
+        if !data.is_empty() || !meta.is_empty() {
+            self.barrier()?;
+        }
         for &(_, s) in data.iter().chain(&meta) {
             self.dirty[s] = Dirty::Clean;
         }
@@ -253,6 +267,7 @@ impl Cache {
             if journal.start != 0 {
                 let empty = journal.emptied(journal.sequence);
                 dma(staging(0), BLOCK).copy_from_slice(&empty.1);
+                self.barrier()?;
                 self.write_all(alloc::vec![(empty.0, staging(0))])?;
             }
             return Ok(());
@@ -293,9 +308,13 @@ impl Cache {
             }
         }
         result?;
+        // Each step on the medium before the next (a disk's cache may reorder writes).
+        self.barrier()?;
         dma(staging(0), BLOCK).copy_from_slice(&plan.commit.1);
         self.write_all(alloc::vec![(plan.commit.0, staging(0))])?;
+        self.barrier()?;
         self.write_all(meta.iter().map(|&(b, s)| (b, slot_at(s))).collect())?;
+        self.barrier()?;
         dma(staging(0), BLOCK).copy_from_slice(&plan.empty.1);
         self.write_all(alloc::vec![(plan.empty.0, staging(0))])
     }

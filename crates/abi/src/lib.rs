@@ -635,6 +635,8 @@ pub mod blk {
     pub const NOTIFY_DONE: u64 = 256;
     pub const READ: u32 = 0;
     pub const WRITE: u32 = 1;
+    /// no data (`len` 0): the writes done before it are durable once it is done.
+    pub const FLUSH: u32 = 2;
 }
 
 /// One request of a `BlkPage`: `len` bytes between disk block `lba` and the region's pages

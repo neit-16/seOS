@@ -97,11 +97,19 @@ impl Blk {
             for (k, at) in pages[..n].iter_mut().enumerate() {
                 *at = r.pages[k].load(Relaxed) as usize * nvme::PAGE;
             }
+            let op = r.op.load(Relaxed);
             // fs's pages are not trusted past the region: the controller would DMA anywhere.
-            let result = if pages[..n].iter().any(|&at| at + nvme::PAGE > self.dma_len) {
+            let result = if op == abi::blk::FLUSH {
+                if !self.disk.vwc {
+                    // No volatile cache: what completed is already durable.
+                    self.finish(i, Ok(()));
+                    continue;
+                }
+                self.disk.submit_flush()
+            } else if pages[..n].iter().any(|&at| at + nvme::PAGE > self.dma_len) {
                 Err(nvme::Error::BadRequest)
             } else {
-                let write = r.op.load(Relaxed) == abi::blk::WRITE;
+                let write = op == abi::blk::WRITE;
                 self.disk
                     .submit(write, r.lba.load(Relaxed), len, &pages[..n])
             };
@@ -228,10 +236,11 @@ fn main(_args: libos::Args) -> i64 {
     let generation = p.generation.fetch_add(1, Release) + 1;
     if generation == 1 {
         println!(
-            "blk: NVMe {} ({} MiB, {} B blocks)",
+            "blk: NVMe {} ({} MiB, {} B blocks{})",
             blk.disk.model(),
             (blk.disk.blocks * blk.disk.block_size as u64) >> 20,
-            blk.disk.block_size
+            blk.disk.block_size,
+            if blk.disk.vwc { ", volatile cache" } else { "" }
         );
     } else {
         println!("blk: started again; sending the requests in progress again");
