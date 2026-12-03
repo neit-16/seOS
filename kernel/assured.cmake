@@ -28,6 +28,11 @@ unset(KernelArmGicV3CombinedEOI CACHE)
 unset(KernelArmASID8Bit CACHE)
 unset(KernelArmSMCConduitHVC CACHE)
 
+# With hypervisor support the platform keeps RAM's first 512 MiB for a guest VM
+# (src/plat/qemu-arm-virt/overlay-reserve-vm-memory.dts): 512 + seOS's usual 256 MiB.
+# Must match ASSURED_MIB in xtask.
+set(QEMU_MEMORY 768 CACHE STRING "" FORCE)
+
 # --- Kept from config.cmake, differing from the verified configuration (ADR-53) ---
 # KernelPlatform qemu-arm-virt: no verified configuration exists for it.
 # KernelRootCNodeSizeBits 15 (default 12): init's slots for every frame a program maps.

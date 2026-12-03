@@ -293,6 +293,13 @@ fn main() {
     }
     let release = flag("--release");
     HEADLESS.store(flag("--headless"), Ordering::Relaxed);
+    if flag("--assured") {
+        ASSURED.store(true, Ordering::Relaxed);
+        TCG.store(true, Ordering::Relaxed);
+        // With hypervisor support seL4's qemu-arm-virt keeps the first 512 MiB for a guest VM
+        // (overlay-reserve-vm-memory.dts): seOS's usual 256 MiB come after it.
+        QEMU_MIB.store(ASSURED_MIB, Ordering::Relaxed);
+    }
     let platform = match args.iter().skip_while(|a| *a != "--platform").nth(1) {
         Some(p) if p == "vbox" => Ok(Platform::Vbox),
         Some(p) if p == "qemu-efi" => Ok(Platform::QemuEfi),
@@ -573,6 +580,9 @@ fn setup() -> Result {
 }
 
 fn kernel_install() -> PathBuf {
+    if assured() {
+        return assured_dir().join("kernel/install");
+    }
     root().join("target/kernel/install")
 }
 
@@ -628,6 +638,7 @@ fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Resul
     let path = build_path()?;
     let mut inputs = vec![
         root.join("kernel/config.cmake"),
+        root.join("kernel/assured.cmake"),
         root.join("kernel/CMakeLists.txt"),
         root.join("kernel/vbox-arm.dts"),
         qemu_dtb(),
@@ -646,7 +657,7 @@ fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Resul
         sh(Command::new("cmake")
             .env("PATH", &path)
             .args(["-G", "Ninja", "-C"])
-            .arg(root.join("kernel/config.cmake"))
+            .arg(kernel_config())
             .arg("-S")
             .arg(src)
             .arg("-B")
@@ -672,12 +683,11 @@ fn cmake_ninja(src: &Path, build: &Path, defs: &[String], target: &str) -> Resul
 
 /// Builds and installs the standalone kernel: libsel4 and its config for the Rust crates.
 fn build_libsel4() -> Result {
-    let src = fetch(&SEL4)?;
-    patch_kernel(&src)?;
+    let src = kernel_src()?;
     let prefix = format!("-DCMAKE_INSTALL_PREFIX={}", kernel_install().display());
     cmake_ninja(
         &src,
-        &root().join("target/kernel/build"),
+        &kernel_install().with_file_name("build"),
         &[prefix],
         "install",
     )
@@ -690,6 +700,9 @@ fn mtime(path: &Path) -> Option<std::time::SystemTime> {
 fn cargo() -> Command {
     let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(root());
+    if assured() {
+        cmd.env("CARGO_TARGET_DIR", cargo_target());
+    }
     cmd
 }
 
@@ -801,8 +814,7 @@ fn cargo_app(subcommand: &str) -> Command {
 
 /// A program `init` embeds: the sample programs (`demo`) and the system servers.
 fn app_elf(name: &str) -> PathBuf {
-    root()
-        .join("target")
+    cargo_target()
         .join(APP_TARGET)
         .join("release")
         .join(format!("{name}.elf"))
@@ -828,11 +840,7 @@ fn build_init(release: bool, selftest: bool) -> Result<PathBuf> {
     }
     sh(&mut cmd)?;
     let profile = if release { "release" } else { "debug" };
-    Ok(root()
-        .join("target")
-        .join(TARGET)
-        .join(profile)
-        .join("init.elf"))
+    Ok(cargo_target().join(TARGET).join(profile).join("init.elf"))
 }
 
 /// Builds kernel, init and the elfloader image that carries both (ADR-15); returns the image.
@@ -846,9 +854,12 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
     let root = root();
     patch_tools(&fetch(&SEL4_TOOLS)?)?;
     fetch(&UTIL_LIBS)?;
-    let dir = root
-        .join("target")
-        .join(format!("{}{}", platform.name(), mem_suffix()));
+    let dir = root.join("target").join(format!(
+        "{}{}{}",
+        platform.name(),
+        mem_suffix(),
+        if assured() { "-assured" } else { "" }
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // A fixed path, so a different init needs no reconfigure. Not fs::copy: on macOS it keeps the
     // source's mtime, and ninja would then miss a switch back to an older init.
@@ -856,7 +867,10 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
     fs::read(init)
         .and_then(|elf| fs::write(&rootserver, elf))
         .map_err(|e| format!("{}: {e}", init.display()))?;
-    let mut defs = vec![format!("-DROOTSERVER={}", rootserver.display())];
+    let mut defs = vec![
+        format!("-DROOTSERVER={}", rootserver.display()),
+        format!("-DSEL4_DIR={}", kernel_src()?.display()),
+    ];
     if platform != Platform::Vbox {
         if !qemu_disk().exists() {
             disk_image(&qemu_disk(), None)?;
@@ -875,6 +889,80 @@ fn boot_image(platform: Platform, init: &Path) -> Result<PathBuf> {
     let build = dir.join("boot");
     cmake_ninja(&root.join("kernel"), &build, &defs, "elfloader")?;
     Ok(build.join("elfloader/elfloader"))
+}
+
+/// `--assured` (ADR-53): seL4 17.0.0 without its patches, configured as the verified
+/// MCS configuration (`kernel/assured.cmake`), at EL2 on QEMU TCG; built apart (`assured_dir`).
+/// Must match `QEMU_MEMORY` in kernel/assured.cmake.
+const ASSURED_MIB: usize = 768;
+static ASSURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn assured() -> bool {
+    ASSURED.load(Ordering::Relaxed)
+}
+
+/// Where the assured build keeps everything it builds (`target/assured/`): its own kernel source,
+/// kernel, libsel4, cargo target and boot image, so it never rebuilds the usual ones.
+fn assured_dir() -> PathBuf {
+    root().join("target/assured")
+}
+
+/// The kernel source: the pinned checkout with kernel/patches applied, or (assured) the same
+/// commit exported without them.
+fn kernel_src() -> Result<PathBuf> {
+    let src = fetch(&SEL4)?;
+    if !assured() {
+        patch_kernel(&src)?;
+        return Ok(src);
+    }
+    let clean = assured_dir().join("seL4");
+    if !clean.join("CMakeLists.txt").exists() {
+        fs::create_dir_all(&clean).map_err(|e| e.to_string())?;
+        // HEAD is the pinned commit; the patches are working-tree changes, left out.
+        let tar = git(&src)
+            .args(["archive", "--format=tar", "HEAD"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !tar.status.success() {
+            return Err("git archive of kernel/seL4 failed".into());
+        }
+        let mut untar = Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(&clean)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        use std::io::Write;
+        untar
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&tar.stdout)
+            .map_err(|e| e.to_string())?;
+        if !untar.wait().map_err(|e| e.to_string())?.success() {
+            return Err("tar -x of the clean kernel failed".into());
+        }
+    }
+    Ok(clean)
+}
+
+/// The kernel configuration `cmake -C` loads.
+fn kernel_config() -> PathBuf {
+    root().join(if assured() {
+        "kernel/assured.cmake"
+    } else {
+        "kernel/config.cmake"
+    })
+}
+
+/// cargo's target folder.
+fn cargo_target() -> PathBuf {
+    if assured() {
+        assured_dir().join("cargo")
+    } else {
+        root().join("target")
+    }
 }
 
 /// `timers --tcg`: QEMU emulates the CPU, without the host's hypervisor.
@@ -927,7 +1015,9 @@ fn run_disk() -> PathBuf {
 /// the accelerator (Hypervisor.framework guests get the low ECAM at 0x3f000000, TCG the high one).
 fn qemu_machine(disk: &Path, machine: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
-    cmd.args(["-machine", &format!("virt,gic-version=3{machine}")])
+    // Assured (ADR-53): the kernel at EL2, as every verified aarch64 configuration.
+    let el2 = if assured() { ",virtualization=on" } else { "" };
+    cmd.args(["-machine", &format!("virt,gic-version=3{el2}{machine}")])
         .args(["-m", &format!("{}M", QEMU_MIB.load(Ordering::Relaxed))])
         // the screen, as on VirtualBox (QemuRamFB). No window unless `window` adds
         // one; tests read the screen with `screendump`.
@@ -1119,7 +1209,8 @@ fn monitor(command: &'static str) -> Step<'static> {
 }
 
 fn qemu_dtb() -> PathBuf {
-    root().join(format!("target/qemu{}/qemu.dtb", mem_suffix()))
+    let assured = if assured() { "-assured" } else { "" };
+    root().join(format!("target/qemu{}{assured}/qemu.dtb", mem_suffix()))
 }
 
 /// Dumps the device tree of the machine `qemu()` runs; rewritten only when it changed, since a
@@ -3965,7 +4056,9 @@ fn drive(
     });
     // Read at every check: a step may lengthen the session (`chaos` once it is logged in).
     let started = Instant::now();
-    let deadline = || started + Duration::from_secs(SESSION_SECS.load(Ordering::Relaxed));
+    // Under TCG the whole session runs several times slower (`tcg_factor`).
+    let deadline =
+        || started + Duration::from_secs(SESSION_SECS.load(Ordering::Relaxed) * tcg_factor());
     let (mut out, mut cursor) = (String::new(), 0);
     // Bytes of a UTF-8 character cut between two reads, kept for the next one.
     let mut partial: Vec<u8> = Vec::new();
@@ -4114,6 +4207,7 @@ fn drive(
                     cursor = out.len();
                 }
                 let us = worst.as_micros() as u64;
+                let limit = &(limit * tcg_factor());
                 out.push_str(&format!(
                     "\n[xtask] METRIC key_echo_us={us} (limit {limit})\n"
                 ));
@@ -4143,9 +4237,10 @@ fn drive(
                         }
                     }
                 };
-                if max > *limit {
+                if max > limit * tcg_factor() {
                     result = Err(format!(
-                        "ping's slowest reply took {max} µs (limit {limit})"
+                        "ping's slowest reply took {max} µs (limit {})",
+                        limit * tcg_factor()
                     ));
                     break 'steps;
                 }
@@ -4168,7 +4263,7 @@ fn drive(
                     if left.is_zero() {
                         result = Err(format!(
                             "timed out waiting for {want:?} (the session's {} s limit)",
-                            SESSION_SECS.load(Ordering::Relaxed)
+                            SESSION_SECS.load(Ordering::Relaxed) * tcg_factor()
                         ));
                         break 'steps;
                     }
@@ -6053,6 +6148,12 @@ fn json_get(json: &str, key: &str) -> Option<u64> {
         .trim()
         .parse()
         .ok()
+}
+
+/// timing limits of the test steps (a key's echo, ping) are times this under TCG
+/// (`--assured`, `--tcg`): the CPU is emulated, several times slower; what they check still runs.
+fn tcg_factor() -> u64 {
+    if accel().is_none() { 10 } else { 1 }
 }
 
 fn bench(runs: usize, save: bool) -> Result {

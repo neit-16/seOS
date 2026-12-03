@@ -5,7 +5,11 @@
 cmake_minimum_required(VERSION 3.16.0)
 
 set(tools ${CMAKE_CURRENT_LIST_DIR}/seL4_tools)
-list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/seL4 ${tools}/cmake-tool/helpers
+# xtask passes the kernel source: kernel/seL4 (patched), or the assured build's clean copy.
+if(NOT SEL4_DIR)
+    set(SEL4_DIR ${CMAKE_CURRENT_LIST_DIR}/seL4)
+endif()
+list(APPEND CMAKE_MODULE_PATH ${SEL4_DIR} ${tools}/cmake-tool/helpers
      ${tools}/elfloader-tool)
 find_package(seL4 REQUIRED)
 sel4_configure_platform_settings() # picks the cross toolchain, so it must come before project()
