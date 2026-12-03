@@ -7,6 +7,8 @@
 - `cargo xtask chaos <hours>`: a soak with a random service, driver or Wasm module killed every 5 minutes (`bench soak <s> <seed> chaos`). Test builds let root `kill` any service. `svcmgr` adopts daemons a dead `svcmgr` started but had not saved. `libos::net::TcpStream::connect_retry`.
 - `dmaguard`'s `BATCH`: a USB interrupt costs two requests (was about six); a key on VirtualBox reaches a reader in 214–568 µs (was 291–842). `dmatest blk` and `dmatest usb`.
 - Fixed: a `dmaguard` crash deadlocked `init` (a `DROP` to the new guard); on the desktop, the drivers could not start again after one (`ui` ended first).
+- Fixed, found by `chaos 8`: `devices`' timer thread could wake a whole wait late after overrunning its MCS budget (the budget now scales with the wait; a PL031 alarm backs it up on QEMU); a restarted `devices` lost every alarm; a restarted `net` reused ports QEMU's NAT still held; `fs` acted on a "client ended" only at its next request, so a pipe's reader saw its end up to 60 s late. `chaos 8` passes: 96 crashes, 0 errors.
+- Diagnosis for long runs: the console live with times (`<log>-live.log`), a silent guest captured from outside (QEMU's `sample`, PC samples, `init`'s black box of TCBs), `cargo xtask timers` and `chaos-one`, `--pcap`.
 
 ## `dmaguard`, DMA confined without an IOMMU
 
