@@ -896,7 +896,7 @@ impl Processes {
         .map_err(kernel)?;
         let alarm = slot_in(dev_cnode, S, abi::CAP_UI_ALARM);
         let _ = alarm.delete();
-        signal(alarm, ui_ntfn, abi::NOTIFY_TIMER)?;
+        send_only(alarm, ui_ntfn, abi::NOTIFY_TIMER)?;
         Ok(())
     }
 
@@ -985,15 +985,15 @@ impl Processes {
                         .copy(&abs(page), CapRights::all())
                         .map_err(kernel)?;
                     vspace::map(r, owner, p.vspace, copy, abi::DEV_PAGE, Rights::RW)?;
-                    signal(p.slot(abi::CAP_INIT_ALARM), init_ntfn, abi::NOTIFY_TIMER)?;
+                    send_only(p.slot(abi::CAP_INIT_ALARM), init_ntfn, abi::NOTIFY_TIMER)?;
                 }
                 let send = send_cap(r, ntfn, abi::NOTIFY_INIT_TIMER)?;
                 signal = Some(send);
                 if let Some(net_ntfn) = net_ntfn {
-                    signal(p.slot(abi::CAP_NET_ALARM), net_ntfn, abi::NOTIFY_TIMER)?;
+                    send_only(p.slot(abi::CAP_NET_ALARM), net_ntfn, abi::NOTIFY_TIMER)?;
                 }
                 if let Some(fs_ntfn) = fs_ntfn {
-                    signal(p.slot(abi::CAP_ALARM), fs_ntfn, abi::NOTIFY_TIMER)?;
+                    send_only(p.slot(abi::CAP_ALARM), fs_ntfn, abi::NOTIFY_TIMER)?;
                 }
                 // ADR-47: its timer thread, in its address space and CSpace, started
                 // by devices (its code is there). Its context's period is set at each wake-up
@@ -1140,7 +1140,7 @@ impl Processes {
                 }
                 let alarm = slot_in(devices_cnode, S, abi::CAP_ALARM);
                 let _ = alarm.delete();
-                signal(alarm, ntfn, abi::NOTIFY_TIMER)
+                send_only(alarm, ntfn, abi::NOTIFY_TIMER)
             },
         )?;
         self.procs[fs].as_mut().unwrap().ui_frames = frames;
@@ -1252,7 +1252,7 @@ impl Processes {
                 signal = Some(send);
                 let alarm = slot_in(devices_cnode, S, abi::CAP_NET_ALARM);
                 let _ = alarm.delete();
-                signal(alarm, ntfn, abi::NOTIFY_TIMER)
+                send_only(alarm, ntfn, abi::NOTIFY_TIMER)
             },
         )?;
         self.procs[net].as_mut().unwrap().ui_frames = frames;
@@ -1413,7 +1413,7 @@ impl Processes {
             let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
             let s = slot_in(cnode, S, abi::blk::CAP_PEER);
             let _ = s.delete();
-            signal(s, ntfn, bit)?;
+            send_only(s, ntfn, bit)?;
         }
         Ok(())
     }
@@ -1482,7 +1482,7 @@ impl Processes {
                 vspace::map(r, owner, p.vspace, copy, abi::dmaguard::TABLE_AT, Rights::R)?;
                 map_copies(r, owner, p.vspace, &[reports], abi::dmaguard::REPORTS_AT)?;
                 let send = r.alloc_copy(owner)?;
-                signal(abs(send), init_ntfn, abi::dmaguard::NOTIFY_REPORT)?;
+                send_only(abs(send), init_ntfn, abi::dmaguard::NOTIFY_REPORT)?;
                 p.copy(abi::dmaguard::CAP_REPORT, send)
             },
         )?;
@@ -1808,7 +1808,7 @@ impl Processes {
         for (cnode, slot, ntfn, bit) in pairs {
             let s = slot_in(cnode, S, slot);
             let _ = s.delete();
-            signal(s, ntfn, bit)?;
+            send_only(s, ntfn, bit)?;
         }
         Ok(())
     }
@@ -1883,7 +1883,7 @@ impl Processes {
                         w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
                     }
                     let send = r.alloc_copy(owner)?;
-                    signal(abs(send), ntfn, abi::NOTIFY_IRQ)?;
+                    send_only(abs(send), ntfn, abi::NOTIFY_IRQ)?;
                     cap::<sel4::cap_type::IrqHandler>(irq)
                         .irq_handler_set_notification(cap(send))
                         .map_err(kernel)?;
@@ -1931,7 +1931,7 @@ impl Processes {
             let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
             let s = slot_in(cnode, S, slot);
             let _ = s.delete();
-            signal(s, ntfn, bit)?;
+            send_only(s, ntfn, bit)?;
         }
         Ok(())
     }
@@ -3906,11 +3906,11 @@ impl Processes {
         let ack_cap = |(cnode, irq_cap): (Slot, usize), k: usize| -> Result<(), SpawnError> {
             let slot = slot_in(cnode, S, irq_cap);
             let _ = slot.delete();
-            signal(slot, init_ntfn, abi::NOTIFY_PCI_ACK0 << (8 * line + k))
+            send_only(slot, init_ntfn, abi::NOTIFY_PCI_ACK0 << (8 * line + k))
         };
         let (send, new_to_init) = res::with(|r| -> Result<(Slot, Option<Slot>), SpawnError> {
             let send = r.alloc_copy(owner)?;
-            signal(abs(send), ntfn, my_badge)?;
+            send_only(abs(send), ntfn, my_badge)?;
             if !shared {
                 cap::<sel4::cap_type::IrqHandler>(irq)
                     .irq_handler_set_notification(cap(send))
@@ -4749,7 +4749,7 @@ fn bind_irq_as(
     bit: u64,
 ) -> Result<(), SpawnError> {
     let irq_ntfn = r.alloc_copy(owner)?;
-    signal(abs(irq_ntfn), ntfn, bit)?;
+    send_only(abs(irq_ntfn), ntfn, bit)?;
     cap::<sel4::cap_type::IrqHandler>(irq)
         .irq_handler_set_notification(cap(irq_ntfn))
         .map_err(kernel)?;
@@ -4757,7 +4757,7 @@ fn bind_irq_as(
 }
 
 /// A send-only copy of notification `ntfn` at `dst`, badged `NOTIFY_BADGE | bits`.
-fn signal(dst: sel4::AbsoluteCPtr, ntfn: Slot, bits: u64) -> Result<(), SpawnError> {
+fn send_only(dst: sel4::AbsoluteCPtr, ntfn: Slot, bits: u64) -> Result<(), SpawnError> {
     dst.mint(
         &abs(ntfn),
         CapRights::write_only(),
@@ -4769,7 +4769,7 @@ fn signal(dst: sel4::AbsoluteCPtr, ntfn: Slot, bits: u64) -> Result<(), SpawnErr
 /// The same in a new slot of init's own.
 fn send_cap(r: &mut Allocator<Sel4>, ntfn: Slot, bits: u64) -> Result<Slot, SpawnError> {
     let send = r.alloc_copy(ROOT)?;
-    signal(abs(send), ntfn, bits)?;
+    send_only(abs(send), ntfn, bits)?;
     Ok(send)
 }
 
