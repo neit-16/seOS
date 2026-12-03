@@ -2542,6 +2542,8 @@ impl Processes {
         if let Some(signal) = self.fs_signal {
             // SAFETY: mapped in start_fs; init and fs only touch it atomically.
             let page = unsafe { &*(INIT_FS_PAGE as *const abi::FsPage) };
+            let us = crate::counter() as u128 * 1_000_000 / crate::counter_hz() as u128;
+            page.ended_at_us.store(us as u64, Ordering::Relaxed);
             page.ended[index / 64].fetch_or(bit, Ordering::Release);
             cap::<sel4::cap_type::Notification>(signal).signal();
         }

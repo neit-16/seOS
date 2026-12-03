@@ -1404,6 +1404,13 @@ fn soak(seconds: u64, seed: u64, chaos: Option<Chaos>) -> i64 {
         );
     }
     println!("soak: {}", timer_late());
+    // how long fs took to act on init's "client ended" (a stashed signal made it 60 s).
+    if let Ok(v) = libos::Handle::from_slot(abi::CAP_FS).control(abi::fs::NOTIFY_DELAY, 0) {
+        println!(
+            "soak: fs acted on init's \"client ended\" at most {} ms after it",
+            v & 0xffff_ffff
+        );
+    }
     // Chaos restarts services on purpose; without it, any restart is a failure.
     if errors == 0 && (chaos || restarted == 0) {
         println!("SOAK: PASS");
@@ -1515,7 +1522,17 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
         "soak: stuck: {prog} (pid {pid}): nothing on its pipe for 60 s; {}",
         timer_late()
     );
-    // What fs and init know, before anything is nudged.
+    // What init and fs know, before anything is nudged (init first: asking fs lets it act on
+    // what it held back).
+    let mut list = [abi::ProcInfo::default(); 64];
+    let n = libos::sys::ps(&mut list).unwrap_or(0);
+    match list[..n].iter().find(|p| p.pid == pid) {
+        Some(p) => eprintln!(
+            "soak: stuck: pid {pid}: state {}, client {}",
+            p.state, p.index
+        ),
+        None => eprintln!("soak: stuck: pid {pid}: not running (ended)"),
+    }
     let fs = libos::Handle::from_slot(abi::CAP_FS);
     match fs.call(ipc::Op::Control, abi::fs::PIPE_STATE, 0, r.handle()) {
         Ok(v) => eprintln!(
@@ -1530,14 +1547,13 @@ fn stuck_check(prog: &str, pid: u64, r: &libos::fs::File) {
         ),
         Err(e) => eprintln!("soak: stuck: its pipe: {e:?}"),
     }
-    let mut list = [abi::ProcInfo::default(); 64];
-    let n = libos::sys::ps(&mut list).unwrap_or(0);
-    match list[..n].iter().find(|p| p.pid == pid) {
-        Some(p) => eprintln!(
-            "soak: stuck: pid {pid}: state {}, client {}",
-            p.state, p.index
+    match fs.control(abi::fs::NOTIFY_DELAY, 0) {
+        Ok(v) => eprintln!(
+            "soak: stuck: fs acted on init's last \"client ended\" {} ms after it (at most {} ms)",
+            v >> 32,
+            v & 0xffff_ffff
         ),
-        None => eprintln!("soak: stuck: pid {pid}: not running (ended)"),
+        Err(e) => eprintln!("soak: stuck: fs notify delay: {e:?}"),
     }
     let nudges: [(&str, &dyn Fn()); 3] = [
         ("fs", &|| {

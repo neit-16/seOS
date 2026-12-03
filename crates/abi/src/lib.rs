@@ -478,6 +478,9 @@ pub mod fs {
     /// (32-39), the caller's on this end (40-47), open handles on it (48-55), and the client
     /// number of a write end's holder, mod 256 (56-63; 255: none).
     pub const PIPE_STATE: u64 = 97;
+    /// Diagnosis: how long `fs` took to act on `init`'s last `NOTIFY_CLIENTS`
+    /// (ms, high 32 bits) and at most (ms, low 32), measured from `FsPage::ended_at_us`.
+    pub const NOTIFY_DELAY: u64 = 96;
     /// A pipe (`PIPE_SIZE` bytes of buffer): its read and write handles, two u64 at session
     /// offset 0.
     pub const PIPE: u64 = 10;
@@ -563,6 +566,9 @@ pub struct FsPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
     /// Set by `init` (then a `NOTIFY_CLIENTS` signal): send `/sbin/net` again (`NET_IMAGE`).
     pub want_net: core::sync::atomic::AtomicU32,
+    /// earlier diagnosis: when `init` last set a bit in `ended` (µs since boot); `fs`
+    /// measures how long it took to act on it (`fs::NOTIFY_DELAY`).
+    pub ended_at_us: core::sync::atomic::AtomicU64,
 }
 
 /// Page shared by `init` and `net`: clients that ended (their sockets close).

@@ -196,6 +196,8 @@ struct Fs {
     /// (uptime, wall clock) in seconds when last read from `devices`.
     wall: Cell<(u64, u64)>,
     alarm_set: bool,
+    /// How long acting on `init`'s last `NOTIFY_CLIENTS` took, and at most (µs; `NOTIFY_DELAY`).
+    notify_delay: (u64, u64),
     /// Started with `--selftest` (test builds): `CRASH` is accepted.
     selftest: bool,
 }
@@ -790,6 +792,10 @@ impl Fs {
                 }
                 Ok(ready)
             }
+            api::NOTIFY_DELAY => {
+                let ms = |us: u64| (us / 1000).min(u32::MAX as u64);
+                Ok(ms(self.notify_delay.0) << 32 | ms(self.notify_delay.1))
+            }
             api::PIPE_STATE => {
                 let i = self.handle(client, req.len)?;
                 let p = self.opened(i).pipe.ok_or(Status::BadRequest)?;
@@ -1121,8 +1127,15 @@ impl Fs {
     /// After every request and signal: write back within a second of the first change, and
     /// handle signals that arrived while waiting for the disk.
     fn after(&mut self) {
+        // handling them waits for the disk too (`drain_log`, `close_ended`, `sync`),
+        // which stashes newer signals; left there, a "client ended" waited for the next request.
+        while self.after_once() {}
+    }
+
+    /// One pass of `after`; whether signals (the timer's too) were stashed meanwhile.
+    fn after_once(&mut self) -> bool {
         let Some(d) = self.disk.as_mut() else {
-            return;
+            return false;
         };
         let cache = d.blocks_mut();
         let timer = core::mem::take(&mut cache.timer_pending);
@@ -1148,6 +1161,9 @@ impl Fs {
             let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
             self.alarm_set = devices.control(abi::devices::ALARM, 1_000_000).is_ok();
         }
+        self.disk
+            .as_mut()
+            .is_some_and(|d| d.blocks_mut().other_signals != 0 || d.blocks_mut().timer_pending)
     }
 
     /// `init`'s new log records to the end of `/var/log/system.log`, as one write. At
@@ -1215,6 +1231,11 @@ impl Fs {
         let mut ended = [0u64; 4];
         for (e, w) in ended.iter_mut().zip(&page().ended) {
             *e = w.swap(0, Ordering::AcqRel);
+        }
+        if ended.iter().any(|&e| e != 0) {
+            let at = page().ended_at_us.load(Ordering::Relaxed);
+            let d = (libos::now().as_micros() as u64).saturating_sub(at);
+            self.notify_delay = (d, self.notify_delay.1.max(d));
         }
         let gone = |client: u64| ended[(client / 64) as usize % 4] & (1 << (client % 64)) != 0;
         for i in 0..self.opens.len() {
@@ -1567,6 +1588,7 @@ fn main(args: libos::Args) -> i64 {
         users: Users::default(),
         wall: Cell::new((libos::now().as_secs(), libos::wall_clock().unwrap_or(0))),
         alarm_set: false,
+        notify_delay: (0, 0),
         selftest: args.iter().any(|a| a == "--selftest"),
     };
     // /etc/fs: `cache_kib=<n>` sets the block cache size (at most what the DMA region holds).
