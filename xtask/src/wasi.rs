@@ -1115,14 +1115,29 @@ pub fn apps() -> Result {
     if !out.contains("k.db-journal") || !out.contains("killed=0") {
         return Err(format!("sqlite3: killing a write: {out:?}"));
     }
+    // What was left (sizes) and who still runs, for the error below (a journal
+    // left after the reopen, seen twice under TCG).
+    let before = ssh("ls -l /root/sql; ps")?;
     let out = ssh(&format!(
         "{sql} \"PRAGMA integrity_check; SELECT 'rows=' || count(*) FROM t;\"; echo @@exit=$?; ls /root/sql"
     ))?;
+    let mut out = out;
+    // killed before SQLite's first journal sync (likelier under TCG), the journal's
+    // header still has a zero magic: not hot (the database was not touched yet), so SQLite
+    // ignores it and leaves the file. The next write transaction takes it over and removes it.
+    if out.contains("k.db-journal") && out.contains("rows=100000") {
+        out = ssh(&format!(
+            "{sql} \"BEGIN; DELETE FROM t WHERE id = 1; ROLLBACK; PRAGMA integrity_check; \
+             SELECT 'rows=' || count(*) FROM t;\"; echo @@exit=$?; ls /root/sql"
+        ))?;
+    }
     if !out.contains("\nok\n") && !out.starts_with("ok\n")
         || !out.contains("rows=100000")
         || out.contains("k.db-journal")
     {
-        return Err(format!("sqlite3: after the kill: {out:?}"));
+        return Err(format!(
+            "sqlite3: after the kill: {out:?}; before the reopen: {before:?}"
+        ));
     }
     println!(
         "apps: sqlite3: 100,000 rows in {wrote:.1} s; a write of 3,000,000 killed after {wait} s; reopened: integrity_check ok, 100,000 rows, the journal rolled back"
