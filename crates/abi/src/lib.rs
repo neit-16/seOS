@@ -179,7 +179,7 @@ pub const NOTIFY_ATTACK: u64 = 512;
 /// holds their devices, DMA regions and `dmaguard` windows, for `init`.
 pub mod sysinit {
     /// Its CNode: a root task's shape (a slot's CPtr is its index, resolved to 64 bits).
-    pub const CNODE_BITS: usize = 15;
+    pub const CNODE_BITS: usize = 13;
     /// Its own CNode, VSpace and TCB.
     pub const CAP_CNODE: usize = 64;
     pub const CAP_VSPACE: usize = 65;

@@ -222,7 +222,9 @@ const BUDGETS: &[(&str, u64)] = &[
     ("bin_bytes", 8 << 20),
     // the headless build idle with sshd and a shell: 12 MB (stretch 8);
     // sshd listening within 1 s of the machine starting (init's self-tests left out).
-    ("ram_headless_bytes", 12 << 20),
+    // ADR-54: 13 MiB, was 12; the
+    // eleventh process takes about 0.8 MB (its CNode, image, stack, heap).
+    ("ram_headless_bytes", 13 << 20),
     ("sshd_ready_us", 1_000_000),
     // no limit on lines (0: measured and reported only); 32 dependencies.
     ("rust_loc", 0),
