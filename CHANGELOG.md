@@ -1,5 +1,13 @@
 # Changelog
 
+## the assured kernel, `sysinit`, the TCB
+
+- **seOS runs on an unpatched seL4** (ADR-53): `cargo xtask <build|test> --assured` builds seL4 17.0.0 without seOS's patches, in the verified MCS configuration's options (EL2), and runs it on QEMU TCG. Every QEMU test passes on it except the UEFI boot.
+- **`sysinit`** (ADR-54), an 11th system process: it starts every server and driver and holds their device registers, interrupt lines, DMA memory and `dmaguard`'s windows; drivers call it for `MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`, `FRAMEBUFFER` (`CAP_SYSINIT`). `init` keeps creating processes, the sessions and its own pages with each server. `root_task_loc` 5,221 → 3,923, a budget gate at 4,000. `crates/caps`: the allocator glue and mapping helpers both share.
+- **`docs/security/tcb.md`:** what is proven (not the kernel on these VMs; five Kani properties), what is trusted, what is only tested.
+- The ext3 journal sends an NVMe Flush between its steps and at the end of a `sync` when the disk has a volatile write cache (`blk`'s `FLUSH` request). Writes are slower on QEMU (345 MB/s, was 452).
+- `svcmgr` no longer logs a restart `init` already did. The headless RAM budget is 13 MiB (`sysinit`).
+
 ## a journal, crashes on purpose, `chaos`
 
 - The system partition is ext3 (ADR-52): `fs` writes metadata through a JBD2 journal (ordered data: file contents first), one transaction per flush, and `mount` replays a committed one. `e2fsck` and Linux replay what seOS writes and the other way round. An ext2 partition still mounts, without crash safety. `fs` prints `fs: / is ext3`.

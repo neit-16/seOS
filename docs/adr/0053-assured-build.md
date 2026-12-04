@@ -35,11 +35,21 @@ Unchanged: EL1, patches 1, 2, 3 and 6. The gap to the verified configuration: th
 
 ## What the assured build showed
 
-**Results:** filled in from the log.
+`cargo xtask test --headless --assured`:
 
-- seOS needs **no kernel change** to run: an unpatched seL4 17.0.0 at EL2 boots it, and its self-tests pass.
-- **One test depended on a patch:** the address-space limit (`proctest::asid_limit`) expected patch 3's 255 ASIDs; the unpatched kernel gives one pool of 512. The test now accepts either.
+| Session | Result |
+|---|---|
+| Boot, self-tests and the demo session (SSH, SFTP, wasi-testsuite on both engines, AOT, WASI 0.2 components, packet filters, module crashes, driver crashes and restarts, `dmatest`, mDNS) | PASS |
+| Disk check on the host, power button, power cut, power cut during writes, panic | PASS |
+| UEFI boot (EDK2 firmware) | **FAIL, not investigated:** `devices` faults on its GPIO page at its first start, under EDK2 + EL2 + TCG only; the usual build's UEFI test passes |
+
+- seOS needs **no kernel change** to run: an unpatched seL4 17.0.0 at EL2 boots it.
+- **What had to change in seOS's tests, not its code:**
+  - the address-space limit test (`proctest::asid_limit`) expected patch 3's 255 ASIDs; the unpatched kernel gives one pool of 512: it accepts either;
+  - the self-tests' time-slice bound went from 15 to 20 ms (TCG measured 15.05; a missing `CNTFRQ` scaling gives about 26);
+  - the SQLite kill test met a journal SQLite leaves when killed before its first journal sync (not hot: zero magic); the test now lets the next write take it over (`wasi.rs`).
 - **PSCI** reaches QEMU through SMC at EL2, as QEMU's `virt` with `virtualization=on` advertises: patch 6 is not needed there.
+- Speed is not comparable (TCG emulates the CPU): the boot test took 724 s against about 320 s on HVF.
 
 ## Consequences
 
