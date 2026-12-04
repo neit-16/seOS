@@ -205,10 +205,6 @@ impl Sys {
     /// previous `dmaguard` opened needs no `DROP` (it went with that one).
     pub fn drop_window(&mut self, w: usize, opened_by: u64) {
         let t = &guard_table().windows[w];
-        say!(
-            "window {w} dropped (client {})",
-            t.client.load(Ordering::Relaxed)
-        );
         t.client.store(0, Ordering::Release);
         let current = self
             .guard

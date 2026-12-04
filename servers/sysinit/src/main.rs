@@ -419,11 +419,16 @@ impl Sys {
             si::KIND_DMAGUARD => self.guard.guard.is_some(),
             _ => false,
         };
-        say!(
-            "start {code:#x}{}",
-            if running { " (runs already)" } else { "" }
-        );
         if running {
+            return;
+        }
+        // More than 10 starts of one kind in 10 s: a loop, not a recovery. It stays down.
+        let now = counter();
+        let starts = self.starts.entry(code).or_default();
+        starts.retain(|&t| now - t < 10 * counter_hz());
+        starts.push(now);
+        if starts.len() > 10 {
+            say!("server {code:#x} started 10 times in 10 s; not again");
             return;
         }
         let result = match code & 0xff {
