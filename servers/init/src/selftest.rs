@@ -326,9 +326,10 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
         spins[1],
         slice_us
     );
-    // A 10 ms slice. Without the CNTFRQ scaling (ADR-47) it would be ~26 ms on HVF.
+    // A 10 ms slice. Without the CNTFRQ scaling (ADR-47) it would be ~26 ms on HVF. Under TCG
+    // (`--assured`) the emulated CPU adds up to ~5 ms (15.05 ms seen).
     assert!(
-        slice_us < 15_000,
+        slice_us < 20_000,
         "time slice {slice_us} us: kernel tick wrong?"
     );
 }
