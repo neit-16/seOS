@@ -104,7 +104,16 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
                 return fail("dmatest", name, e);
             }
             let _ = libos::sleep(core::time::Duration::from_secs(2));
-            if init.control(abi::init::DMA_CHECK, 0) == Ok(1) {
+            // sysinit answers through init; 2 is "not known yet".
+            let mut check = init.control(abi::init::DMA_CHECK, 0);
+            for _ in 0..50 {
+                if check != Ok(2) {
+                    break;
+                }
+                let _ = libos::sleep(core::time::Duration::from_millis(100));
+                check = init.control(abi::init::DMA_CHECK, 0);
+            }
+            if check == Ok(1) {
                 println!("dmatest: PASS (the page outside {name}'s zone is unchanged)");
                 0
             } else {

@@ -226,8 +226,9 @@ const BUDGETS: &[(&str, u64)] = &[
     ("sshd_ready_us", 1_000_000),
     // no limit on lines (0: measured and reported only); 32 dependencies.
     ("rust_loc", 0),
-    // reported each time; root_task_loc at most 2,500.
-    ("root_task_loc", 0),
+    // reported each time. a gate at 4,000 after
+    // sysinit took the servers' start and devices (ADR-54); the plan's 2,500 was not reached.
+    ("root_task_loc", 4_000),
     ("tcb_loc", 0),
     ("deps", 32),
     // M1: the system's size on the disk.
@@ -719,6 +720,7 @@ fn cargo_sel4(subcommand: &str) -> Command {
         .env("BLK_ELF", app_elf("blk"))
         .env("USB_ELF", app_elf("usb"))
         .env("DMAGUARD_ELF", app_elf("dmaguard"))
+        .env("SYSINIT_ELF", app_elf("sysinit"))
         .env("LOGIN_SHA256", digest("login").0)
         .env("LOGIN_LEN", digest("login").1.to_string())
         .env("NET_SHA256", digest("net").0)
@@ -793,6 +795,8 @@ fn cargo_app(subcommand: &str) -> Command {
             "usb",
             "-p",
             "dmaguard",
+            "-p",
+            "sysinit",
             "-p",
             "fetch",
             "-p",
@@ -5833,7 +5837,7 @@ fn budget(save: bool) -> Result {
     };
     // The root task embeds the servers (and, in this self-test build, `demo`).
     let embedded: u64 = [
-        "ui", "fs", "devices", "nic", "blk", "usb", "dmaguard", "demo",
+        "ui", "fs", "devices", "nic", "blk", "usb", "dmaguard", "sysinit", "demo",
     ]
     .iter()
     .map(|a| size(&app_elf(a)))

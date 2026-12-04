@@ -14,6 +14,7 @@ mod res;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod services;
+mod sys;
 mod vspace;
 
 use sel4_root_task::{Never, root_task};
@@ -77,7 +78,8 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     #[cfg(feature = "selftest")]
     let tests_start = selftests_before_servers(bootinfo, &dtb, t_start);
     let mut pm = process::Processes::new(ram as u64);
-    pm.start_servers(&dtb).expect("system servers");
+    pm.start_servers(dtb::bytes(bootinfo))
+        .expect("system servers");
     #[cfg(feature = "selftest")]
     selftests_with_servers(&mut pm, tests_start);
 
@@ -130,6 +132,8 @@ fn selftests_with_servers(pm: &mut process::Processes, start: u64) {
     // fs finishes starting (disk, mount, the shell's image) first, so it does not disturb the
     // measurements below.
     pm.wait_leader_image();
+    // and `net`, which sysinit starts from fs's image meanwhile.
+    pm.wait_net();
     // RAM after boot (budget 8 MB): measured with ui, devices and fs running.
     let free = res::with(|r| r.ram_free());
     crate::out!("METRIC ram_free_bytes={free}");

@@ -1,0 +1,15 @@
+[package]
+name = "sysinit"
+version = "0.1.0"
+edition = "2024"
+
+# ADR-54: starts the system servers and holds their devices, for `init`.
+[dependencies]
+abi.workspace = true
+caps.workspace = true
+fdt.workspace = true
+ipc.workspace = true
+libos.workspace = true
+resource.workspace = true
+# The IPC buffer in a plain static: libos gives programs no TLS.
+sel4 = { workspace = true, features = ["single-threaded", "non-thread-local-state"] }

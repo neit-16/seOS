@@ -85,13 +85,26 @@ fn spawn_exit_churn(pm: &mut Processes) {
         })
     };
     let before = total();
+    // What init itself holds, and its heap: named in the message if something leaked.
+    let mine = || {
+        (
+            res::with(|r| r.owner(res::ROOT).used),
+            crate::heap::mapped(),
+        )
+    };
+    let mine_before = mine();
     let start = counter();
     for _ in 0..1000 {
         assert_eq!(run(pm, "exit", &[]), Exit::Code(0));
     }
     let each = us(counter() - start) / 1000;
     let after = total();
-    assert_eq!(before, after, "1000 spawn/exit rounds leaked (ram, slots)");
+    assert_eq!(
+        before,
+        after,
+        "1000 spawn/exit rounds leaked (ram, slots); init's own RAM and heap: {mine_before:?} -> {:?}",
+        mine()
+    );
     crate::out!("METRIC spawn_exit_us={each}");
     log::info!("1000 spawn/exit: no RAM or slot leaked, {each} us each");
 }

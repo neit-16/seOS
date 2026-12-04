@@ -156,6 +156,9 @@ pub const NOTIFY_INIT_TIMER: u64 = 32;
 pub const NOTIFY_RTC: u64 = 128;
 /// `devices` only: the PL031's interrupt handler, when the DTB names its line.
 pub const CAP_RTC_IRQ: usize = 29;
+/// ADR-54, drivers and servers: a handle to `sysinit` (`MAP_PCI`, `PCI_IRQ`,
+/// `DMA_ALLOC`, `FRAMEBUFFER`, `DEVICES_READY`, `POWER_BUTTON` go there).
+pub const CAP_SYSINIT: usize = 30;
 /// A send cap to `init`'s own notification (`devices` only), signalled at `init_deadline`.
 pub const CAP_INIT_ALARM: usize = 22;
 /// `devices` only: a send cap to `net`'s notification (`NOTIFY_TIMER`), for `ALARM` with
@@ -171,6 +174,98 @@ pub const NOTIFY_USB: u64 = 64;
 /// Test builds (38.0): a driver (`nic`, `blk`, `usb`) is told to have its device
 /// reach the address in its shared page, outside its zone (`init::DMA_TEST`).
 pub const NOTIFY_ATTACK: u64 = 512;
+
+/// ADR-54: `sysinit`, the process that starts the system servers and drivers and
+/// holds their devices, DMA regions and `dmaguard` windows, for `init`.
+pub mod sysinit {
+    /// Its CNode: a root task's shape (a slot's CPtr is its index, resolved to 64 bits).
+    pub const CNODE_BITS: usize = 15;
+    /// Its own CNode, VSpace and TCB.
+    pub const CAP_CNODE: usize = 64;
+    pub const CAP_VSPACE: usize = 65;
+    pub const CAP_TCB: usize = 66;
+    /// Its own endpoint, unbadged: it mints drivers' `CAP_SYSINIT` from it.
+    pub const CAP_SELF_EP: usize = 67;
+    /// `init`'s pages it reads or maps into servers: the `HidPage` (`ui`, `usb`) and the
+    /// `DevPage` (the cards `devices` found).
+    pub const CAP_HID_PAGE: usize = 68;
+    pub const CAP_DEV_PAGE: usize = 69;
+    /// The caps of server `index` (`SERVER_NEW`): `child(index) + CHILD_*`.
+    pub const CHILD: usize = 1024;
+    pub const CHILD_STRIDE: usize = 8;
+    pub const CHILD_CNODE: usize = 0;
+    pub const CHILD_VSPACE: usize = 1;
+    pub const CHILD_TCB: usize = 2;
+    pub const CHILD_EP: usize = 3;
+    pub const CHILD_NTFN: usize = 4;
+    pub const fn child(index: usize) -> usize {
+        CHILD + index * CHILD_STRIDE
+    }
+    /// The owner `OBJ_*` names for `sysinit` itself.
+    pub const SELF: u64 = 0xffff;
+    /// Slots from here on are `sysinit`'s to use.
+    pub const FREE_FIRST: usize = CHILD + 256 * CHILD_STRIDE;
+    /// The page `init` shares with it (`SysPage`).
+    pub const PAGE_AT: usize = 0x40_000c_0000;
+    /// A copy of the device tree (its length in the `dtb=` argument), read-only.
+    pub const DTB_AT: usize = 0x40_0100_0000;
+    pub const DTB_MAX: usize = 64 << 10;
+    /// Its notification bit: `SysPage` has new events.
+    pub const NOTIFY_EVENTS: u64 = 1 << 56;
+
+    /// Server kinds (`init::SERVER_NEW`).
+    pub const KIND_UI: u64 = 1;
+    pub const KIND_DEVICES: u64 = 2;
+    pub const KIND_FS: u64 = 3;
+    pub const KIND_NET: u64 = 4;
+    pub const KIND_NIC: u64 = 5;
+    pub const KIND_BLK: u64 = 6;
+    pub const KIND_USB: u64 = 7;
+    pub const KIND_DMAGUARD: u64 = 8;
+
+    /// Frame kinds (`init::OBJ_NEW`): `obj(kind, owner index)`.
+    pub const OBJ_FRAME: u64 = 1;
+    pub const OBJ_LARGE_PAGE: u64 = 2;
+    pub const fn obj(kind: u64, owner: u64) -> u64 {
+        kind << 16 | owner
+    }
+
+    /// Events from `init` (`SysPage::events`).
+    pub const EVENT_ENDED: u32 = 1;
+    /// `which` (`init`'s service order) must start (again).
+    pub const EVENT_START: u32 = 2;
+    /// `/sbin/net`'s image came from `fs`: `net` can start.
+    pub const EVENT_NET_IMAGE: u32 = 3;
+    /// Test builds (`init::DMA_TEST`, `DMA_CHECK`): the "bad driver" (`index`: 0 nic0, 1 blk,
+    /// 2 usb), and whether the page it aimed at is unchanged (`SysPage::dma`).
+    pub const EVENT_DMA_TEST: u32 = 4;
+    pub const EVENT_DMA_CHECK: u32 = 5;
+    /// `SysPage::dma`: asked, page unchanged, page changed (or no such driver).
+    pub const DMA_PENDING: u32 = 1;
+    pub const DMA_UNCHANGED: u32 = 2;
+    pub const DMA_FAILED: u32 = 3;
+    pub const EVENTS: usize = 32;
+}
+
+/// One event of `SysPage` (`sysinit::EVENT_*`).
+#[repr(C)]
+pub struct SysEvent {
+    pub kind: core::sync::atomic::AtomicU32,
+    /// A process index, or a service's position in `init`'s table.
+    pub index: core::sync::atomic::AtomicU32,
+    pub code: core::sync::atomic::AtomicI64,
+}
+
+/// The page `init` and `sysinit` share (ADR-54): a ring of events `init` writes
+/// (`head`) and `sysinit` takes (`tail`).
+#[repr(C)]
+pub struct SysPage {
+    pub head: core::sync::atomic::AtomicU32,
+    pub tail: core::sync::atomic::AtomicU32,
+    pub events: [SysEvent; sysinit::EVENTS],
+    /// Test builds: `dmatest`'s result (`sysinit::DMA_*`).
+    pub dma: core::sync::atomic::AtomicU32,
+}
 /// `init`'s own notification: PCIe INTx line `i` fired while several drivers share it
 ///; `init` signals each of them.
 pub const NOTIFY_PCI_LINE0: u64 = 1 << 8;
@@ -322,6 +417,46 @@ pub mod init {
     /// (`HidPage::attack`); `NOTIFY_ATTACK`. Reply: 0 asked; then `DMA_CHECK`: 1 if the page is
     /// as it was (and frees it).
     pub const DMA_TEST: u64 = 38;
+    /// ADR-54, from `sysinit` only: a new system server of kind `offset & 0xff`
+    /// (`sysinit::KIND_*`; a card's index in `offset >> 8 & 0xff`), its arguments in the session
+    /// page (`len` bytes, NUL-separated). `init` builds it from the image it holds, with its
+    /// endpoint, bound notification, scheduling context and reply objects, and links what `init`
+    /// itself shares with that kind; it waits until `SERVER_RUN`. Its caps go to `sysinit`'s
+    /// slots `sysinit::child(index)`. Reply: its process index.
+    pub const SERVER_NEW: u64 = 40;
+    /// From `sysinit` only: server `offset` (from `SERVER_NEW`) is ready; `init` starts it.
+    pub const SERVER_RUN: u64 = 41;
+    /// From `sysinit` only: a new object `sysinit::obj(..)` in `offset`, charged to process
+    /// index `offset & 0xffff` (`sysinit` itself or a server it made), a copy put at `sysinit`'s
+    /// slot `len`. Reply: its physical address (0 if none) in bits 0-47, `init`'s handle for
+    /// `OBJ_FREE` in bits 48-63.
+    pub const OBJ_NEW: u64 = 42;
+    /// From `sysinit` only: the device frame at physical address `offset` (page aligned),
+    /// charged to process index `len >> 32`, at `sysinit`'s slot `len & 0xffff_ffff`. Reply:
+    /// as `OBJ_NEW`'s.
+    pub const OBJ_DEVICE: u64 = 43;
+    /// From `sysinit` only: the IRQ handler of GIC interrupt `offset` (made once; `init` keeps
+    /// it) copied to `sysinit`'s slot `len`.
+    pub const OBJ_IRQ: u64 = 44;
+    /// From `sysinit` only: `len >> 32 & 0xffff` frames (large pages if bit 63) of one
+    /// physically contiguous piece, charged to process index `offset`, at `sysinit`'s slots from
+    /// `len & 0xffff_ffff` on. Reply: the piece's physical address.
+    pub const OBJ_PIECE: u64 = 45;
+    /// From `sysinit` only: a fault endpoint for server `offset` (badge `FAULT_BADGE | index`,
+    /// what `init` gives every thread it makes) at `sysinit`'s slot `len`.
+    pub const OBJ_FAULT: u64 = 46;
+    /// From `sysinit` only: frees object `offset`, one `OBJ_NEW` or `OBJ_PIECE` charged to
+    /// `sysinit` itself (its handle: bits 48 and up of that reply).
+    pub const OBJ_FREE: u64 = 47;
+    /// From `sysinit` only (it has no console): a line of `offset` bytes in its session page
+    /// for the system log.
+    pub const LOG: u64 = 48;
+    /// From `sysinit` only: a page table for process `offset`'s VSpace (`sysinit` itself or a
+    /// server it made), charged to it, mapped where address `len` needs one.
+    pub const OBJ_PT: u64 = 49;
+    /// From `sysinit` only: server `offset` (from `SERVER_NEW`, not yet running) could not be
+    /// filled in; `init` frees it, which is not a crash (nothing restarts it).
+    pub const SERVER_DROP: u64 = 50;
     pub const DMA_CHECK: u64 = 39;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
     pub const GETUID: u64 = 16;

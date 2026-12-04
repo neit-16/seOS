@@ -305,8 +305,10 @@ impl Display {
     /// A new framebuffer of `width × height` (the old one is freed first), shown at once.
     pub fn set_mode(&mut self, width: usize, height: usize) -> Result<(), String> {
         let len = (width * height * 4).next_multiple_of(abi::PAGE);
-        let init = libos::Handle::from_slot(abi::CAP_INIT);
-        init.control(abi::init::FRAMEBUFFER, len as u64)
+        // ADR-54: sysinit holds the framebuffer.
+        let sysinit = libos::Handle::from_slot(abi::CAP_SYSINIT);
+        sysinit
+            .control(abi::init::FRAMEBUFFER, len as u64)
             .map_err(|e| format!("framebuffer of {width} x {height}: {e:?}"))?;
         let shown = libos::Handle::from_slot(abi::dmaguard::CAP_GUARD)
             .call(

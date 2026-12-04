@@ -1,0 +1,10 @@
+[package]
+name = "caps"
+version = "0.1.0"
+edition = "2024"
+
+# ADR-54: kernel objects through one CNode, shared by the root task (`init`) and
+# `sysinit`: the `resource::Kernel` glue and mapping frames into a VSpace.
+[dependencies]
+resource.workspace = true
+sel4.workspace = true

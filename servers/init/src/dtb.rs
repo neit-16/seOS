@@ -1,24 +1,26 @@
 //! Device addresses and IRQs from the DTB the bootloader passed to seL4.
 
-use alloc::vec::Vec;
 use fdt::Fdt;
 use sel4::BootInfoExtraId;
 
 /// The DTB seL4 copied into the bootinfo frames; it lives as long as init.
-pub fn from_bootinfo(bootinfo: &sel4::BootInfoPtr) -> Fdt<'static> {
+pub fn bytes(bootinfo: &sel4::BootInfoPtr) -> &'static [u8] {
     let extra = bootinfo
         .extra()
         .find(|e| e.id == BootInfoExtraId::Fdt)
         .expect("bootinfo has no DTB");
     // SAFETY: bootinfo (and the DTB in it) stays mapped and unchanged for init's lifetime.
-    let bytes =
-        unsafe { core::slice::from_raw_parts(extra.content().as_ptr(), extra.content().len()) };
-    Fdt::new(bytes).expect("malformed DTB")
+    unsafe { core::slice::from_raw_parts(extra.content().as_ptr(), extra.content().len()) }
+}
+
+pub fn from_bootinfo(bootinfo: &sel4::BootInfoPtr) -> Fdt<'static> {
+    Fdt::new(bytes(bootinfo)).expect("malformed DTB")
 }
 
 pub struct Device {
     pub paddr: u64,
-    /// GIC interrupt ID (SPIs start at 32), if the node has one.
+    /// GIC interrupt ID (SPIs start at 32), if the node has one (the self-tests' PL031).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub irq: Option<usize>,
 }
 
@@ -30,6 +32,10 @@ static NO_UART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 pub fn set_no_uart() {
     NO_UART.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn no_uart() -> bool {
+    NO_UART.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// First node with `compatible` string `compat`, as this machine has it.
@@ -48,14 +54,6 @@ pub fn device(dtb: &Fdt, compat: &str) -> Option<Device> {
 /// First node with `compatible` string `compat`, as the DTB says.
 fn node(dtb: &Fdt, compat: &str) -> Option<Device> {
     device_of(&dtb.find_compatible(&[compat])?)
-}
-
-/// Every node with `compatible` string `compat` (QEMU `virt`'s 32 virtio-mmio transports).
-pub fn all(dtb: &Fdt, compat: &str) -> Vec<Device> {
-    dtb.all_nodes()
-        .filter(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == compat)))
-        .filter_map(|n| device_of(&n))
-        .collect()
 }
 
 fn device_of(node: &fdt::node::FdtNode) -> Option<Device> {
@@ -78,72 +76,4 @@ fn device_of(node: &fdt::node::FdtNode) -> Option<Device> {
         paddr: reg.starting_address as u64,
         irq,
     })
-}
-
-/// Whether the first node with `compatible` string `compat` has property `prop`.
-pub fn has_property(dtb: &Fdt, compat: &str, prop: &str) -> bool {
-    dtb.find_compatible(&[compat])
-        .is_some_and(|n| n.property(prop).is_some())
-}
-
-#[derive(Clone)]
-pub struct Pcie {
-    pub ecam: u64,
-    /// The 32-bit MMIO window for device BARs.
-    pub mmio: u64,
-    pub mmio_len: u64,
-    /// GIC interrupt ID of INTA on device 0; `devices` applies the standard swizzle.
-    pub irq: usize,
-}
-
-/// The PCIe host bridge (`pci-host-ecam-generic`), if the DTB has one.
-pub fn pcie(dtb: &Fdt) -> Option<Pcie> {
-    let node = dtb.find_compatible(&["pci-host-ecam-generic"])?;
-    let ecam = node.reg()?.next()?.starting_address as u64;
-    let cells = |name: &str| -> Option<Vec<u32>> {
-        let v = node.property(name)?.value;
-        Some(
-            v.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_be_bytes(*c))
-                .collect(),
-        )
-    };
-    // ranges: <flags addr_hi addr_lo  parent_hi parent_lo  size_hi size_lo>; flags 0x02000000
-    // is 32-bit memory.
-    let ranges = cells("ranges")?;
-    let r = ranges
-        .as_chunks::<7>()
-        .0
-        .iter()
-        .find(|r| r[0] & 0x0300_0000 == 0x0200_0000)?;
-    let (mmio, mmio_len) = (
-        (r[3] as u64) << 32 | r[4] as u64,
-        (r[5] as u64) << 32 | r[6] as u64,
-    );
-    // interrupt-map: <child(3) pin phandle  gic-addr(2) type number flags>, 10 cells an entry;
-    // entry 0 is device 0, INTA. shortcut: assumes the GIC has 2 address cells (true on both
-    // targets); read #address-cells of the GIC if another DTB differs.
-    let map = cells("interrupt-map")?;
-    let mut irq = 32 + *map.get(8)? as usize;
-    // Without its serial port, VirtualBox numbers the PCIe lines one lower too (`NO_UART`).
-    if NO_UART.load(core::sync::atomic::Ordering::Relaxed) {
-        irq -= 1;
-    }
-    Some(Pcie {
-        ecam,
-        mmio,
-        mmio_len,
-        irq,
-    })
-}
-
-/// The GPIO pin of the power button (`gpio-keys`/`poweroff`, `gpios = <&pl061 pin flags>`).
-pub fn power_button_pin(dtb: &Fdt) -> Option<u32> {
-    let gpios = dtb
-        .find_node("/gpio-keys/poweroff")?
-        .property("gpios")?
-        .value;
-    Some(u32::from_be_bytes(gpios.get(4..8)?.try_into().ok()?))
 }

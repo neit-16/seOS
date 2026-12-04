@@ -89,8 +89,13 @@ pub fn pci_devices(out: &mut [abi::PciInfo]) -> Result<usize> {
 
 /// Servers only: maps BAR `bar` of PCI function `bdf` (bus 0) into this process and
 /// returns the address of its registers.
+/// ADR-54: drivers' device requests go to `sysinit`.
+fn sysinit() -> crate::Handle {
+    crate::Handle::from_slot(abi::CAP_SYSINIT)
+}
+
 pub fn map_pci(bdf: u16, bar: u8) -> Result<usize> {
-    init()
+    sysinit()
         .control(abi::init::MAP_PCI, bdf as u64 | (bar as u64) << 8)
         .map(|v| v as usize)
 }
@@ -98,13 +103,13 @@ pub fn map_pci(bdf: u16, bar: u8) -> Result<usize> {
 /// Servers only: takes the IRQ handler of GIC interrupt `spi` (a PCIe INTx line) into
 /// `CAP_IRQ`; it signals this process's notification with `NOTIFY_IRQ`.
 pub fn pci_irq(spi: u16) -> Result<()> {
-    init().control(abi::init::PCI_IRQ, spi as u64).map(drop)
+    sysinit().control(abi::init::PCI_IRQ, spi as u64).map(drop)
 }
 
 /// Servers only: `len` bytes of physically contiguous RAM, mapped at `abi::DMA`; returns the
 /// physical address.
 pub fn dma_alloc(len: usize) -> Result<u64> {
-    init().control(abi::init::DMA_ALLOC, len as u64)
+    sysinit().control(abi::init::DMA_ALLOC, len as u64)
 }
 
 /// Powers the machine off, after writing cached file data to the disk. Returns only if that

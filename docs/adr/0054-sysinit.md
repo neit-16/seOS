@@ -1,45 +1,53 @@
-# ADR-54: `sysinit`: the system's bring-up and device policy out of the root task
+# ADR-54: `sysinit`: the servers' start and their devices out of the root task
 
-**Status:** Proposed. maintainer approved the split and an eleventh system process .
+**Status:** Accepted.
 
 ## Context
 
-- **, point 3:** the root task keeps mechanism only (boot, resource allocation, process creation, fault handling); policy moves to restartable processes. `root_task_loc` ≤ 2,500, a gate. It was 5,221 at the end of earlier (gate missed; reported only).
-- **Where the lines are** (earlier count, same rule as `root_task_loc`): server bring-up and wiring 1,485; process lifecycle 605; PCI, DMA and display 480; the `control` dispatch 468; memory, exec and code ops 368; ELF loading 270; dmaguard windows 243; service supervision, login and `svcmgr` 245; the rest (types, console, DTB, heap, allocator glue) about 1,050. Dead code: none. Test-only code: already behind `selftest`.
-- So the target needs the bring-up, the device resources and the service policy out of `init`. Deleting is not enough.
+- **, point 3:** the root task keeps mechanism only (boot, resource allocation, process creation, fault handling); policy moves to restartable processes; `root_task_loc` ≤ 2,500, a gate. It was 5,221 at the end of earlier (gate missed; it was reported only).
+- **Where the lines were** (same rule as `root_task_loc`): server bring-up and wiring about 1,500; process lifecycle 600; PCI, DMA and display 480; the `control` dispatch 470; memory, exec and code ops 370; ELF loading 270; dmaguard windows 240; service supervision 250; the rest (types, console, DTB, heap, allocator glue) about 1,050. No dead code; test-only code already behind `selftest`.
 
 ## Decision
 
-### `sysinit`, a server `init` starts first and restarts
-- **Takes:**
-  - starting the servers and drivers, in their order: `dmaguard`, `ui`, `devices`, `blk`, `usb`, `fs`, then `net` and the cards;
-  - the device tree's devices, PCIe (ECAM, BARs, INTx lines and their fan-out), DMA regions, the framebuffer;
-  - `dmaguard`'s windows and reports;
-  - cleaning up after a driver ends (bus mastering off, windows dropped, regions freed);
-  - the service table, `/etc/services`, the `SVC_*` calls, and the images and digests of `login`, `svcmgr` and `net`.
-- **`init` keeps:**
-  - boot, the allocator, ELF loading, creating processes, `SPAWN` and `exec`;
-  - the signed-code check: whoever maps code checks it (W^X, ADR-42);
-  - faults, ending, `WAIT`, `KILL`, rescuing passive servers;
-  - memory (`GROW`, `SHRINK`, `SCRATCH`), `PS`, `MEMINFO`, `SURFACE`;
-  - the console, the log ring, and the programs' sessions with the servers.
+### What `sysinit` does
+- **Starts the servers and drivers**, in their order: `dmaguard`, `ui`, `devices`, `blk`, `usb`, `fs`, then `net` and the cards once `fs` has sent `/sbin/net`; starts them again when `init` says so (`EVENT_START`).
+- **Holds their devices:** it reads the devices from a copy of the device tree; it holds the ECAM pages, the INTx lines and their sharing (ADR-24), the IRQ handlers' copies, device frames, DMA regions (`DMA_ALLOC`), the framebuffer (`FRAMEBUFFER`), the kept regions (the disk region, each card's region).
+- **Holds `dmaguard`'s windows** (ADR-51): the table, the reports, `DROP`; it ends a driver `dmaguard` refused, and the guarded drivers when `dmaguard` ends.
+- **Cleans up after a driver ends:** its window dropped, bus mastering and INTx off, its DMA memory freed; a virtio-mmio card reset.
+- **Wires servers to each other:** `blk`↔`fs`, `nic`↔`net`, `usb`→`ui`, `devices`' alarms for `fs`, `net`, `usb`.
+- **Answers drivers:** `MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`, `FRAMEBUFFER` (`CAP_SYSINIT` in every server it makes).
 
-### How `sysinit` builds a server
-- **Its CSpace looks like a root task's:** one CNode of 2^15 slots with a guard to 64 bits, its own CNode, VSpace and TCB caps at the initial slots, `IRQControl`, a copy of `SchedControl`. So it runs `init`'s allocator (`crates/resource`) and mapping code against its own CNode.
-- **Its memory:** untyped memory `init` gives it at start: every device region, and a RAM pool. Objects it makes for a server (pages, notifications, IRQ handlers, DMA regions) are its own, accounted per server inside its allocator.
-- **Creating a server is still `init`'s:** `sysinit` asks `SERVER_NEW` with the image in its exec buffer, the kind, priority and CPU share. `init` loads the ELF, makes the TCB, scheduling context, endpoint, bound notification and reply objects, keeps the endpoint for programs' sessions, and copies the server's CNode, VSpace and notification into slots of `sysinit`'s. The server waits. `sysinit` fills its CNode and VSpace, then `SERVER_RUN`.
-- **`init` is told** what it needs to serve programs: the servers' pages it shares with programs, through `SERVER_NEW`'s reply and calls `sysinit` makes.
+### What `init` keeps
+- Boot, the allocator, ELF loading, creating processes and threads (`devices`' timer thread too), scheduling contexts, `SPAWN`, `exec`, the signed-code check (W^X, ADR-42).
+- Faults, ending processes, `WAIT`, `KILL`, rescuing passive servers (ADR-50), `PS`, `MEMINFO`, memory ops, `SURFACE`.
+- **Every session:** the servers' consoles, their handles to `devices`, `net`'s session with `fs`, every program's sessions, and joining them again when a server starts again; `DEVICES_READY`, `POWER_BUTTON`, `USB_CONNECT`.
+- **Its own links with each server:** the pages it shares (`UiPage`, `DevPage`, `FsPage`, `NetPage`, `HidPage`, the log ring) and its send caps to their notifications.
+- The service table, `svcmgr`, `login`, and the restart rules (what restarts at once).
 
-### Restart
-- `init` starts `sysinit` again at once if it ends, as it does `devices`.
-- What `sysinit` must find again: the servers it started and their objects. They stay alive while `sysinit` is down: its untyped pool, the objects made from it and their caps live in its CNode, which `init` keeps and hands to the next `sysinit`. A state page in the same CNode holds the service table's counters.
+### How a server is made
+1. `sysinit` asks `SERVER_NEW` (kind, arguments in its session page). `init` builds it from the image it holds, binds its notification, gives it a console, its sessions and `init`'s links, and copies its CNode, VSpace, TCB, endpoint and notification to `sysinit`'s slots `child(index)`. The server waits.
+2. `sysinit` fills in the rest with objects it asks `init` for, each charged to the server it is for or to `sysinit` (`OBJ_NEW` frames, `OBJ_DEVICE`, `OBJ_PIECE` contiguous frames, `OBJ_IRQ`, `OBJ_PT` page tables, `OBJ_FAULT`). seL4 copies no unmapped page-table cap, so page tables are mapped by `init` (`OBJ_PT`).
+3. `SERVER_RUN`: `init` starts it and joins programs' sessions with it. If step 2 fails, `SERVER_DROP`: freed, not a crash.
 
-### Security, said plainly
-- **The TCB does not shrink.** `sysinit` can map device memory and program DMA: if it is compromised, so is the system. This is relocation.
-- **What does improve:** the root task no longer parses the device tree's devices, PCI config space, `/etc/services` or image digests; a bug there crashes a process that restarts, not the root task. The root task no longer calls any server (today it calls `dmaguard`, a passive server, to drop a window). Its IPC surface loses about 15 operations.
+### `sysinit`'s CSpace and memory
+- One CNode of 2^15 slots with a guard to 64 bits (a root task's shape), so `crates/caps` (`init`'s allocator glue and mapping, shared) works on its CNode.
+- It owns no untyped memory: `res::Remote` asks `init`. What it keeps past a server's life (window contents, DMA memory, the framebuffer, kept regions, ECAM) is charged to `sysinit`, and freed by `OBJ_FREE` with `init`'s handle. So a driver that ends takes nothing away from `dmaguard` before its window is dropped (the order `init` kept before: window first, then free).
+
+### Events (`SysPage`)
+- `init` writes events to a ring and signals `sysinit`: `ENDED` (a server it made ended, after `init` freed it), `START` (start a kind again), `NET_IMAGE`, and in test builds `DMA_TEST`/`DMA_CHECK` (`dmatest`).
+- `init` never calls `sysinit`; `sysinit` calls `init`. No call cycle.
+- Two askers (an `init` rule and `svcmgr`) may ask the same start: `sysinit` ignores a start of a running server, and refuses more than 10 starts of one kind in 10 s.
+
+### Restart order after a `dmaguard` crash
+- `sysinit` ends each guarded driver (`ui` last) and handles the resulting events at once: the new `dmaguard` starts, then each driver, while `ui` still runs. A server that needs a console is not made while `ui` is down (as before); `svcmgr` tries again.
+
+## Security, said plainly
+- **The TCB does not shrink.** `sysinit` maps device memory and programs DMA through `dmaguard`; compromised, so is the system.
+- **What improves:** the root task no longer reads the device tree's devices, PCI configuration space or BARs, nor calls any server (it called `dmaguard`, a passive server, to drop a window). A bug there crashes a process, not the root task. `init`'s IPC surface loses `MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`, `FRAMEBUFFER`.
 
 ## Consequences
-
-- Eleven system processes (ADR-51 had ten). RAM and size budgets change by what is measured; the maintainer is told.
-- The server ELFs move from `init`'s image into `sysinit`'s.
-- `docs/security/tcb.md` lists `sysinit` with `init`.
+- `root_task_loc`: 5,221 → about 3,900; gate 4,000. The plan's 2,500 needs more out of the root task: the service table (about −350, next) and then core mechanism (sessions, exec), which the maintainer did not want before v0.4.0.
+- Eleven system processes; `sysinit` about 1,900 lines; RAM and size budgets measured and reported.
+- **Limits (shortcuts):**
+  - `sysinit` is not restarted if it ends: its servers run on, nothing restarts them; restarting it needs its state kept.
+  - A storming shared INTx line makes `sysinit` give up its budget before acknowledging (MCS `yield`), instead of `init`'s 1 ms timer.
