@@ -16,8 +16,6 @@ pub const ROOT: Owner = Owner::MAX;
 const PA: u64 = (1 << 48) - 1;
 
 pub struct Remote {
-    /// Its own process index.
-    pub me: usize,
     next: usize,
     free: Vec<Slot>,
     /// The slots used for each owner, and the physical address of objects that have one.
@@ -34,9 +32,8 @@ struct Global(RefCell<Option<Remote>>);
 unsafe impl Sync for Global {}
 static RES: Global = Global(RefCell::new(None));
 
-pub fn init(me: usize) {
+pub fn init() {
     *RES.0.borrow_mut() = Some(Remote {
-        me,
         next: s::FREE_FIRST,
         free: Vec::new(),
         owned: (0..=Owner::MAX as usize).map(|_| Vec::new()).collect(),
@@ -61,7 +58,7 @@ fn call(op: u64, offset: u64, len: u64) -> Result<u64, Error> {
 }
 
 /// What `init` needs to name an owner: a process index, or `SELF` for `sysinit`.
-fn index(_r: &Remote, owner: Owner) -> u64 {
+fn index(owner: Owner) -> u64 {
     if owner == ROOT {
         abi::sysinit::SELF
     } else {
@@ -80,15 +77,37 @@ fn encode(obj: sel4::ObjectBlueprint) -> Result<u64, Error> {
 }
 
 impl Remote {
-    fn slot(&mut self) -> Result<Slot, Error> {
-        if let Some(s) = self.free.pop() {
-            return Ok(s);
+    /// `n` consecutive free slots; freed ones first (taking new ones each time used up the
+    /// CNode after ~60 driver restarts: chaos 8, run 2).
+    fn slots(&mut self, n: usize) -> Result<usize, Error> {
+        if let Some(first) = take_run(&mut self.free, n) {
+            return Ok(first);
         }
-        if self.next >= 1 << s::CNODE_BITS {
+        if self.next + n > 1 << s::CNODE_BITS {
             return Err(Error::OutOfSlots);
         }
-        self.next += 1;
-        Ok((self.next - 1) as Slot)
+        self.next += n;
+        Ok(self.next - n)
+    }
+
+    /// Asks `init` (`f`, given the first slot) for objects filling `n` new slots; the slots are
+    /// free again if it fails.
+    fn ask(
+        &mut self,
+        n: usize,
+        f: impl FnOnce(usize) -> Result<u64, Error>,
+    ) -> Result<(usize, u64), Error> {
+        let first = self.slots(n)?;
+        let reply =
+            f(first).inspect_err(|_| self.free.extend((first..first + n).map(|s| s as Slot)))?;
+        Ok((first, reply))
+    }
+
+    /// `init`'s handle of an object charged to `sysinit` itself, for `free_object`.
+    fn handle(&mut self, owner: Owner, reply: u64, slots: Vec<Slot>) {
+        if owner == ROOT {
+            self.handles.push((reply >> 48, slots));
+        }
     }
 
     fn keep(&mut self, owner: Owner, slot: Slot, pa: u64) {
@@ -98,29 +117,26 @@ impl Remote {
         }
     }
 
-    pub fn alloc_device(
-        &mut self,
-        owner: Owner,
-        _obj: sel4::ObjectBlueprint,
-        paddr: u64,
-    ) -> Result<Slot, Error> {
-        let slot = self.slot()?;
-        let who = index(self, owner);
-        let reply = call(abi::init::OBJ_DEVICE, paddr, who << 32 | slot as u64)
-            .inspect_err(|_| self.free.push(slot))?;
+    /// The device page at `paddr`.
+    pub fn alloc_device(&mut self, owner: Owner, paddr: u64) -> Result<Slot, Error> {
+        let (slot, reply) = self.ask(1, |slot| {
+            call(
+                abi::init::OBJ_DEVICE,
+                paddr,
+                index(owner) << 32 | slot as u64,
+            )
+        })?;
+        let slot = slot as Slot;
         self.keep(owner, slot, paddr);
-        if owner == ROOT {
-            self.handles.push((reply >> 48, alloc::vec![slot]));
-        }
+        self.handle(owner, reply, alloc::vec![slot]);
         Ok(slot)
     }
 
     /// The IRQ handler of GIC interrupt `spi` (`init` keeps the original).
     pub fn irq(&mut self, spi: usize) -> Result<Slot, Error> {
-        let slot = self.slot()?;
-        call(abi::init::OBJ_IRQ, spi as u64, slot as u64).inspect_err(|_| self.free.push(slot))?;
-        self.keep(ROOT, slot, 0);
-        Ok(slot)
+        let (slot, _) = self.ask(1, |slot| call(abi::init::OBJ_IRQ, spi as u64, slot as u64))?;
+        self.keep(ROOT, slot as Slot, 0);
+        Ok(slot as Slot)
     }
 
     /// `pages` frames of one physically contiguous piece; returns them and the piece's address.
@@ -130,37 +146,21 @@ impl Remote {
         pages: usize,
         large: bool,
     ) -> Result<(Vec<Slot>, u64), Error> {
-        // Freed slots first: taking new ones each time used up the CNode after ~60 driver
-        // restarts (chaos 8, run 2).
-        let reused = take_run(&mut self.free, pages);
-        let first = reused.unwrap_or(self.next);
-        if reused.is_none() && first + pages > 1 << s::CNODE_BITS {
-            return Err(Error::OutOfSlots);
-        }
-        let who = index(self, owner);
-        let large = if large { 1 << 63 } else { 0 };
-        let reply = call(
-            abi::init::OBJ_PIECE,
-            who,
-            large | (pages as u64) << 32 | first as u64,
-        )
-        .inspect_err(|_| {
-            if reused.is_some() {
-                self.free.extend((first..first + pages).map(|s| s as Slot));
-            }
+        let flag = if large { 1 << 63 } else { 0 };
+        let (first, reply) = self.ask(pages, |first| {
+            call(
+                abi::init::OBJ_PIECE,
+                index(owner),
+                flag | (pages as u64) << 32 | first as u64,
+            )
         })?;
         let pa = reply & PA;
-        if reused.is_none() {
-            self.next += pages;
-        }
         let frames: Vec<Slot> = (first..first + pages).map(|s| s as Slot).collect();
-        let step = if large != 0 { 2 << 20 } else { 4096 };
+        let step = if large { 2 << 20 } else { 4096 };
         for (k, &f) in frames.iter().enumerate() {
             self.keep(owner, f, pa + k as u64 * step);
         }
-        if owner == ROOT {
-            self.handles.push((reply >> 48, frames.clone()));
-        }
+        self.handle(owner, reply, frames.clone());
         Ok((frames, pa))
     }
 
@@ -175,15 +175,6 @@ impl Remote {
             Alloc::free(self, s)?;
         }
         Ok(())
-    }
-
-    /// A fault endpoint for server `index`'s threads.
-    pub fn fault(&mut self, owner: Owner) -> Result<Slot, Error> {
-        let slot = self.slot()?;
-        call(abi::init::OBJ_FAULT, owner as u64, slot as u64)
-            .inspect_err(|_| self.free.push(slot))?;
-        self.keep(owner, slot, 0);
-        Ok(slot)
     }
 
     pub fn paddr(&self, slot: Slot) -> Option<u64> {
@@ -207,23 +198,20 @@ impl Alloc for Remote {
         _vspace: sel4::cap::VSpace,
         vaddr: usize,
     ) -> Result<(), Error> {
-        call(abi::init::OBJ_PT, index(self, owner), vaddr as u64).map(drop)
+        call(abi::init::OBJ_PT, index(owner), vaddr as u64).map(drop)
     }
 
     fn alloc(&mut self, owner: Owner, obj: sel4::ObjectBlueprint) -> Result<Slot, Error> {
-        let slot = self.slot()?;
-        let what = s::obj(encode(obj)?, index(self, owner));
-        let reply =
-            call(abi::init::OBJ_NEW, what, slot as u64).inspect_err(|_| self.free.push(slot))?;
+        let what = s::obj(encode(obj)?, index(owner));
+        let (slot, reply) = self.ask(1, |slot| call(abi::init::OBJ_NEW, what, slot as u64))?;
+        let slot = slot as Slot;
         self.keep(owner, slot, reply & PA);
-        if owner == ROOT {
-            self.handles.push((reply >> 48, alloc::vec![slot]));
-        }
+        self.handle(owner, reply, alloc::vec![slot]);
         Ok(slot)
     }
 
     fn alloc_copy(&mut self, owner: Owner) -> Result<Slot, Error> {
-        let slot = self.slot()?;
+        let slot = self.slots(1)? as Slot;
         self.keep(owner, slot, 0);
         Ok(slot)
     }
@@ -231,15 +219,10 @@ impl Alloc for Remote {
     /// Only the copy goes: the object is `init`'s to free, with its owner. A slot already
     /// freed (a piece's frame, freed with the piece) is left alone.
     fn free(&mut self, slot: Slot) -> Result<(), Error> {
-        let mut found = false;
-        for list in self.owned.iter_mut() {
-            let before = list.len();
-            list.retain(|&s| s != slot);
-            found |= list.len() != before;
-        }
-        if !found {
+        let Some(list) = self.owned.iter_mut().find(|l| l.contains(&slot)) else {
             return Ok(());
-        }
+        };
+        list.retain(|&s| s != slot);
         let _ = abs(slot).delete();
         self.paddrs.retain(|p| p.0 != slot);
         self.free.push(slot);

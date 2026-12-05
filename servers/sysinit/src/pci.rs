@@ -3,16 +3,19 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use core::time::Duration;
 
 use abi::PAGE;
-use caps::{Alloc, Rights, abs, cap, map};
+use caps::{Alloc, Rights, abs, cap, map, map_copy};
 use resource::Slot;
 use sel4::{CapRights, FrameObjectType};
 
 use crate::bring::NicCard;
 use crate::guard::{guard_map, guard_table};
 use crate::res::{self, ROOT};
-use crate::{Kind, S, SpawnError, Sys, kernel, owner_of, say, send_cap, send_only, slot_in};
+use crate::{
+    Kind, NTFN, S, SpawnError, Sys, give_send, kernel, owner_of, say, send_cap, send_only, slot_in,
+};
 
 /// PCI command register bits.
 pub const BUS_MASTER: u16 = 1 << 2;
@@ -38,7 +41,7 @@ pub struct PciLine {
     pending: u8,
     /// The badged send cap the line signals once shared.
     to_sys: Option<Slot>,
-    window: u64,
+    window: Duration,
     count: u32,
 }
 
@@ -77,11 +80,7 @@ impl Sys {
             // The function's configuration page, for drivers that find their registers through
             // PCI capabilities (virtio).
             res::with(|r| -> Result<(), SpawnError> {
-                let copy = r.alloc_copy(owner)?;
-                abs(copy)
-                    .copy(&abs(page), CapRights::all())
-                    .map_err(kernel)?;
-                map(r, owner, cap(vspace), copy, va, rights)?;
+                map_copy(r, owner, cap(vspace), page, va, rights)?;
                 if let Some(g) = side.filter(|g| {
                     guard_table().windows[g.window]
                         .config
@@ -135,22 +134,17 @@ impl Sys {
         res::with(|r| -> Result<(), SpawnError> {
             for off in (0..len as usize).step_by(PAGE) {
                 let pa = paddr + off as u64;
-                let blueprint = FrameObjectType::GRANULE.blueprint();
                 let Some(g) = side else {
-                    let frame = r.alloc_device(owner, blueprint, pa)?;
+                    let frame = r.alloc_device(owner, pa)?;
                     map(r, owner, cap(vspace), frame, va + off, rights)?;
                     continue;
                 };
                 // Windowed: the frame is sysinit's (dmaguard keeps its mapping until the
                 // window is dropped), the driver maps a copy.
                 use abi::dmaguard as d;
-                let frame = r.alloc_device(ROOT, blueprint, pa)?;
+                let frame = r.alloc_device(ROOT, pa)?;
                 r.windows[g.window].push(frame);
-                let copy = r.alloc_copy(owner)?;
-                abs(copy)
-                    .copy(&abs(frame), CapRights::all())
-                    .map_err(kernel)?;
-                map(r, owner, cap(vspace), copy, va + off, rights)?;
+                map_copy(r, owner, cap(vspace), frame, va + off, rights)?;
                 guard_map(
                     r,
                     g,
@@ -193,10 +187,8 @@ impl Sys {
             .filter(|&i| i < 4)
             .ok_or(SpawnError::NoSuchProgram)?;
         let p = self.procs[index].as_ref().unwrap();
-        let ntfn = p.ntfn.ok_or(SpawnError::NoSuchProgram)?;
-        let (owner, cnode) = (owner_of(index), p.cnode);
+        let (owner, cnode, ntfn) = (owner_of(index), p.cnode, p.ntfn);
         let irq = self.pci.irqs[line].ok_or(SpawnError::NoSuchProgram)?;
-        let me = self.ntfn;
         let l = &mut self.pci.lines[line];
         if let Some(k) = l
             .holders
@@ -224,10 +216,13 @@ impl Sys {
             .filter_map(|&(j, i)| Some((j, self.procs[i].as_ref()?.cnode)))
             .collect();
         // A driver's IRQ cap on a shared line: its "acknowledge" signals sysinit instead.
-        let ack_cap = |cnode: Slot, k: usize| -> Result<(), SpawnError> {
-            let slot = slot_in(cnode, S, abi::CAP_IRQ);
-            let _ = slot.delete();
-            send_only(slot, me, abi::NOTIFY_PCI_ACK0 << (8 * line + k))
+        let ack_cap = |cnode: Slot, k: usize| {
+            give_send(
+                cnode,
+                abi::CAP_IRQ,
+                NTFN,
+                abi::NOTIFY_PCI_ACK0 << (8 * line + k),
+            )
         };
         let (send, new_to_sys) = res::with(|r| -> Result<(Slot, Option<Slot>), SpawnError> {
             let send = r.alloc_copy(owner)?;
@@ -246,7 +241,7 @@ impl Sys {
                 let t = match to_sys {
                     Some(t) => t,
                     None => {
-                        let t = send_cap(r, me, abi::NOTIFY_PCI_LINE0 << line)?;
+                        let t = send_cap(r, NTFN, abi::NOTIFY_PCI_LINE0 << line)?;
                         new_to_sys = Some(t);
                         t
                     }
@@ -303,8 +298,8 @@ impl Sys {
         if l.pending != 0 {
             return;
         }
-        let (now, hz) = (crate::counter(), crate::counter_hz());
-        if now.saturating_sub(l.window) > hz / 100 {
+        let now = libos::now();
+        if now.saturating_sub(l.window) > Duration::from_millis(10) {
             (l.window, l.count) = (now, 0);
         }
         l.count += 1;
@@ -386,11 +381,14 @@ impl Sys {
                 (frames, pa, PAGE)
             };
             for (k, &frame) in frames.iter().enumerate() {
-                let copy = r.alloc_copy(owner)?;
-                abs(copy)
-                    .copy(&abs(frame), CapRights::all())
-                    .map_err(kernel)?;
-                map(r, owner, cap(vspace), copy, abi::DMA + k * step, Rights::RW)?;
+                map_copy(
+                    r,
+                    owner,
+                    cap(vspace),
+                    frame,
+                    abi::DMA + k * step,
+                    Rights::RW,
+                )?;
                 if let Some(g) = side {
                     guard_map(r, g, frame, abi::dmaguard::W_DATA + k * step, Rights::RW)?;
                 }
@@ -422,15 +420,11 @@ impl Sys {
             }
             let (frames, pa) = r.piece(ROOT, len.div_ceil(LARGE), true)?;
             for (k, &frame) in frames.iter().enumerate() {
-                let copy = r.alloc_copy(owner)?;
-                abs(copy)
-                    .copy(&abs(frame), CapRights::all())
-                    .map_err(kernel)?;
-                map(
+                map_copy(
                     r,
                     owner,
                     vspace,
-                    copy,
+                    frame,
                     abi::FRAMEBUFFER + k * LARGE,
                     Rights::RW,
                 )?;

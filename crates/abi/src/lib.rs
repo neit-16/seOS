@@ -180,10 +180,9 @@ pub const NOTIFY_ATTACK: u64 = 512;
 pub mod sysinit {
     /// Its CNode: a root task's shape (a slot's CPtr is its index, resolved to 64 bits).
     pub const CNODE_BITS: usize = 13;
-    /// Its own CNode, VSpace and TCB.
+    /// Its own CNode and VSpace.
     pub const CAP_CNODE: usize = 64;
     pub const CAP_VSPACE: usize = 65;
-    pub const CAP_TCB: usize = 66;
     /// Its own endpoint, unbadged: it mints drivers' `CAP_SYSINIT` from it.
     pub const CAP_SELF_EP: usize = 67;
     /// `init`'s pages it reads or maps into servers: the `HidPage` (`ui`, `usb`) and the
@@ -195,7 +194,6 @@ pub mod sysinit {
     pub const CHILD_STRIDE: usize = 8;
     pub const CHILD_CNODE: usize = 0;
     pub const CHILD_VSPACE: usize = 1;
-    pub const CHILD_TCB: usize = 2;
     pub const CHILD_EP: usize = 3;
     pub const CHILD_NTFN: usize = 4;
     pub const fn child(index: usize) -> usize {
@@ -442,9 +440,6 @@ pub mod init {
     /// physically contiguous piece, charged to process index `offset`, at `sysinit`'s slots from
     /// `len & 0xffff_ffff` on. Reply: the piece's physical address.
     pub const OBJ_PIECE: u64 = 45;
-    /// From `sysinit` only: a fault endpoint for server `offset` (badge `FAULT_BADGE | index`,
-    /// what `init` gives every thread it makes) at `sysinit`'s slot `len`.
-    pub const OBJ_FAULT: u64 = 46;
     /// From `sysinit` only: frees object `offset`, one `OBJ_NEW` or `OBJ_PIECE` charged to
     /// `sysinit` itself (its handle: bits 48 and up of that reply).
     pub const OBJ_FREE: u64 = 47;

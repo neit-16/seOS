@@ -6,14 +6,14 @@ use core::sync::atomic::Ordering;
 
 use abi::PAGE;
 use abi::dmaguard as d;
-use caps::{Alloc, Rights, abs, cap, map};
+use caps::{Alloc, Rights, abs, cap, map, map_copy};
 use ipc::{Op, Request};
 use resource::Slot;
 use sel4::{CapRights, FrameObjectType};
 
 use crate::bring::{SYS_GUARD_REPORTS, SYS_GUARD_TABLE};
 use crate::res::{self, ROOT, Remote};
-use crate::{Built, Kind, SpawnError, Sys, kernel, my_vspace, owner_of, say, send_only};
+use crate::{Built, Kind, NTFN, SpawnError, Sys, kernel, my_vspace, owner_of, say, send_only};
 
 /// The current `dmaguard`, `sysinit`'s cap to it (badge handle 1: `DROP`), and the table and
 /// reports pages (made once, kept).
@@ -62,6 +62,22 @@ pub fn guard_map(
     Ok(())
 }
 
+/// Maps device page `page` as the registers of window `g.window` (`BAR_MMIO`), which start at
+/// `pa` in it.
+pub fn guard_mmio(r: &mut Remote, g: GuardSide, page: Slot, pa: u64) -> Result<(), SpawnError> {
+    guard_map(
+        r,
+        g,
+        page,
+        d::W_BAR + d::BAR_MMIO * d::BAR_SPAN,
+        Rights::Device,
+    )?;
+    let w = &guard_table().windows[g.window];
+    w.bar_pa[d::BAR_MMIO].store(pa, Ordering::Relaxed);
+    w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
+    Ok(())
+}
+
 /// Opens window `g.window` for driver `p` while it is built: its `CAP_GUARD`, and its control
 /// zone (read-write in `dmaguard`, read-only in the driver at `CONTROL`), one piece.
 pub fn open_window(r: &mut Remote, p: &Built, g: GuardSide, class: u64) -> Result<(), SpawnError> {
@@ -70,11 +86,7 @@ pub fn open_window(r: &mut Remote, p: &Built, g: GuardSide, class: u64) -> Resul
     let (frames, pa) = r.piece(ROOT, d::control_size(class) / PAGE, false)?;
     r.windows[g.window].extend_from_slice(&frames);
     for (k, &frame) in frames.iter().enumerate() {
-        let copy = r.alloc_copy(owner)?;
-        abs(copy)
-            .copy(&abs(frame), CapRights::all())
-            .map_err(kernel)?;
-        map(r, owner, p.vspace, copy, d::CONTROL + k * PAGE, Rights::R)?;
+        map_copy(r, owner, p.vspace, frame, d::CONTROL + k * PAGE, Rights::R)?;
         guard_map(r, g, frame, d::W_CONTROL + k * PAGE, Rights::RW)?;
     }
     let w = &guard_table().windows[g.window];
@@ -113,8 +125,7 @@ impl Sys {
     /// notification. A new one knows no window: `guard_ended` ends the drivers of the last.
     pub fn start_dmaguard(&mut self) -> Result<(), SpawnError> {
         let (table, reports) = self.guard_pages()?;
-        let me = self.ntfn;
-        let guard = self.create(Kind::Dmaguard, &["dmaguard"], |r, p| {
+        let guard = self.create(Kind::Dmaguard, &["dmaguard"], None, |r, p, _| {
             let owner = owner_of(p.index);
             let copy = r.alloc_copy(owner)?;
             abs(copy)
@@ -122,7 +133,7 @@ impl Sys {
                 .map_err(kernel)?;
             map(r, owner, p.vspace, copy, d::TABLE_AT, Rights::R)?;
             caps::map_copies(r, owner, p.vspace, &[reports], d::REPORTS_AT)?;
-            send_only(p.slot(d::CAP_REPORT), me, d::NOTIFY_REPORT)
+            send_only(p.slot(d::CAP_REPORT), NTFN, d::NOTIFY_REPORT)
         })?;
         let ep = self.procs[guard].as_ref().unwrap().ep;
         if let Some(old) = self.guard.call.take() {
@@ -142,7 +153,7 @@ impl Sys {
 
     /// `dmaguard` ended: its drivers' windows went with it. They end too, `ui` last (the
     /// desktop's drivers start again through it), and start again with new windows.
-    pub fn guard_ended(&mut self, _index: usize, _code: i64) {
+    pub fn guard_ended(&mut self) {
         self.guard.guard = None;
         let mut guarded: alloc::vec::Vec<(bool, u64)> = self
             .procs
@@ -153,19 +164,17 @@ impl Sys {
             .collect();
         guarded.sort();
         for (_, pid) in guarded {
-            let _ = libos::Handle::from_slot(abi::CAP_INIT).control(abi::init::KILL, pid);
+            let _ = libos::sys::kill(pid);
             // Started again at once (the new dmaguard first), while ui still runs: the next
             // ones need its console.
             self.events();
         }
     }
 
-    /// A free window, for a driver about to be built (`open_window`).
-    pub fn free_window(&self) -> Option<GuardSide> {
+    /// Window `window` of the current `dmaguard`.
+    fn side(&self, window: usize) -> Option<GuardSide> {
         let g = self.guard.guard?;
         let gp = self.procs[g].as_ref()?;
-        let window = (0..d::DRIVERS)
-            .find(|&w| guard_table().windows[w].client.load(Ordering::Acquire) == 0)?;
         Some(GuardSide {
             ep: gp.ep,
             vspace: gp.vspace,
@@ -174,17 +183,16 @@ impl Sys {
         })
     }
 
+    /// A free window, for a driver about to be built (`open_window`).
+    pub fn free_window(&self) -> Option<GuardSide> {
+        let window = (0..d::DRIVERS)
+            .find(|&w| guard_table().windows[w].client.load(Ordering::Acquire) == 0)?;
+        self.side(window)
+    }
+
     /// Process `index`'s window, for mapping more of it into `dmaguard`.
     pub fn guard_side(&self, index: usize) -> Option<GuardSide> {
-        let window = self.procs[index].as_ref()?.window?;
-        let g = self.guard.guard?;
-        let gp = self.procs[g].as_ref()?;
-        Some(GuardSide {
-            ep: gp.ep,
-            vspace: gp.vspace,
-            owner: owner_of(g),
-            window,
-        })
+        self.side(self.procs[index].as_ref()?.window?)
     }
 
     /// Process `index` drives a device through window `side` (if any) of the current
@@ -268,12 +276,7 @@ impl Sys {
                 p.name(),
                 WHAT.get(what).copied().unwrap_or("?")
             );
-            let _ = libos::Handle::from_slot(abi::CAP_INIT).call(
-                ipc::Op::Control,
-                abi::init::KILL,
-                p.pid,
-                0,
-            );
+            let _ = libos::sys::kill(p.pid);
         }
     }
 }
@@ -303,8 +306,8 @@ impl Sys {
             .ok_or(SpawnError::NoSuchProgram)?;
             let ntfn = self.procs[driver]
                 .as_ref()
-                .and_then(|p| p.ntfn)
-                .ok_or(SpawnError::NoSuchProgram)?;
+                .ok_or(SpawnError::NoSuchProgram)?
+                .ntfn;
             let (victim, pa) = res::with(|r| -> Result<(Slot, u64), SpawnError> {
                 let frame = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
                 Ok((frame, r.paddr(frame).ok_or(SpawnError::NoSuchProgram)?))
