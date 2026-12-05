@@ -22,6 +22,12 @@ static SYSINIT: &[u8] = include_bytes!(env!("SYSINIT_ELF"));
 /// Where `init` maps the `SysPage`.
 const INIT_SYS_PAGE: usize = 0x62_0000_8000;
 
+/// Frees an object made for `sysinit`: a piece's frames, then its untyped (first).
+fn free_all(slots: &[Slot]) -> Result<(), SpawnError> {
+    res::with(|r| slots.iter().rev().try_for_each(|&s| r.free(s)))?;
+    Ok(())
+}
+
 fn sys_page() -> &'static abi::SysPage {
     // SAFETY: mapped at INIT_SYS_PAGE in `start_servers` before any use; all atomics.
     unsafe { &*(INIT_SYS_PAGE as *const abi::SysPage) }
@@ -231,14 +237,22 @@ impl Processes {
                     .iter()
                     .enumerate()
                     .try_for_each(|(k, &f)| dst(first + k as u64).copy(&abs(f), CapRights::all()));
+                let reply = res::with(|r| r.paddr(s)).unwrap_or(0) | (s as u64) << 48;
+                // A piece's frames are slots of their own: freeing only its untyped left them
+                // taken (init's CNode full after ~50 dmaguard restarts).
+                let all = if piece.is_empty() {
+                    alloc::vec![s]
+                } else {
+                    piece
+                };
                 if let Err(e) = copied {
-                    res::with(|r| r.free(s))?;
+                    free_all(&all)?;
                     return Err(kernel(e));
                 }
                 if who_i == si::SELF {
-                    self.obj_handles.push(s);
+                    self.obj_handles.push(all);
                 }
-                Ok(res::with(|r| r.paddr(s)).unwrap_or(0) | (s as u64) << 48)
+                Ok(reply)
             }
             abi::init::OBJ_IRQ => {
                 let spi = offset as usize;
@@ -279,10 +293,9 @@ impl Processes {
                 let k = self
                     .obj_handles
                     .iter()
-                    .position(|&x| x == s)
+                    .position(|h| h[0] == s)
                     .ok_or(SpawnError::NoSuchProgram)?;
-                self.obj_handles.swap_remove(k);
-                res::with(|r| r.free(s))?;
+                free_all(&self.obj_handles.swap_remove(k))?;
                 Ok(0)
             }
             abi::init::OBJ_PT => {

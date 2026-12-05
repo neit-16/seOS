@@ -348,7 +348,8 @@ pub struct Processes {
     pub(crate) sysinit: Option<usize>,
     pub(crate) sysinit_signal: Option<Slot>,
     pub(crate) irqs: Vec<(usize, Slot)>,
-    pub(crate) obj_handles: Vec<Slot>,
+    /// Each object `sysinit` may free: its handle first, then a piece's frames.
+    pub(crate) obj_handles: Vec<Vec<Slot>>,
     pub(crate) started: Vec<Kind>,
     pub(crate) net_image: Option<Vec<u8>>,
     /// `create_held`: the next process is built but not started (`run`).
@@ -924,7 +925,9 @@ impl Processes {
                 )?);
             }
             for (k, &frame) in old.iter().enumerate() {
-                let copy = r.alloc_copy(owner_of(j))?;
+                // The server's: freed when it ends. Charged to the client, each restart left
+                // copies until the client ended (chaos-one dmaguard: init's CNode full).
+                let copy = r.alloc_copy(owner_of(server))?;
                 abs(copy)
                     .copy(&abs(frame), CapRights::all())
                     .map_err(kernel)?;
