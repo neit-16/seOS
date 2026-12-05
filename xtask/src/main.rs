@@ -7937,6 +7937,8 @@ fn nic_trace(on: bool) -> Result {
     let file = log_dir().join("vbox-nic.pcap").display().to_string();
     let mut args = vec!["modifyvm", VM, "--nictrace1", if on { "on" } else { "off" }];
     if on {
+        // VirtualBox will not create the directory (soak reached here before anything wrote it).
+        fs::create_dir_all(log_dir()).map_err(|e| e.to_string())?;
         args.extend(["--nictracefile1", &file]);
     }
     vbox(&args)
