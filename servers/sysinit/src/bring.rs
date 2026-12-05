@@ -208,7 +208,7 @@ impl Sys {
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
         let _ = self.connect_usb();
-        Ok(())
+        self.run(ui)
     }
 
     /// `devices`: the RTC, the power button's GPIO, the PCIe configuration space (bus 0), its
@@ -300,7 +300,7 @@ impl Sys {
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
         let _ = self.connect_usb();
-        Ok(())
+        self.run(devices)
     }
 
     /// `fs`: the page of requests and the disk region it shares with `blk`, and `devices`'
@@ -322,7 +322,9 @@ impl Sys {
             send_only(alarm, p.ntfn, abi::NOTIFY_TIMER)
         })?;
         self.fs = Some(fs);
-        self.connect_blk()
+        let wired = self.connect_blk();
+        self.run(fs)?;
+        wired
     }
 
     /// `net`: each card's region, `devices`' alarm; then the cards' drivers (started now, or,
@@ -367,13 +369,19 @@ impl Sys {
             send_only(alarm, p.ntfn, abi::NOTIFY_TIMER)
         })?;
         self.net = Some(net);
+        // The running cards first, then net, then new cards (each runs once wired to net).
         for i in 0..self.kept.nic_cards.len() {
-            let result = if self.nics[i].is_some() {
-                self.connect_nic(i)
-            } else {
-                self.start_nic(i)
-            };
-            if let Err(e) = result {
+            if self.nics[i].is_some()
+                && let Err(e) = self.connect_nic(i)
+            {
+                say!("nic{i}: cannot connect: {e:?}");
+            }
+        }
+        self.run(net)?;
+        for i in 0..self.kept.nic_cards.len() {
+            if self.nics[i].is_none()
+                && let Err(e) = self.start_nic(i)
+            {
                 say!("nic{i}: cannot start: {e:?}");
             }
         }
@@ -441,7 +449,9 @@ impl Sys {
         })?;
         self.set_window(blk, side);
         self.blk = Some(blk);
-        self.connect_blk()
+        let wired = self.connect_blk();
+        self.run(blk)?;
+        wired
     }
 
     /// `blk` and `fs` get send caps to each other's notification: `fs` rings the driver
@@ -487,7 +497,7 @@ impl Sys {
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
         let _ = self.connect_usb();
-        Ok(())
+        self.run(usb)
     }
 
     /// `usb` signals `ui` (events), `devices` signals `usb` (its timer).
@@ -573,7 +583,9 @@ impl Sys {
         })?;
         self.set_window(nic, side);
         self.nics[i] = Some(nic);
-        self.connect_nic(i)
+        let wired = self.connect_nic(i);
+        self.run(nic)?;
+        wired
     }
 
     /// Card `i`'s driver and `net` get send caps to each other's notification.

@@ -137,7 +137,7 @@ impl Sys {
         })?;
         self.guard.call = Some(call);
         self.guard.guard = Some(guard);
-        Ok(())
+        self.run(guard)
     }
 
     /// `dmaguard` ended: its drivers' windows went with it. They end too, `ui` last (the

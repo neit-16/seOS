@@ -247,7 +247,8 @@ pub struct Sys {
 }
 
 impl Sys {
-    /// Asks `init` for server `kind` with `strings`, fills it in with `extra`, then starts it.
+    /// Asks `init` for server `kind` with `strings` and fills it in with `extra`; the caller
+    /// wires it to its peers, then starts it (`run`).
     pub fn create(
         &mut self,
         kind: Kind,
@@ -324,10 +325,17 @@ impl Sys {
             res::with(|r| r.end_owner(owner_of(index)));
             return Err(e);
         }
+        Ok(index)
+    }
+
+    /// Starts server `index` (`SERVER_RUN`), once its peers' caps are in place: a server that
+    /// ran first could signal an empty peer slot and wait for good (chaos 8 run 2: `fs` posted
+    /// a request before it had the new `blk`'s cap; `blk` never heard of it).
+    pub fn run(&mut self, index: usize) -> Result<(), SpawnError> {
         init()
             .call(ipc::Op::Control, abi::init::SERVER_RUN, index as u64, 0)
-            .map_err(SpawnError::Init)?;
-        Ok(index)
+            .map(drop)
+            .map_err(SpawnError::Init)
     }
 
     /// Server `index` ended with `code` (`init` freed it): what was its goes, and `init`'s
