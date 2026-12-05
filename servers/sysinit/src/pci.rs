@@ -269,8 +269,13 @@ impl Sys {
         if switching {
             l.shared = true;
             l.pending = 0;
-            // The first driver may have been about to acknowledge through the cap just replaced:
-            // unmask now; a line still asserted fires again, into the shared path.
+        }
+        // No driver busy with the line: unmask it. When switching, the first driver may have been
+        // about to acknowledge through the cap just replaced; and a line that fired while it had
+        // no driver (all ended together: a dmaguard restart) stayed masked, with nobody to
+        // acknowledge it (chaos-one dmaguard: blk never heard its NVMe again). A line still
+        // asserted fires again.
+        if l.pending == 0 {
             let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
         }
         if shared {
