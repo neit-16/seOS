@@ -39,6 +39,8 @@
 - Two askers (an `init` rule and `svcmgr`) may ask the same start: `sysinit` ignores a start of a running server, and refuses more than 10 starts of one kind in 10 s.
 
 ### Restart order after a `dmaguard` crash
+- A server is wired to its peers (notification caps both ways) before `SERVER_RUN`.
+- A driver taking an INTx line no driver is busy with unmasks it: a shared line that fired while all its drivers were gone stayed masked (found by `chaos-one dmaguard`).
 - `sysinit` ends each guarded driver (`ui` last) and handles the resulting events at once: the new `dmaguard` starts, then each driver, while `ui` still runs. A server that needs a console is not made while `ui` is down (as before); `svcmgr` tries again.
 
 ## Security, said plainly
