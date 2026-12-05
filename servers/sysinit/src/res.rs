@@ -130,8 +130,11 @@ impl Remote {
         pages: usize,
         large: bool,
     ) -> Result<(Vec<Slot>, u64), Error> {
-        let first = self.next;
-        if first + pages > 1 << s::CNODE_BITS {
+        // Freed slots first: taking new ones each time used up the CNode after ~60 driver
+        // restarts (chaos 8, run 2).
+        let reused = take_run(&mut self.free, pages);
+        let first = reused.unwrap_or(self.next);
+        if reused.is_none() && first + pages > 1 << s::CNODE_BITS {
             return Err(Error::OutOfSlots);
         }
         let who = index(self, owner);
@@ -140,9 +143,16 @@ impl Remote {
             abi::init::OBJ_PIECE,
             who,
             large | (pages as u64) << 32 | first as u64,
-        )?;
+        )
+        .inspect_err(|_| {
+            if reused.is_some() {
+                self.free.extend((first..first + pages).map(|s| s as Slot));
+            }
+        })?;
         let pa = reply & PA;
-        self.next += pages;
+        if reused.is_none() {
+            self.next += pages;
+        }
         let frames: Vec<Slot> = (first..first + pages).map(|s| s as Slot).collect();
         let step = if large != 0 { 2 << 20 } else { 4096 };
         for (k, &f) in frames.iter().enumerate() {
@@ -235,6 +245,23 @@ impl Alloc for Remote {
         self.free.push(slot);
         Ok(())
     }
+}
+
+/// Takes the lowest run of `n` consecutive slots out of `free`; returns its first slot.
+fn take_run(free: &mut Vec<Slot>, n: usize) -> Option<usize> {
+    free.sort_unstable();
+    let mut start = 0;
+    for i in 0..free.len() {
+        if i > 0 && free[i] != free[i - 1] + 1 {
+            start = i;
+        }
+        if i + 1 - start == n {
+            let first = free[start] as usize;
+            free.drain(start..=i);
+            return Some(first);
+        }
+    }
+    None
 }
 
 /// Deletes a cap `sysinit` holds and frees its slot.
