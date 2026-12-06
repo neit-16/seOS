@@ -3,6 +3,7 @@
 ## Intel network cards
 
 - the earlier open items, fixed: a restarted server no longer costs `init` capability slots (its old send caps were on two lists); `init`'s timer threads are no longer seconds late after a host stall (the MCS budget is half the wait, no 5 ms cap; at most 340 ms in a 2-hour VirtualBox soak, was 8 s); the UEFI boot passes under `--assured` (QEMU runs it with `acpi=off`, which also gives the usual UEFI boot its power button); `login` backs off when its console is gone.
+- **Intel network cards** (ADR-55): `nic` drives the 82574L (QEMU's `e1000e`) and the 82576 (`igb`) besides virtio-net, through `dmaguard` (classes `E1000`, `IGB`: queue 0, 2048-byte buffers, ring bases and every descriptor checked, Kani-proven). `cargo xtask <command> --e1000e` or `--igb`: the whole QEMU suite passes on each card. A `nic` restart waits for the link, so `net` does not take it for a pulled cable.
 - `free` shows the slots in untyped pieces; `init` logs free slots at each server restart and a VM fault's FSR. `cargo xtask uefi [--assured]`. `crates/devtree`: what `init` and `sysinit` read from the device tree.
 
 ## the assured kernel, `sysinit`, the TCB

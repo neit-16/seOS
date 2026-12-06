@@ -20,7 +20,7 @@
 
 ### `drivers/e1000`: the 82574L and the 82576
 - One receive and one transmit queue of 64 descriptors; INTx. Legacy descriptors, except the 82576's receive ones (advanced, one buffer: `SRRCTL` set so, also on real hardware, where 000b would mean legacy).
-- The 82576 restarts autonegotiation after its reset; `net` sees the link come up through the link-change interrupt.
+- The 82576 restarts autonegotiation after its reset. `nic` waits up to 3 s for the link before it is ready: otherwise a driver restart looks to `net` like a pulled cable (DHCP again, the address dropped, connections cut; found by the SFTP step through a `nic0` restart). It takes its INTx line only after that wait, since a shared line waits for every holder (the disk's, ADR-24); the card cannot interrupt before `enable_interrupts`.
 - Receive buffer `i` belongs to descriptor `i` for good (2048 bytes); frames of 1536 bytes at most are sent.
 - The crate stays free of the system: a `Guard` trait (`write`, `object`, `sync`, `control`), as in `nvme` and `xhci`. `nic` implements it with `CAP_GUARD` calls.
 - **DMA region** (232 KiB, a 256 KiB piece, as virtio's): the two rings' shadows (a page each), then the buffers.
