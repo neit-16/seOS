@@ -1790,14 +1790,15 @@ impl Processes {
             match fault {
                 _ if !self.noisy.allow() => {}
                 sel4::Fault::VmFault(f) => log::warn!(
-                    "pid {pid} ({name}): {} at {:#x}, pc {:#x}; killed",
+                    "pid {pid} ({name}): {} at {:#x}, pc {:#x}, fsr {:#x}; killed",
                     if f.is_prefetch() {
                         "instruction fetch fault"
                     } else {
                         "data access fault"
                     },
                     f.addr(),
-                    f.ip()
+                    f.ip(),
+                    f.fsr()
                 ),
                 other => log::warn!("pid {pid} ({name}): {other:?}; killed"),
             }

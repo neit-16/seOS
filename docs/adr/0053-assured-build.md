@@ -41,7 +41,7 @@ Unchanged: EL1, patches 1, 2, 3 and 6. The gap to the verified configuration: th
 |---|---|
 | Boot, self-tests and the demo session (SSH, SFTP, wasi-testsuite on both engines, AOT, WASI 0.2 components, packet filters, module crashes, driver crashes and restarts, `dmatest`, mDNS) | PASS |
 | Disk check on the host, power button, power cut, power cut during writes, panic | PASS |
-| UEFI boot (EDK2 firmware) | **FAIL, not investigated:** `devices` faults on its GPIO page at its first start, under EDK2 + EL2 + TCG only; the usual build's UEFI test passes |
+| UEFI boot (EDK2 firmware) | **PASS**. It had failed: `devices` faulted on its GPIO page (FSR `0x92000010`, an external abort). With firmware and ACPI, QEMU makes an ACPI GED instead of the PL061 the built-in device tree describes; under TCG reading there aborts, under Hypervisor.framework it reads 0, so the usual build passed without a power button. The test boots QEMU's UEFI path with `acpi=off` |
 
 - seOS needs **no kernel change** to run: an unpatched seL4 17.0.0 at EL2 boots it.
 - **What had to change in seOS's tests, not its code:**

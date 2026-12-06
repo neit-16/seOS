@@ -1121,8 +1121,11 @@ const QEMU_QMP: &str = "127.0.0.1:45455";
 
 /// QEMU booting `disk` through UEFI: QEMU's own edk2 build (found in its data directory) runs
 /// `\EFI\BOOT\BOOTAA64.EFI`, as VirtualBox's firmware does. The firmware assigns the PCI BARs.
+/// `acpi=off`: with firmware and ACPI, QEMU makes an ACPI GED in place of the PL061
+/// the built-in device tree describes. `devices` then read nothing there: 0 under
+/// Hypervisor.framework, an external abort under TCG (the assured UEFI boot, ADR-53).
 fn qemu_efi(disk: &Path) -> Command {
-    let mut cmd = qemu_machine(disk, "");
+    let mut cmd = qemu_machine(disk, ",acpi=off");
     cmd.args(["-bios", "edk2-aarch64-code.fd"]);
     cmd
 }
