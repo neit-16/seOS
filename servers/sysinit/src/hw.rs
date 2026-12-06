@@ -1,14 +1,6 @@
 //! The hardware the servers drive, as `init` read it from the device tree and passed it in
 //! `sysinit`'s arguments (`key=hex:hex...`).
 
-#[derive(Clone, Copy)]
-pub struct Pcie {
-    pub ecam: u64,
-    pub mmio: u64,
-    pub mmio_len: u64,
-    pub irq: usize,
-}
-
 #[derive(Clone, Default)]
 pub struct Hw {
     /// The PL011's interrupt (`ui`); `None`: no serial port.
@@ -19,7 +11,7 @@ pub struct Hw {
     /// The PL061's address and interrupt, when it has a power button, and the button's pin.
     pub gpio: Option<(u64, usize)>,
     pub power: Option<u32>,
-    pub pcie: Option<Pcie>,
+    pub pcie: Option<crate::dtb::Pcie>,
     /// `fw_cfg`'s registers, for `ui`'s `ramfb`.
     pub fw_cfg: Option<u64>,
     /// virtio-mmio cards: registers and interrupt.
@@ -61,12 +53,7 @@ impl Hw {
         {
             (hw.gpio, hw.power) = (Some((g.paddr, spi)), Some(pin));
         }
-        hw.pcie = pcie(&dtb).map(|p| Pcie {
-            ecam: p.ecam,
-            mmio: p.mmio,
-            mmio_len: p.mmio_len,
-            irq: p.irq,
-        });
+        hw.pcie = pcie(&dtb);
         hw.fw_cfg = device(&dtb, "qemu,fw-cfg-mmio").map(|d| d.paddr);
         hw.mmio_nics = all(&dtb, "virtio,mmio")
             .iter()

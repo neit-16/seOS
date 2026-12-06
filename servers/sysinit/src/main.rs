@@ -19,6 +19,7 @@ mod res;
 
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use core::time::Duration;
 
 use abi::sysinit as si;
 use caps::{abs, cap};
@@ -26,6 +27,7 @@ use ipc::{Op, Request, Response, Status};
 use resource::{Error as ResError, Owner, Slot};
 use sel4::CapRights;
 
+use crate::guard::{GuardSide, open_window};
 use crate::res::Remote;
 
 libos::entry!(main);
@@ -102,7 +104,7 @@ pub struct Process {
     pub cnode: Slot,
     pub vspace: Slot,
     pub ep: Slot,
-    pub ntfn: Option<Slot>,
+    pub ntfn: Slot,
     /// Where the next `MAP_PCI` BAR goes, and the PCI functions it maps (bus mastering and INTx
     /// are turned off when it ends).
     pub mmio_next: usize,
@@ -172,6 +174,13 @@ pub fn send_only(dst: sel4::AbsoluteCPtr, ntfn: Slot, bits: u64) -> Result<(), S
     Ok(caps::send_only(dst, ntfn, abi::NOTIFY_BADGE | bits)?)
 }
 
+/// Slot `slot` of server CNode `cnode` replaced by a send cap to `ntfn` (`send_only`).
+pub fn give_send(cnode: Slot, slot: usize, ntfn: Slot, bits: u64) -> Result<(), SpawnError> {
+    let dst = slot_in(cnode, S, slot);
+    let _ = dst.delete();
+    send_only(dst, ntfn, bits)
+}
+
 /// The same in a new slot of `sysinit`'s own.
 pub fn send_cap(r: &mut Remote, ntfn: Slot, bits: u64) -> Result<Slot, SpawnError> {
     use caps::Alloc;
@@ -186,10 +195,6 @@ pub fn owner_of(index: usize) -> Owner {
 
 pub fn my_vspace() -> sel4::cap::VSpace {
     cap(si::CAP_VSPACE as Slot)
-}
-
-pub fn my_cnode() -> sel4::cap::CNode {
-    cap(si::CAP_CNODE as Slot)
 }
 
 pub fn log(line: &str) {
@@ -208,19 +213,8 @@ pub fn page() -> &'static abi::SysPage {
     unsafe { &*(si::PAGE_AT as *const abi::SysPage) }
 }
 
-pub fn counter() -> u64 {
-    let t: u64;
-    // SAFETY: reads a counter register the kernel lets EL0 read.
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t) };
-    t
-}
-
-pub fn counter_hz() -> u64 {
-    let hz: u64;
-    // SAFETY: as `counter`.
-    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz) };
-    hz
-}
+/// The notification bound to this thread (PCI lines, `dmaguard`'s reports, `init`'s events).
+pub const NTFN: Slot = abi::CAP_NOTIFICATION as Slot;
 
 /// What `sysinit` keeps.
 pub struct Sys {
@@ -236,25 +230,26 @@ pub struct Sys {
     pub guard: guard::GuardState,
     pub pci: pci::PciState,
     pub kept: bring::Kept,
-    /// The notification bound to this thread (PCI lines, `dmaguard`'s reports, `init`'s events).
-    pub ntfn: Slot,
     /// The `/sbin/net` image is at `init`: `net` may start.
     pub net_image: bool,
     /// Test builds: the victim page of `dmatest` and its checksum.
     pub dma_victim: Option<(Slot, u64)>,
     /// When each kind started lately (`start`'s loop guard).
-    pub starts: alloc::collections::BTreeMap<u64, Vec<u64>>,
+    pub starts: alloc::collections::BTreeMap<u64, Vec<Duration>>,
 }
 
 impl Sys {
-    /// Asks `init` for server `kind` with `strings` and fills it in with `extra`; the caller
-    /// wires it to its peers, then starts it (`run`).
+    /// Asks `init` for server `kind` with `strings` and fills it in with `extra`: given a
+    /// `dmaguard` window of `class` when asked and one is free (`None`: the device is driven
+    /// directly). The caller wires it to its peers, then starts it (`run`).
     pub fn create(
         &mut self,
         kind: Kind,
         strings: &[&str],
-        extra: impl FnOnce(&mut Remote, &mut Built) -> Result<(), SpawnError>,
+        class: Option<u64>,
+        extra: impl FnOnce(&mut Remote, &mut Built, Option<GuardSide>) -> Result<(), SpawnError>,
     ) -> Result<usize, SpawnError> {
+        let side = class.and(self.free_window());
         let mut len = 0;
         let shm = abi::SHM_INIT as *mut u8;
         for a in strings {
@@ -294,7 +289,7 @@ impl Sys {
             cnode: b.cnode,
             vspace: (at + si::CHILD_VSPACE) as Slot,
             ep: b.ep,
-            ntfn: Some(b.ntfn),
+            ntfn: b.ntfn,
             mmio_next: abi::MMIO,
             pci: Vec::new(),
             window: None,
@@ -310,7 +305,10 @@ impl Sys {
                 si::CAP_SELF_EP as Slot,
                 ipc::badge(index as u64, 0),
             )?;
-            extra(r, &mut b)
+            if let (Some(class), Some(g)) = (class, side) {
+                open_window(r, &b, g, class)?;
+            }
+            extra(r, &mut b, side)
         });
         if let Err(e) = filled {
             // Gone without counting as a crash (no restart for it); a window it opened too.
@@ -325,6 +323,7 @@ impl Sys {
             res::with(|r| r.end_owner(owner_of(index)));
             return Err(e);
         }
+        self.set_window(index, side);
         Ok(index)
     }
 
@@ -338,9 +337,9 @@ impl Sys {
             .map_err(SpawnError::Init)
     }
 
-    /// Server `index` ended with `code` (`init` freed it): what was its goes, and `init`'s
+    /// Server `index` ended (`init` freed it): what was its goes, and `init`'s
     /// service order says whether it starts again (`EVENT_START`).
-    fn ended(&mut self, index: usize, code: i64) {
+    fn ended(&mut self, index: usize) {
         let Some(p) = self.procs.get_mut(index).and_then(Option::take) else {
             return;
         };
@@ -359,23 +358,21 @@ impl Sys {
             }
             r.end_owner(owner_of(index));
         });
-        let mut slot = |k: usize| match k {
-            _ if Some(index) == self.ui => self.ui = None,
-            _ if Some(index) == self.devices => self.devices = None,
-            _ if Some(index) == self.fs => self.fs = None,
-            _ if Some(index) == self.net => self.net = None,
-            _ if Some(index) == self.blk => self.blk = None,
-            _ if Some(index) == self.usb => self.usb = None,
-            _ => {}
-        };
-        slot(index);
-        for n in self.nics.iter_mut() {
-            if *n == Some(index) {
-                *n = None;
+        let singles = [
+            &mut self.ui,
+            &mut self.devices,
+            &mut self.fs,
+            &mut self.net,
+            &mut self.blk,
+            &mut self.usb,
+        ];
+        for s in singles.into_iter().chain(self.nics.iter_mut()) {
+            if *s == Some(index) {
+                *s = None;
             }
         }
         if p.kind == Kind::Dmaguard {
-            self.guard_ended(index, code);
+            self.guard_ended();
         }
     }
 
@@ -388,14 +385,13 @@ impl Sys {
                 return;
             }
             let e = &pg.events[tail as usize % si::EVENTS];
-            let (kind, index, code) = (
+            let (kind, index) = (
                 e.kind.load(Ordering::Relaxed),
                 e.index.load(Ordering::Relaxed) as usize,
-                e.code.load(Ordering::Relaxed),
             );
             pg.tail.store(tail.wrapping_add(1), Ordering::Release);
             match kind {
-                si::EVENT_ENDED => self.ended(index, code),
+                si::EVENT_ENDED => self.ended(index),
                 si::EVENT_START => self.start(index as u64),
                 si::EVENT_DMA_TEST => self.dma_test(index as u64),
                 si::EVENT_DMA_CHECK => self.dma_check(),
@@ -431,9 +427,9 @@ impl Sys {
             return;
         }
         // More than 10 starts of one kind in 10 s: a loop, not a recovery. It stays down.
-        let now = counter();
+        let now = libos::now();
         let starts = self.starts.entry(code).or_default();
-        starts.retain(|&t| now - t < 10 * counter_hz());
+        starts.retain(|&t| now - t < Duration::from_secs(10));
         starts.push(now);
         if starts.len() > 10 {
             say!("server {code:#x} started 10 times in 10 s; not again");
@@ -491,7 +487,7 @@ fn main(args: libos::Args) -> i64 {
     // SAFETY: init maps this thread's IPC buffer there; the sel4 crate's calls use it.
     sel4::set_ipc_buffer(unsafe { &mut *(abi::IPC_BUFFER as *mut sel4::IpcBuffer) });
     caps::set_cnode(si::CAP_CNODE as Slot);
-    res::init(0);
+    res::init();
     let mut sys = Sys {
         procs: Vec::new(),
         hw: hw::Hw::from_args(&args),
@@ -505,7 +501,6 @@ fn main(args: libos::Args) -> i64 {
         guard: guard::GuardState::default(),
         pci: pci::PciState::default(),
         kept: bring::Kept::default(),
-        ntfn: abi::CAP_NOTIFICATION as Slot,
         net_image: false,
         dma_victim: None,
         starts: alloc::collections::BTreeMap::new(),

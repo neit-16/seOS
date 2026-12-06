@@ -188,8 +188,23 @@ pub fn map_new(
     Ok(frame)
 }
 
-/// Maps copies of `frames` (owned by someone else) into `vspace` from `at` on, read-write; the
-/// copies belong to `owner`.
+/// Maps a copy of `frame` (owned by someone else) into `vspace` at `vaddr`; the copy belongs to
+/// `owner`. Returns the copy.
+pub fn map_copy(
+    r: &mut impl Alloc,
+    owner: Owner,
+    vspace: sel4::cap::VSpace,
+    frame: Slot,
+    vaddr: usize,
+    rights: Rights,
+) -> Result<Slot, Error> {
+    let copy = r.alloc_copy(owner)?;
+    abs(copy).copy(&abs(frame), CapRights::all()).map_err(err)?;
+    map(r, owner, vspace, copy, vaddr, rights)?;
+    Ok(copy)
+}
+
+/// Maps copies of `frames` into `vspace` from `at` on, read-write (`map_copy`).
 pub fn map_copies(
     r: &mut impl Alloc,
     owner: Owner,
@@ -198,9 +213,7 @@ pub fn map_copies(
     at: usize,
 ) -> Result<(), Error> {
     for (k, &frame) in frames.iter().enumerate() {
-        let copy = r.alloc_copy(owner)?;
-        abs(copy).copy(&abs(frame), CapRights::all()).map_err(err)?;
-        map(r, owner, vspace, copy, at + k * 4096, Rights::RW)?;
+        map_copy(r, owner, vspace, frame, at + k * 4096, Rights::RW)?;
     }
     Ok(())
 }

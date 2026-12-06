@@ -7,15 +7,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use abi::{PAGE, sysinit as si};
-use caps::{Alloc, Rights, abs, cap, map, map_copies};
+use caps::{Alloc, Rights, abs, cap, map, map_copies, map_copy};
 use resource::Slot;
-use sel4::{CapRights, FrameObjectType};
+use sel4::FrameObjectType;
 
-use crate::guard::{guard_map, guard_table, open_window};
+use crate::guard::{guard_map, guard_mmio, guard_table};
 use crate::res::{self, ROOT, Remote};
-use crate::{
-    Built, Kind, S, SpawnError, Sys, kernel, my_vspace, owner_of, say, send_only, slot_in,
-};
+use crate::{Built, Kind, SpawnError, Sys, give_send, kernel, my_vspace, owner_of, say, send_only};
 
 /// Where `sysinit` maps the pages it keeps.
 pub const SYS_BLK_PAGE: usize = 0x62_0000_4000;
@@ -40,9 +38,6 @@ pub struct Kept {
     pub ui_irq: Option<Slot>,
     pub gpio_irq: Option<Slot>,
     pub rtc_irq: Option<Slot>,
-    /// The ECAM pages of bus 0 (one per function).
-    pub ecam: Vec<Slot>,
-    pub mapped: bool,
 }
 
 /// A card a `nic` drives: a PCI function, or a virtio-mmio transport (registers' address, their
@@ -121,29 +116,39 @@ impl Sys {
     }
 
     /// The device tree's virtio-mmio transports: QEMU lists 32 whether or not a device sits
-    /// behind them, so each one's registers are read (magic, device ID 1 = network). A card
-    /// keeps its registers' page (several transports share one) and an IRQ handler.
+    /// behind them, so each one's registers are read (magic, device ID 1 = network), a page of
+    /// them at a time. A card keeps its registers' page (several transports share one) and an
+    /// IRQ handler.
     fn find_mmio_nics(&mut self) -> Result<(), SpawnError> {
         const MAGIC: u32 = 0x7472_6976; // "virt"
-        let mut pages: Vec<(u64, Slot)> = Vec::new();
-        for &(pa, spi) in &self.hw.mmio_nics.clone() {
-            let base = pa & !(PAGE as u64 - 1);
-            let page = match pages.iter().find(|p| p.0 == base) {
-                Some(&(_, page)) => page,
-                None => {
-                    let blueprint = FrameObjectType::GRANULE.blueprint();
-                    let page = res::with(|r| r.alloc_device(ROOT, blueprint, base))?;
-                    pages.push((base, page));
-                    page
-                }
-            };
-            let off = (pa - base) as usize;
-            // SAFETY: the page holds the transport; magic and device ID are 32-bit registers at
-            // offsets 0 and 8.
-            let read =
-                |va: usize, at: usize| unsafe { ((va + off + at) as *const u32).read_volatile() };
-            let (magic, id) = Sys::on_page(page, true, |va| (read(va, 0), read(va, 8)))?;
-            if magic == MAGIC && id == 1 {
+        let nics = self.hw.mmio_nics.clone();
+        let base = |pa: u64| pa & !(PAGE as u64 - 1);
+        let mut bases: Vec<u64> = Vec::new();
+        for &(pa, _) in &nics {
+            if !bases.contains(&base(pa)) {
+                bases.push(base(pa));
+            }
+        }
+        for b in bases {
+            let page = res::with(|r| r.alloc_device(ROOT, b))?;
+            let here: Vec<(u64, usize)> = nics
+                .iter()
+                .copied()
+                .filter(|&(pa, _)| base(pa) == b)
+                .collect();
+            let found: Vec<bool> = Sys::on_page(page, true, |va| {
+                here.iter()
+                    .map(|&(pa, _)| {
+                        let at = va + (pa - b) as usize;
+                        // SAFETY: the page holds the transport; magic and device ID are 32-bit
+                        // registers at offsets 0 and 8.
+                        let read =
+                            |off: usize| unsafe { ((at + off) as *const u32).read_volatile() };
+                        read(0) == MAGIC && read(8) == 1
+                    })
+                    .collect()
+            })?;
+            for (&(pa, spi), _) in here.iter().zip(found).filter(|(_, net)| *net) {
                 say!("virtio-mmio: network card at {pa:#x}, interrupt {spi}");
                 let irq = res::with(|r| r.irq(spi))?;
                 self.kept.nic_cards.push(NicCard::Mmio { pa, page, irq });
@@ -171,8 +176,8 @@ impl Sys {
         }
         let irq = self.kept.ui_irq;
         // ADR-51: its screen through dmaguard (ramfb's record holds an address).
-        let side = fw_cfg.and(self.free_window());
-        let ui = self.create(Kind::Ui, &strings, |r, p| {
+        let class = fw_cfg.map(|_| abi::dmaguard::RAMFB);
+        let ui = self.create(Kind::Ui, &strings, class, |r, p, side| {
             let owner = owner_of(p.index);
             map_copies(
                 r,
@@ -183,20 +188,9 @@ impl Sys {
             )?;
             if let (Some(pa), Some(g)) = (fw_cfg, side) {
                 // The registers are dmaguard's alone; ui asks it (RAMFB_SHOW).
-                use abi::dmaguard as d;
-                open_window(r, p, g, d::RAMFB)?;
-                let regs = r.alloc_device(ROOT, FrameObjectType::GRANULE.blueprint(), pa)?;
+                let regs = r.alloc_device(ROOT, pa)?;
                 r.windows[g.window].push(regs); // freed with the window
-                guard_map(
-                    r,
-                    g,
-                    regs,
-                    d::W_BAR + d::BAR_MMIO * d::BAR_SPAN,
-                    Rights::Device,
-                )?;
-                let w = &guard_table().windows[g.window];
-                w.bar_pa[d::BAR_MMIO].store(pa, Ordering::Relaxed);
-                w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
+                guard_mmio(r, g, regs, pa)?;
             }
             match irq {
                 Some(irq) => bind_irq_as(r, p, irq, abi::CAP_IRQ, abi::NOTIFY_IRQ),
@@ -204,7 +198,6 @@ impl Sys {
             }
         })?;
         self.ui = Some(ui);
-        self.set_window(ui, side);
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
         let _ = self.connect_usb();
@@ -232,25 +225,15 @@ impl Sys {
             .chain(pci_args.iter().flatten().map(|s| s.as_str()))
             .collect();
         let (gpio_irq, rtc_irq) = (self.kept.gpio_irq, self.kept.rtc_irq);
-        let fs_ntfn = self
-            .fs
-            .and_then(|f| self.procs[f].as_ref())
-            .and_then(|p| p.ntfn);
-        let net_ntfn = self
-            .net
-            .and_then(|n| self.procs[n].as_ref())
-            .and_then(|p| p.ntfn);
+        let ntfn_of = |s: Option<usize>| s.and_then(|i| self.procs[i].as_ref()).map(|p| p.ntfn);
+        let (fs_ntfn, net_ntfn) = (ntfn_of(self.fs), ntfn_of(self.net));
         let mut ecam = Vec::new();
         let kept_ecam = self.pci.ecam.clone();
-        let side = self.free_window();
-        let devices = self.create(Kind::Devices, &strings, |r, p| {
+        // ADR-51: its virtio-rng goes through dmaguard.
+        let class = Some(abi::dmaguard::VIRTIO_PCI);
+        let devices = self.create(Kind::Devices, &strings, class, |r, p, _| {
             let owner = owner_of(p.index);
-            // ADR-51: its virtio-rng goes through dmaguard.
-            if let Some(g) = side {
-                open_window(r, p, g, abi::dmaguard::VIRTIO_PCI)?;
-            }
-            let device = FrameObjectType::GRANULE.blueprint();
-            let frame = r.alloc_device(owner, device, hw.rtc)?;
+            let frame = r.alloc_device(owner, hw.rtc)?;
             map(r, owner, p.vspace, frame, abi::RTC, Rights::Device)?;
             // Its own wake-ups carry NOTIFY_TIMER.
             let _ = p.slot(abi::CAP_NOTIFICATION).delete();
@@ -260,7 +243,7 @@ impl Sys {
                 abi::NOTIFY_BADGE | abi::NOTIFY_TIMER,
             )?;
             if let (Some((paddr, _)), Some(irq)) = (hw.gpio, gpio_irq) {
-                let frame = r.alloc_device(owner, device, paddr)?;
+                let frame = r.alloc_device(owner, paddr)?;
                 map(r, owner, p.vspace, frame, abi::GPIO, Rights::Device)?;
                 bind_irq_as(r, p, irq, abi::CAP_IRQ, abi::NOTIFY_IRQ)?;
             }
@@ -274,16 +257,12 @@ impl Sys {
                     let frame = match kept_ecam.get(k) {
                         Some(&f) => f,
                         None => {
-                            let f = r.alloc_device(ROOT, device, pcie.ecam + off as u64)?;
+                            let f = r.alloc_device(ROOT, pcie.ecam + off as u64)?;
                             ecam.push(f);
                             f
                         }
                     };
-                    let copy = r.alloc_copy(owner)?;
-                    abs(copy)
-                        .copy(&abs(frame), CapRights::all())
-                        .map_err(kernel)?;
-                    map(r, owner, p.vspace, copy, abi::ECAM + off, Rights::Device)?;
+                    map_copy(r, owner, p.vspace, frame, abi::ECAM + off, Rights::Device)?;
                 }
             }
             if let Some(net_ntfn) = net_ntfn {
@@ -295,7 +274,6 @@ impl Sys {
             Ok(())
         })?;
         self.pci.ecam.extend(ecam);
-        self.set_window(devices, side);
         self.devices = Some(devices);
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
@@ -313,13 +291,11 @@ impl Sys {
         if self.hw.selftest {
             fs_args.push("--selftest");
         }
-        let fs = self.create(Kind::Fs, &fs_args, |r, p| {
+        let fs = self.create(Kind::Fs, &fs_args, None, |r, p, _| {
             let owner = owner_of(p.index);
             map_copies(r, owner, p.vspace, &[blk_page], abi::blk::PAGE_AT)?;
             map_copies(r, owner, p.vspace, &region, abi::DMA)?;
-            let alarm = slot_in(devices_cnode, S, abi::CAP_ALARM);
-            let _ = alarm.delete();
-            send_only(alarm, p.ntfn, abi::NOTIFY_TIMER)
+            give_send(devices_cnode, abi::CAP_ALARM, p.ntfn, abi::NOTIFY_TIMER)
         })?;
         self.fs = Some(fs);
         let wired = self.connect_blk();
@@ -358,15 +334,13 @@ impl Sys {
         }
         let regions = self.kept.nic_regions.clone();
         let ports = alloc::format!("ports={}", regions.len());
-        let net = self.create(Kind::Net, &["net", &ports], |r, p| {
+        let net = self.create(Kind::Net, &["net", &ports], None, |r, p, _| {
             let owner = owner_of(p.index);
             for (i, frames) in regions.iter().enumerate() {
                 let at = abi::nic::PORTS + i * abi::nic::STRIDE;
                 map_copies(r, owner, p.vspace, frames, at)?;
             }
-            let alarm = slot_in(devices_cnode, S, abi::CAP_NET_ALARM);
-            let _ = alarm.delete();
-            send_only(alarm, p.ntfn, abi::NOTIFY_TIMER)
+            give_send(devices_cnode, abi::CAP_NET_ALARM, p.ntfn, abi::NOTIFY_TIMER)
         })?;
         self.net = Some(net);
         // The running cards first, then net, then new cards (each runs once wired to net).
@@ -427,12 +401,11 @@ impl Sys {
     /// zone in `dmaguard`.
     pub fn start_blk(&mut self) -> Result<(), SpawnError> {
         let (page, region) = self.disk_shared()?;
-        let side = self.free_window();
-        let blk = self.create(Kind::Blk, &["blk"], |r, p| {
+        let class = Some(abi::dmaguard::NVME);
+        let blk = self.create(Kind::Blk, &["blk"], class, |r, p, side| {
             let owner = owner_of(p.index);
             map_copies(r, owner, p.vspace, &[page], abi::blk::PAGE_AT)?;
             if let Some(g) = side {
-                open_window(r, p, g, abi::dmaguard::NVME)?;
                 let (pa, len) = (
                     blk_page().dma_pa.load(Ordering::Relaxed),
                     blk_page().dma_len.load(Ordering::Relaxed) as usize,
@@ -447,7 +420,6 @@ impl Sys {
             }
             Ok(map_copies(r, owner, p.vspace, &region, abi::DMA)?)
         })?;
-        self.set_window(blk, side);
         self.blk = Some(blk);
         let wired = self.connect_blk();
         self.run(blk)?;
@@ -462,28 +434,16 @@ impl Sys {
         };
         let b = self.procs[blk].as_ref().unwrap();
         let f = self.procs[fs].as_ref().unwrap();
-        let pairs = [
-            (f.cnode, b.ntfn, abi::blk::NOTIFY_REQ),
-            (b.cnode, f.ntfn, abi::blk::NOTIFY_DONE),
-        ];
-        for (cnode, ntfn, bit) in pairs {
-            let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
-            let s = slot_in(cnode, S, abi::blk::CAP_PEER);
-            let _ = s.delete();
-            send_only(s, ntfn, bit)?;
-        }
-        Ok(())
+        give_send(f.cnode, abi::blk::CAP_PEER, b.ntfn, abi::blk::NOTIFY_REQ)?;
+        give_send(b.cnode, abi::blk::CAP_PEER, f.ntfn, abi::blk::NOTIFY_DONE)
     }
 
     /// `usb` (ADR-49): the controller through `dmaguard`, the page of input events.
     pub fn start_usb(&mut self) -> Result<(), SpawnError> {
-        let side = self.free_window();
-        let usb = self.create(Kind::Usb, &["usb"], |r, p| {
+        // ADR-51: the controller goes through dmaguard.
+        let class = Some(abi::dmaguard::XHCI);
+        let usb = self.create(Kind::Usb, &["usb"], class, |r, p, _| {
             let owner = owner_of(p.index);
-            // ADR-51: the controller goes through dmaguard.
-            if let Some(g) = side {
-                open_window(r, p, g, abi::dmaguard::XHCI)?;
-            }
             Ok(map_copies(
                 r,
                 owner,
@@ -492,7 +452,6 @@ impl Sys {
                 abi::usb::PAGE_AT,
             )?)
         })?;
-        self.set_window(usb, side);
         self.usb = Some(usb);
         // A usb that just ended (its end not yet handled here) cannot be reached: the next
         // one connects when it starts.
@@ -505,22 +464,18 @@ impl Sys {
         let Some(usb) = self.usb else {
             return Ok(());
         };
-        let u = self.procs[usb].as_ref().unwrap();
-        let (usb_cnode, usb_ntfn) = (u.cnode, u.ntfn.ok_or(SpawnError::NoSuchProgram)?);
-        let mut pairs = Vec::new();
-        if let Some(ui) = self.ui
-            && let Some(ntfn) = self.procs[ui].as_ref().unwrap().ntfn
-        {
-            pairs.push((usb_cnode, abi::usb::CAP_UI, ntfn, abi::NOTIFY_USB));
+        let proc = |i: usize| self.procs[i].as_ref().unwrap();
+        let u = proc(usb);
+        if let Some(ui) = self.ui {
+            give_send(u.cnode, abi::usb::CAP_UI, proc(ui).ntfn, abi::NOTIFY_USB)?;
         }
         if let Some(devices) = self.devices {
-            let cnode = self.procs[devices].as_ref().unwrap().cnode;
-            pairs.push((cnode, abi::CAP_USB_ALARM, usb_ntfn, abi::NOTIFY_TIMER));
-        }
-        for (cnode, slot, ntfn, bit) in pairs {
-            let s = slot_in(cnode, S, slot);
-            let _ = s.delete();
-            send_only(s, ntfn, bit)?;
+            give_send(
+                proc(devices).cnode,
+                abi::CAP_USB_ALARM,
+                u.ntfn,
+                abi::NOTIFY_TIMER,
+            )?;
         }
         Ok(())
     }
@@ -538,50 +493,36 @@ impl Sys {
             NicCard::Mmio { pa, .. } => alloc::format!("mmio={pa:x}"),
         };
         let frames = self.kept.nic_regions[i].clone();
-        let side = self.free_window();
         let class = match card {
             NicCard::Pci(_) => abi::dmaguard::VIRTIO_PCI,
             NicCard::Mmio { .. } => abi::dmaguard::VIRTIO_MMIO,
         };
-        let nic = self.create(Kind::Nic(i as u8), &["nic", &bus], |r, p| {
-            let owner = owner_of(p.index);
-            map_copies(r, owner, p.vspace, &frames, abi::nic::REGION)?;
-            if let Some(g) = side {
-                open_window(r, p, g, class)?;
-            }
-            if let NicCard::Mmio { pa, page, irq } = card {
-                // Its registers, and its interrupt line (one per transport, not shared).
-                let regs = r.alloc_copy(owner)?;
-                abs(regs)
-                    .copy(&abs(page), CapRights::all())
-                    .map_err(kernel)?;
-                let rights = if side.is_some() {
-                    Rights::DeviceRO
-                } else {
-                    Rights::Device
-                };
-                map(r, owner, p.vspace, regs, abi::nic::MMIO, rights)?;
-                if let Some(g) = side {
-                    use abi::dmaguard as d;
-                    guard_map(
-                        r,
-                        g,
-                        page,
-                        d::W_BAR + d::BAR_MMIO * d::BAR_SPAN,
-                        Rights::Device,
-                    )?;
-                    let w = &guard_table().windows[g.window];
-                    // The transport's own address: its registers start there in the page.
-                    w.bar_pa[d::BAR_MMIO].store(pa, Ordering::Relaxed);
-                    w.bar_len[d::BAR_MMIO].store(PAGE as u64, Ordering::Release);
+        let nic = self.create(
+            Kind::Nic(i as u8),
+            &["nic", &bus],
+            Some(class),
+            |r, p, side| {
+                let owner = owner_of(p.index);
+                map_copies(r, owner, p.vspace, &frames, abi::nic::REGION)?;
+                if let NicCard::Mmio { pa, page, irq } = card {
+                    // Its registers, and its interrupt line (one per transport, not shared).
+                    let rights = if side.is_some() {
+                        Rights::DeviceRO
+                    } else {
+                        Rights::Device
+                    };
+                    map_copy(r, owner, p.vspace, page, abi::nic::MMIO, rights)?;
+                    if let Some(g) = side {
+                        // The transport's own address: its registers start there in the page.
+                        guard_mmio(r, g, page, pa)?;
+                    }
+                    bind_irq_as(r, p, irq, abi::CAP_IRQ, abi::NOTIFY_IRQ)?;
+                    // A line left masked by a driver that ended before acknowledging it.
+                    let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
                 }
-                bind_irq_as(r, p, irq, abi::CAP_IRQ, abi::NOTIFY_IRQ)?;
-                // A line left masked by a driver that ended before acknowledging it.
-                let _ = cap::<sel4::cap_type::IrqHandler>(irq).irq_handler_ack();
-            }
-            Ok(())
-        })?;
-        self.set_window(nic, side);
+                Ok(())
+            },
+        )?;
         self.nics[i] = Some(nic);
         let wired = self.connect_nic(i);
         self.run(nic)?;
@@ -595,27 +536,18 @@ impl Sys {
         };
         let n = self.procs[nic].as_ref().unwrap();
         let t = self.procs[net].as_ref().unwrap();
-        let pairs = [
-            (
-                t.cnode,
-                abi::nic::CAP_FIRST + i,
-                n.ntfn,
-                abi::nic::NOTIFY_TX,
-            ),
-            (
-                n.cnode,
-                abi::nic::CAP_NET,
-                t.ntfn,
-                abi::nic::NOTIFY_FIRST << i,
-            ),
-        ];
-        for (cnode, slot, ntfn, bit) in pairs {
-            let ntfn = ntfn.ok_or(SpawnError::NoSuchProgram)?;
-            let s = slot_in(cnode, S, slot);
-            let _ = s.delete();
-            send_only(s, ntfn, bit)?;
-        }
-        Ok(())
+        give_send(
+            t.cnode,
+            abi::nic::CAP_FIRST + i,
+            n.ntfn,
+            abi::nic::NOTIFY_TX,
+        )?;
+        give_send(
+            n.cnode,
+            abi::nic::CAP_NET,
+            t.ntfn,
+            abi::nic::NOTIFY_FIRST << i,
+        )
     }
 
     /// Runs `f` with frame `page` mapped here (at `SCRATCH`; its address is passed).
@@ -625,12 +557,8 @@ impl Sys {
         f: impl FnOnce(usize) -> R,
     ) -> Result<R, SpawnError> {
         res::with(|r| -> Result<R, SpawnError> {
-            let copy = r.alloc_copy(ROOT)?;
-            abs(copy)
-                .copy(&abs(page), CapRights::all())
-                .map_err(kernel)?;
             let rights = if device { Rights::Device } else { Rights::RW };
-            map(r, ROOT, my_vspace(), copy, SCRATCH, rights)?;
+            let copy = map_copy(r, ROOT, my_vspace(), page, SCRATCH, rights)?;
             let out = f(SCRATCH);
             cap::<sel4::cap_type::UnspecifiedPage>(copy)
                 .frame_unmap()

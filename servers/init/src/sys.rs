@@ -108,7 +108,6 @@ impl Processes {
                     .mint(&abs(p.cnode), CapRights::all(), guard.into_word())
                     .map_err(kernel)?;
                 p.copy(si::CAP_VSPACE, p.vspace_slot)?;
-                p.copy(si::CAP_TCB, p.tcb)?;
                 p.copy(si::CAP_SELF_EP, p.ep)?;
                 p.copy(si::CAP_HID_PAGE, hid)?;
                 p.copy(si::CAP_DEV_PAGE, page)?;
@@ -276,18 +275,6 @@ impl Processes {
                 d.copy(&abs(irq), CapRights::all()).map_err(kernel)?;
                 Ok(0)
             }
-            abi::init::OBJ_FAULT => {
-                let index = offset as usize;
-                owner(offset)?;
-                let d = dst(len);
-                d.mint(
-                    &abs(self.ep),
-                    CapRights::new(true, false, false, true),
-                    abi::FAULT_BADGE | index as u64,
-                )
-                .map_err(kernel)?;
-                Ok(0)
-            }
             abi::init::OBJ_FREE => {
                 let s = offset as Slot;
                 let k = self
@@ -402,7 +389,6 @@ impl Processes {
                 for (k, src) in [
                     (si::CHILD_CNODE, p.cnode),
                     (si::CHILD_VSPACE, p.vspace_slot),
-                    (si::CHILD_TCB, p.tcb),
                     (si::CHILD_EP, p.ep),
                     (si::CHILD_NTFN, ntfn),
                 ] {

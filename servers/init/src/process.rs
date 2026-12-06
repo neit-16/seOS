@@ -611,16 +611,10 @@ impl Processes {
     /// The page of input events `usb` and `ui` share (ADR-49), made the first time either starts
     /// and kept for good, so events and the ring's positions outlive a restart of either.
     pub(crate) fn hid_page(&mut self) -> Result<Slot, SpawnError> {
-        if let Some(page) = self.hid_page {
-            return Ok(page);
+        if self.hid_page.is_none() {
+            self.hid_page = Some(self.kept_page(INIT_HID_PAGE)?);
         }
-        let page = res::with(|r| -> Result<Slot, SpawnError> {
-            let page = r.alloc(ROOT, FrameObjectType::GRANULE.blueprint())?;
-            vspace::map(r, ROOT, VSPACE.cap(), page, INIT_HID_PAGE, Rights::RW)?;
-            Ok(page)
-        })?;
-        self.hid_page = Some(page);
-        Ok(page)
+        Ok(self.hid_page.unwrap())
     }
 
     /// Programs connected to the `usb` before (USB pipes): their handles and sessions again.

@@ -4213,11 +4213,11 @@ fn drive(
                     cursor = out.len();
                 }
                 let us = worst.as_micros() as u64;
-                let limit = &(limit * tcg_factor());
+                let limit = limit * tcg_factor();
                 out.push_str(&format!(
                     "\n[xtask] METRIC key_echo_us={us} (limit {limit})\n"
                 ));
-                if us > *limit {
+                if us > limit {
                     result = Err(format!("a key took {us} µs to be echoed (limit {limit})"));
                     break 'steps;
                 }
@@ -4243,10 +4243,10 @@ fn drive(
                         }
                     }
                 };
-                if max > limit * tcg_factor() {
+                let limit = limit * tcg_factor();
+                if max > limit {
                     result = Err(format!(
-                        "ping's slowest reply took {max} µs (limit {})",
-                        limit * tcg_factor()
+                        "ping's slowest reply took {max} µs (limit {limit})"
                     ));
                     break 'steps;
                 }

@@ -26,7 +26,7 @@
 
 ### How a server is made
 1. `sysinit` asks `SERVER_NEW` (kind, arguments in its session page). `init` builds it from the image it holds, binds its notification, gives it a console, its sessions and `init`'s links, and copies its CNode, VSpace, TCB, endpoint and notification to `sysinit`'s slots `child(index)`. The server waits.
-2. `sysinit` fills in the rest with objects it asks `init` for, each charged to the server it is for or to `sysinit` (`OBJ_NEW` frames, `OBJ_DEVICE`, `OBJ_PIECE` contiguous frames, `OBJ_IRQ`, `OBJ_PT` page tables, `OBJ_FAULT`). seL4 copies no unmapped page-table cap, so page tables are mapped by `init` (`OBJ_PT`).
+2. `sysinit` fills in the rest with objects it asks `init` for, each charged to the server it is for or to `sysinit` (`OBJ_NEW` frames, `OBJ_DEVICE`, `OBJ_PIECE` contiguous frames, `OBJ_IRQ`, `OBJ_PT` page tables). seL4 copies no unmapped page-table cap, so page tables are mapped by `init` (`OBJ_PT`).
 3. `SERVER_RUN`: `init` starts it and joins programs' sessions with it. If step 2 fails, `SERVER_DROP`: freed, not a crash.
 
 ### `sysinit`'s CSpace and memory
