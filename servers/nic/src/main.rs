@@ -1,5 +1,5 @@
 //! `nic` (ADR-35): the driver of one network card, a process of its own; `init`
-//! starts one per card: virtio-net (PCI or MMIO), or Intel 82574L (`e1000e`). Frames go to and from `net` through the card's shared region
+//! starts one per card: virtio-net (PCI or MMIO), or Intel 82574L or 82576. Frames go to and from `net` through the card's shared region
 //! (`abi::NicPage` and two rings); `net` keeps TCP/IP, the firewall, capture and loopback. If
 //! `nic` crashes, `init` starts it again and TCP sends again what was lost.
 #![no_std]
@@ -227,11 +227,26 @@ fn start_pci(bdf: u16) -> Result<Dev, String> {
 fn start_intel(dev: &abi::PciInfo) -> Result<Dev, String> {
     let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
     let dma_pa = libos::sys::dma_alloc(e1000::AREA).map_err(|e| alloc::format!("DMA: {e:?}"))?;
-    // The line first: once the card can interrupt, its driver must be there to answer (the
-    // line may be shared with the disk, ADR-24).
+    let model = if dev.device == abi::nic::IGB {
+        e1000::Model::Igb
+    } else {
+        e1000::Model::E1000e
+    };
+    let card = e1000::E1000::new(Guarded, model, regs, abi::DMA, dma_pa)
+        .map_err(|e| alloc::format!("Intel {:04x}: {e}", dev.device))?;
+    // The 82576's reset takes its link down until autonegotiation ends (500 ms on QEMU, a few
+    // seconds on hardware): a driver restart must not look to `net` like a pulled cable (it
+    // would start DHCP again and drop connections). A link still down after 3 s is reported so.
+    for _ in 0..30 {
+        if card.link_up() {
+            break;
+        }
+        let _ = libos::sleep(core::time::Duration::from_millis(100));
+    }
+    // The line only now: a shared one (the disk's, ADR-24) waits for every holder to answer, so
+    // it must not be held during the wait. The card cannot interrupt yet (all masked since its
+    // reset, until `enable_interrupts`).
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
-    let card = e1000::E1000::new(Guarded, regs, abi::DMA, dma_pa)
-        .map_err(|e| alloc::format!("e1000e: {e}"))?;
     Ok(Dev::Intel(card))
 }
 

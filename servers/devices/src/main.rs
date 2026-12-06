@@ -553,7 +553,7 @@ fn main(args: libos::Args) -> i64 {
     // The network cards, for init to start a `nic` for each.
     let cards = list.iter().filter(|d| {
         d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1041)
-            || d.vendor == abi::nic::INTEL && d.device == abi::nic::E1000E
+            || d.vendor == abi::nic::INTEL && matches!(d.device, abi::nic::E1000E | abi::nic::IGB)
     });
     for (slot, card) in dev_page().nics.iter().zip(cards) {
         slot.store(card.bdf as u32 + 1, Ordering::Release);

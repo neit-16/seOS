@@ -500,15 +500,15 @@ impl Sys {
                     .ecam
                     .get(bdf as usize)
                     .ok_or(SpawnError::NoSuchProgram)?;
-                // SAFETY: `at` maps the function's configuration page; the vendor is its
-                // first 16-bit register.
-                let vendor = Sys::on_page(page, true, |at| unsafe {
-                    core::ptr::read_volatile(at as *const u16)
+                // SAFETY: `at` maps the function's configuration page; vendor and device are
+                // its first 32-bit register.
+                let id = Sys::on_page(page, true, |at| unsafe {
+                    core::ptr::read_volatile(at as *const u32)
                 })?;
-                if vendor == abi::nic::INTEL {
-                    abi::dmaguard::E1000
-                } else {
-                    abi::dmaguard::VIRTIO_PCI
+                match (id as u16, (id >> 16) as u16) {
+                    (abi::nic::INTEL, abi::nic::IGB) => abi::dmaguard::IGB,
+                    (abi::nic::INTEL, _) => abi::dmaguard::E1000,
+                    _ => abi::dmaguard::VIRTIO_PCI,
                 }
             }
             NicCard::Mmio { .. } => abi::dmaguard::VIRTIO_MMIO,

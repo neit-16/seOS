@@ -1,6 +1,8 @@
-//! Intel 82574L (`e1000e`): one receive and one transmit queue of legacy
-//! descriptors, interrupts on INTx. Datasheet: "Intel 82574 GbE Controller Family", sections
-//! 7.1 (receive), 7.2 (transmit), 10 (registers).
+//! Intel 82574L (`e1000e`) and 82576 (`igb`), one receive and one transmit queue,
+//! interrupts on INTx. Legacy descriptors, except the 82576's receive ones: advanced, one buffer
+//! each (QEMU's model has no legacy receive). Datasheets: "Intel 82574 GbE Controller Family"
+//! and "Intel 82576EB Gigabit Ethernet Controller", sections 7.1 (receive), 7.2 (transmit) and
+//! the register chapters.
 //!
 //! The card is programmed through `dmaguard` (ADR-51): its registers are mapped read-only here,
 //! writes go through `Guard::write`; the real rings are control objects the card writes back
@@ -26,19 +28,31 @@ pub trait Guard {
     fn control(&self) -> (usize, u64);
 }
 
+/// Which card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    /// 82574L.
+    E1000e,
+    /// 82576.
+    Igb,
+}
+
 const CTRL: usize = 0x0000;
 const STATUS: usize = 0x0008;
+const MDIC: usize = 0x0020;
 const ICR: usize = 0x00c0;
 const IMS: usize = 0x00d0;
 const IMC: usize = 0x00d8;
 const RCTL: usize = 0x0100;
 const TCTL: usize = 0x0400;
-const RDBAL: usize = 0x2800;
-const RDBAH: usize = 0x2804;
-const RDLEN: usize = 0x2808;
-const TDBAL: usize = 0x3800;
-const TDBAH: usize = 0x3804;
-const TDLEN: usize = 0x3808;
+/// Queue 0's base (low, high) and length, then the 82576's `SRRCTL`; the 82576's registers
+/// are at their own place (the 82574L's offsets are aliases there).
+const fn queues(model: Model) -> [usize; 2] {
+    match model {
+        Model::E1000e => [0x2800, 0x3800],
+        Model::Igb => [0xc000, 0xe000],
+    }
+}
 const RAL0: usize = 0x5400;
 const RAH0: usize = 0x5404;
 
@@ -52,6 +66,11 @@ const TCTL_BITS: u32 = 1 << 1 | 1 << 3 | 0xf << 4 | 0x3f << 12;
 pub const IMS_BITS: u32 = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7;
 /// ICR: the link changed.
 pub const ICR_LSC: u32 = 1 << 2;
+/// 82576 `SRRCTL`: advanced one-buffer descriptors, 2048-byte buffers.
+const SRRCTL: u32 = 1 << 25 | 2;
+/// 82576 `MDIC`: write PHY 1's control register (1000 Mb/s full duplex, autonegotiation on and
+/// restarted). Its reset leaves the link down until then.
+const MDIC_AUTONEG: u32 = 1 << 26 | 1 << 21 | 0x1340;
 
 /// Descriptors each way.
 pub const QUEUE: usize = 64;
@@ -66,10 +85,13 @@ const TX_BUFS: usize = RX_BUFS + QUEUE * RX_BUF;
 /// Bytes of the DMA region the driver uses (232 KiB: a 256 KiB piece).
 pub const AREA: usize = TX_BUFS + QUEUE * TX_BUF;
 
-/// Descriptor status: done; end of packet. Transmit command: end of packet, insert the CRC,
-/// report status.
-const DD: u8 = 1 << 0;
-const EOP: u8 = 1 << 1;
+/// Descriptor status: done; end of packet. Receive errors: legacy CE, SE, SEQ, CXE, RXE (not
+/// the checksum ones); advanced RXE. Transmit command: end of packet, insert the CRC, report
+/// status.
+const DD: u32 = 1 << 0;
+const EOP: u32 = 1 << 1;
+const LEGACY_ERRORS: u32 = 0x97 << 8;
+const ADVANCED_ERRORS: u32 = 1 << 29;
 const TX_CMD: u8 = 1 << 0 | 1 << 1 | 1 << 3;
 
 struct Ring {
@@ -80,6 +102,7 @@ struct Ring {
 
 pub struct E1000<G: Guard> {
     guard: G,
+    model: Model,
     regs: usize,
     /// The DMA region: where it is mapped, its physical address.
     dma: usize,
@@ -98,9 +121,16 @@ pub struct E1000<G: Guard> {
 impl<G: Guard> E1000<G> {
     /// Resets the card at `regs` (BAR 0, mapped read-only) and starts both queues, with the DMA
     /// region (`AREA` bytes) at `dma` here and `dma_pa` for the card.
-    pub fn new(guard: G, regs: usize, dma: usize, dma_pa: u64) -> Result<Self, &'static str> {
+    pub fn new(
+        guard: G,
+        model: Model,
+        regs: usize,
+        dma: usize,
+        dma_pa: u64,
+    ) -> Result<Self, &'static str> {
         let mut card = E1000 {
             guard,
+            model,
             regs,
             dma,
             dma_pa,
@@ -122,16 +152,21 @@ impl<G: Guard> E1000<G> {
         if card.read(RAH0) & 1 << 31 == 0 {
             return Err("no MAC address (RAH0 not valid)");
         }
+        let [rx, tx] = queues(model);
+        if model == Model::Igb {
+            card.guard.write(rx + 0xc, SRRCTL);
+            card.guard.write(MDIC, MDIC_AUTONEG);
+        }
         let (control, control_pa) = card.guard.control();
         for (k, shadow) in [RX_SHADOW, TX_SHADOW].into_iter().enumerate() {
             let object = card
                 .guard
                 .object([kind::RX_RING, kind::TX_RING][k], QUEUE * 16, shadow);
             let pa = control_pa + object as u64;
-            let regs = [[RDBAL, RDBAH, RDLEN], [TDBAL, TDBAH, TDLEN]][k];
-            card.guard.write(regs[0], pa as u32);
-            card.guard.write(regs[1], (pa >> 32) as u32);
-            card.guard.write(regs[2], (QUEUE * 16) as u32);
+            let regs = [rx, tx][k];
+            card.guard.write(regs, pa as u32);
+            card.guard.write(regs + 4, (pa >> 32) as u32);
+            card.guard.write(regs + 8, (QUEUE * 16) as u32);
             let ring = Ring {
                 real: control + object,
                 object,
@@ -172,19 +207,21 @@ impl<G: Guard> E1000<G> {
         }
     }
 
-    /// The status (and errors) and length of descriptor `i` of a real ring.
-    fn written_back(ring: &Ring, i: usize) -> (u8, u8, u16) {
-        let at = ring.real + i * 16;
-        // SAFETY: the real ring is a control object mapped read-only here; the card writes the
-        // length, status and errors back into it.
-        let (len, status, errors) = unsafe {
-            (
-                read_volatile((at + 8) as *const u16),
-                read_volatile((at + 12) as *const u8),
-                read_volatile((at + 13) as *const u8),
-            )
-        };
-        (status, errors, len)
+    /// The second half of descriptor `i` of a real ring, which the card writes back into: a
+    /// legacy descriptor's length (bits 0-15), status (32-39) and errors (40-47); an advanced
+    /// receive descriptor's status and errors (0-31) and length (32-47).
+    fn written_back(ring: &Ring, i: usize) -> u64 {
+        // SAFETY: the real ring is a control object mapped read-only here.
+        unsafe { read_volatile((ring.real + i * 16 + 8) as *const u64) }
+    }
+
+    /// Receive descriptor `i`'s status (DD, EOP, errors as `*_ERRORS`) and length.
+    fn received(&self, i: usize) -> (u32, usize) {
+        let w = Self::written_back(&self.rx, i);
+        match self.model {
+            Model::E1000e => ((w >> 32) as u32 & 0xffff, w as u16 as usize),
+            Model::Igb => (w as u32, (w >> 32) as u16 as usize),
+        }
     }
 
     pub fn mac_address(&self) -> [u8; 6] {
@@ -209,18 +246,22 @@ impl<G: Guard> E1000<G> {
     pub fn receive(&mut self, mut f: impl FnMut(&[u8])) {
         let start = self.rx_next;
         loop {
-            let (status, errors, len) = Self::written_back(&self.rx, self.rx_next);
+            let (status, len) = self.received(self.rx_next);
             if status & DD == 0 {
                 break;
             }
             // The frame's bytes after its written-back descriptor.
             fence(Ordering::Acquire);
+            let errors = match self.model {
+                Model::E1000e => LEGACY_ERRORS,
+                Model::Igb => ADVANCED_ERRORS,
+            };
             // A frame with errors, or longer than a buffer (spread over several), is dropped.
-            if status & EOP != 0 && errors == 0 && (len as usize) <= RX_BUF {
+            if status & EOP != 0 && status & errors == 0 && len <= RX_BUF {
                 let at = self.dma + RX_BUFS + self.rx_next * RX_BUF;
                 // SAFETY: buffer `rx_next` of the DMA region, which the card filled and holds no
                 // more (its descriptor is done and not given back yet).
-                f(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) });
+                f(unsafe { core::slice::from_raw_parts(at as *const u8, len) });
             }
             self.rx_next = (self.rx_next + 1) % QUEUE;
         }
@@ -233,7 +274,7 @@ impl<G: Guard> E1000<G> {
     /// Whether a frame can be queued: descriptors the card has sent are taken back first.
     pub fn can_send(&mut self) -> bool {
         while self.tx_clean != self.tx_shown
-            && Self::written_back(&self.tx, self.tx_clean).0 & DD != 0
+            && Self::written_back(&self.tx, self.tx_clean) >> 32 & DD as u64 != 0
         {
             self.tx_clean = (self.tx_clean + 1) % QUEUE;
         }
@@ -323,7 +364,22 @@ mod tests {
 
     #[test]
     fn rings() {
-        let regs = mem(0x6000);
+        for model in [Model::E1000e, Model::Igb] {
+            rings_of(model);
+        }
+    }
+
+    /// The card writes back receive descriptor `i`: length, and an error or not.
+    fn fill(model: Model, at: usize, len: u16, error: bool) {
+        let w = match model {
+            Model::E1000e => len as u64 | ((DD | EOP) as u64) << 32 | (error as u64) << 40,
+            Model::Igb => (DD | EOP | (error as u32) << 29) as u64 | (len as u64) << 32,
+        };
+        unsafe { write_volatile((at + 8) as *mut u64, w) };
+    }
+
+    fn rings_of(model: Model) {
+        let regs = mem(0x10000);
         unsafe { write_volatile((regs + RAH0) as *mut u32, 1 << 31 | 0x5634) };
         unsafe { write_volatile((regs + RAL0) as *mut u32, 0x1200_5452) };
         let fake = Fake {
@@ -332,13 +388,18 @@ mod tests {
             rings: RefCell::new(Vec::new()),
             writes: RefCell::new(Vec::new()),
         };
-        let mut card = E1000::new(&fake, regs, fake.dma, DMA_PA).unwrap();
+        let mut card = E1000::new(&fake, model, regs, fake.dma, DMA_PA).unwrap();
         assert_eq!(card.mac_address(), [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        assert!(fake.writes.borrow().contains(&(RDBAL, CONTROL_PA as u32)));
+        let [rxq, txq] = queues(model);
+        assert!(fake.writes.borrow().contains(&(rxq, CONTROL_PA as u32)));
         assert!(
             fake.writes
                 .borrow()
-                .contains(&(TDBAL, CONTROL_PA as u32 + 4096))
+                .contains(&(txq, CONTROL_PA as u32 + 4096))
+        );
+        assert_eq!(
+            fake.writes.borrow().contains(&(rxq + 0xc, SRRCTL)),
+            model == Model::Igb
         );
         // 63 receive descriptors given, each with its own buffer.
         assert_eq!(fake.rings.borrow()[0].2, QUEUE as u32 - 1);
@@ -350,17 +411,15 @@ mod tests {
         // The card fills descriptors 0 (good) and 1 (an error): one frame comes out, both go back.
         unsafe {
             *((fake.dma + RX_BUFS) as *mut u8) = 0xab;
-            write_volatile((rx(0) + 8) as *mut u16, 60);
-            write_volatile((rx(0) + 12) as *mut u8, DD | EOP);
-            write_volatile((rx(1) + 12) as *mut u8, DD | EOP);
-            write_volatile((rx(1) + 13) as *mut u8, 1);
         }
+        fill(model, rx(0), 60, false);
+        fill(model, rx(1), 60, true);
         let mut got = Vec::new();
         card.receive(|f| got.push((f.len(), f[0])));
         assert_eq!(got, [(60, 0xab)]);
         assert_eq!(fake.rings.borrow()[0].2, 1);
         assert_eq!(
-            unsafe { read_volatile((rx(0) + 12) as *const u8) },
+            unsafe { read_volatile((rx(0) + 8) as *const u64) },
             0,
             "given back clean"
         );
@@ -379,7 +438,7 @@ mod tests {
             100 | (TX_CMD as u64) << 24
         );
         for i in 0..10 {
-            unsafe { write_volatile((tx(i) + 12) as *mut u8, DD) };
+            unsafe { write_volatile((tx(i) + 12) as *mut u8, DD as u8) };
         }
         let mut more = 0;
         while card.can_send() {

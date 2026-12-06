@@ -408,9 +408,10 @@ pub mod fwcfg {
     }
 }
 
-/// Intel gigabit cards (82574L `e1000e`, 82576 `igb`): queue 0 with legacy descriptors, whose
-/// rings are control objects. A receive descriptor is a buffer address the card writes up to the
-/// receive buffer size (`RCTL`); a transmit descriptor an address and length it reads.
+/// Intel gigabit cards (82574L `e1000e`, 82576 `igb`): queue 0, whose rings are control objects.
+/// A receive descriptor (legacy, or the 82576's advanced one-buffer) is a buffer address the card
+/// writes up to the receive buffer size (`RCTL`, `SRRCTL`); a transmit descriptor (legacy) an
+/// address and length it reads.
 pub mod e1000 {
     use super::*;
 
@@ -426,6 +427,16 @@ pub mod e1000 {
     /// An `RCTL` value: 2048-byte buffers, legacy descriptors.
     pub fn rctl(v: u32) -> Result {
         if v & RCTL_FIXED == 0 {
+            Ok(())
+        } else {
+            Err(Denied::Field)
+        }
+    }
+
+    /// An 82576 `SRRCTL` value: one buffer per descriptor (legacy or advanced one-buffer, so the
+    /// card reads only the first address), of 2048 bytes (BSIZEPKT 2) or `RCTL`'s (0).
+    pub fn srrctl(v: u32) -> Result {
+        if v >> 25 & 7 <= 1 && matches!(v & 0x7f, 0 | 2) {
             Ok(())
         } else {
             Err(Denied::Field)
@@ -516,6 +527,9 @@ mod tests {
         assert_eq!(e1000::rctl(1 << 1 | 1 << 15 | 1 << 26), Ok(()));
         assert_eq!(e1000::rctl(1 << 1 | 1 << 16), Err(Denied::Field));
         assert_eq!(e1000::rctl(1 << 27), Err(Denied::Field));
+        assert_eq!(e1000::srrctl(1 << 25 | 2), Ok(()));
+        assert_eq!(e1000::srrctl(2 << 25 | 2), Err(Denied::Field));
+        assert_eq!(e1000::srrctl(1 << 25 | 4), Err(Denied::Field));
     }
 
     #[test]
@@ -759,6 +773,10 @@ mod proofs {
         if e1000::tx(&d, &z).is_ok() {
             assert!(d[11] & e1000::DEXT == 0);
             assert!(z.data.holds(le64(&d, 0), le16(&d, 8) as u64));
+        }
+        let srrctl: u32 = kani::any();
+        if e1000::srrctl(srrctl).is_ok() {
+            assert!(srrctl >> 25 & 7 <= 1 && srrctl & 0x7f <= 2 && srrctl & 0x7f != 1);
         }
         let (pa, len, kind) = (kani::any(), kani::any(), kani::any());
         if let Ok(n) = e1000::ring(pa, len, kind, &z) {

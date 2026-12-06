@@ -226,7 +226,7 @@ impl Guard {
                         virtio::reg(self, i, bar, off, width, req.len)?
                     }
                     g::NVME => nvme::reg(self, i, bar, off, width, req.len)?,
-                    g::E1000 => e1000::reg(self, i, bar, off, width, req.len)?,
+                    g::E1000 | g::IGB => e1000::reg(self, i, bar, off, width, req.len)?,
                     _ => return Err(Refused(Denied::Kind, off)),
                 }
                 write_reg(va, width, req.len);
@@ -238,7 +238,7 @@ impl Guard {
                 g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
                 g::NVME => nvme::sync(self, i, req.offset, req.len),
                 g::XHCI => xhci::sync(self, i, req.offset, req.len),
-                g::E1000 => e1000::sync(self, i, req.offset, req.len),
+                g::E1000 | g::IGB => e1000::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
             g::BATCH => self.batch(i, req.offset, req.len),
@@ -320,7 +320,7 @@ impl Handler for Guard {
                 if self.slots[i].generation == w.generation.load(Acquire) {
                     match w.class.load(Relaxed) {
                         g::NVME => nvme::release(self, i),
-                        g::E1000 => e1000::release(i),
+                        g::E1000 | g::IGB => e1000::release(i),
                         _ => {}
                     }
                 }
