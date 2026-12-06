@@ -343,6 +343,10 @@ fn main() {
             args.get(3).and_then(|n| n.parse().ok()).unwrap_or(20),
             )
         }
+        Some("uefi") => {
+            SESSION_SECS.store(DEMO_TIMEOUT.as_secs(), Ordering::Relaxed);
+            uefi_test()
+        }
         Some("timers") => timers(
             args.get(1).and_then(|n| n.parse().ok()).unwrap_or(30),
             args.iter().any(|a| a == "--tcg"),
@@ -5375,8 +5379,13 @@ fn test(verbose: bool) -> Result {
     )?;
     println!("panic test: PASS");
 
-    // The VirtualBox boot path on QEMU: edk2 starts the EFI elfloader from the GPT disk, and the
-    // system comes up with the BARs the firmware assigned.
+    uefi_test()
+}
+
+/// The VirtualBox boot path on QEMU: edk2 starts the EFI elfloader from the GPT disk, and the
+/// system comes up with the BARs the firmware assigned. `test`'s last session; alone as
+/// `cargo xtask uefi [--assured]`.
+fn uefi_test() -> Result {
     let disk = image(Platform::QemuEfi, false, false)?;
     boot_with(
         "uefi",

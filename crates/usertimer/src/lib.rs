@@ -22,12 +22,6 @@ pub fn kernel_us(us: u64, hz: u64) -> u64 {
 /// The timer thread's CPU budget each period, at least: enough to get in and out of the kernel.
 pub const BUDGET_US: u64 = 200;
 
-/// The most budget a period gets (half the period up to this). a thread
-/// that overruns its budget is put off by a whole period, and the period is the whole wait:
-/// 200 µs overran when the host took the vCPU away mid-run (on TCG, every few seconds), and a
-/// 116 s wait woke 116 s late.
-const BUDGET_MAX_US: u64 = 5000;
-
 /// Woken this close before its target (the kernel releases up to its timer precision early),
 /// the thread waits it out instead of yielding a whole period again.
 const SPIN_US: u64 = 200;
@@ -124,7 +118,12 @@ impl Timer {
         let target = deadline.min(now.saturating_add(max as u64));
         let us =
             ((target.saturating_sub(now)) as u128 * 1_000_000).div_ceil(self.hz as u128) as u64;
-        let budget = (us / 2).clamp(BUDGET_US, BUDGET_MAX_US);
+        // Half the period. A thread that overruns its budget is put off by a whole period, and
+        // the period is the whole wait; it overruns when the host takes the vCPU away while it
+        // runs (charged as its time). 200 µs gave a 116 s wait 116 s late.         // 5 ms still gave 8 s (VirtualBox) and 18 s (QEMU) under host load. Half the wait
+        // needs a host stall as long to go late. The thread runs microseconds a period (its
+        // spin is under `SPIN_US`), so a large budget takes no CPU from anyone.
+        let budget = (us / 2).max(BUDGET_US);
         let period = kernel_us(us.max(2 * budget), self.hz);
         self.target.store(target, Ordering::Release);
         let check = |e: u32| if e == 0 { Ok(()) } else { Err(e as u64) };
