@@ -551,9 +551,10 @@ fn main(args: libos::Args) -> i64 {
     start_timer();
     let list = devices.pci.as_ref().map_or(&[][..], |p| &p.list[..p.count]);
     // The network cards, for init to start a `nic` for each.
-    let cards = list
-        .iter()
-        .filter(|d| d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1041));
+    let cards = list.iter().filter(|d| {
+        d.vendor == 0x1af4 && matches!(d.device, 0x1000 | 0x1041)
+            || d.vendor == abi::nic::INTEL && d.device == abi::nic::E1000E
+    });
     for (slot, card) in dev_page().nics.iter().zip(cards) {
         slot.store(card.bdf as u32 + 1, Ordering::Release);
     }

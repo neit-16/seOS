@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod e1000;
 mod nvme;
 mod ramfb;
 mod virtio;
@@ -60,6 +61,7 @@ pub struct Slot {
     shadows: Vec<(u64, u64)>,
     /// Class state.
     pub virtio: virtio::State,
+    pub e1000: e1000::State,
     pub nvme: nvme::State,
     pub xhci: xhci::State,
 }
@@ -224,6 +226,7 @@ impl Guard {
                         virtio::reg(self, i, bar, off, width, req.len)?
                     }
                     g::NVME => nvme::reg(self, i, bar, off, width, req.len)?,
+                    g::E1000 => e1000::reg(self, i, bar, off, width, req.len)?,
                     _ => return Err(Refused(Denied::Kind, off)),
                 }
                 write_reg(va, width, req.len);
@@ -235,6 +238,7 @@ impl Guard {
                 g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
                 g::NVME => nvme::sync(self, i, req.offset, req.len),
                 g::XHCI => xhci::sync(self, i, req.offset, req.len),
+                g::E1000 => e1000::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
             g::BATCH => self.batch(i, req.offset, req.len),
@@ -313,10 +317,12 @@ impl Handler for Guard {
             if req.handle == g::DROP && (req.offset as usize) < g::DRIVERS {
                 let i = req.offset as usize;
                 let w = &table().windows[i];
-                if self.slots[i].generation == w.generation.load(Acquire)
-                    && w.class.load(Relaxed) == g::NVME
-                {
-                    nvme::release(self, i);
+                if self.slots[i].generation == w.generation.load(Acquire) {
+                    match w.class.load(Relaxed) {
+                        g::NVME => nvme::release(self, i),
+                        g::E1000 => e1000::release(i),
+                        _ => {}
+                    }
                 }
                 self.slots[i] = Slot::default();
                 return Reply::Now(Response::ok(0));

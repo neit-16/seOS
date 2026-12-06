@@ -408,6 +408,56 @@ pub mod fwcfg {
     }
 }
 
+/// Intel gigabit cards (82574L `e1000e`, 82576 `igb`): queue 0 with legacy descriptors, whose
+/// rings are control objects. A receive descriptor is a buffer address the card writes up to the
+/// receive buffer size (`RCTL`); a transmit descriptor an address and length it reads.
+pub mod e1000 {
+    use super::*;
+
+    pub const RX_RING: u8 = 40;
+    pub const TX_RING: u8 = 41;
+    /// The one receive buffer size allowed: what `RCTL` gives with BSIZE 0, no BSEX, no FLXBUF.
+    pub const RX_BUF: u64 = 2048;
+    /// Transmit command: an extended (context or data) descriptor; only legacy ones are allowed.
+    pub const DEXT: u8 = 1 << 5;
+    /// `RCTL` fields that change the buffer size or descriptor layout: DTYP, BSIZE, BSEX, FLXBUF.
+    const RCTL_FIXED: u32 = 3 << 10 | 3 << 16 | 1 << 25 | 0xf << 27;
+
+    /// An `RCTL` value: 2048-byte buffers, legacy descriptors.
+    pub fn rctl(v: u32) -> Result {
+        if v & RCTL_FIXED == 0 {
+            Ok(())
+        } else {
+            Err(Denied::Field)
+        }
+    }
+
+    /// A ring's base and length registers, checked when the ring is enabled: an object of
+    /// `kind` starting at `pa` and holding `len` bytes, a whole number of 128-byte blocks.
+    /// Returns its entries.
+    pub fn ring(pa: u64, len: u32, kind: u8, z: &Zones) -> Result<u32> {
+        let o = z.start_of(pa, kind)?;
+        if len == 0 || !len.is_multiple_of(128) || len as u64 > o.len {
+            return Err(Denied::Field);
+        }
+        Ok(len / 16)
+    }
+
+    /// A legacy receive descriptor: the card writes up to `RX_BUF` bytes at its address.
+    pub fn rx(d: &[u8; 16], z: &Zones) -> Result {
+        z.buffer(le64(d, 0), RX_BUF)
+    }
+
+    /// A legacy transmit descriptor (address, length, CSO, command, ...): the card reads
+    /// `length` bytes at its address.
+    pub fn tx(d: &[u8; 16], z: &Zones) -> Result {
+        if d[11] & DEXT != 0 {
+            return Err(Denied::Kind);
+        }
+        z.buffer(le64(d, 0), le16(d, 8) as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +481,41 @@ mod tests {
         d[12..14].copy_from_slice(&flags.to_le_bytes());
         d[14..].copy_from_slice(&next.to_le_bytes());
         d
+    }
+
+    #[test]
+    fn e1000_descriptors_and_rings() {
+        let ring = Object {
+            kind: e1000::RX_RING,
+            pa: 0x8000_0000,
+            len: 4096,
+        };
+        let z = zones(core::slice::from_ref(&ring));
+        let mut d = [0u8; 16];
+        d[..8].copy_from_slice(&DATA.start.to_le_bytes());
+        assert_eq!(e1000::rx(&d, &z), Ok(()));
+        d[..8].copy_from_slice(&(DATA.start + DATA.len - 1024).to_le_bytes());
+        assert_eq!(e1000::rx(&d, &z), Err(Denied::Buffer));
+        d[8..10].copy_from_slice(&1024u16.to_le_bytes());
+        assert_eq!(e1000::tx(&d, &z), Ok(()));
+        d[11] = e1000::DEXT;
+        assert_eq!(e1000::tx(&d, &z), Err(Denied::Kind));
+        assert_eq!(e1000::ring(ring.pa, 1024, e1000::RX_RING, &z), Ok(64));
+        assert_eq!(
+            e1000::ring(ring.pa, 8192, e1000::RX_RING, &z),
+            Err(Denied::Field)
+        );
+        assert_eq!(
+            e1000::ring(ring.pa, 100, e1000::RX_RING, &z),
+            Err(Denied::Field)
+        );
+        assert_eq!(
+            e1000::ring(ring.pa, 1024, e1000::TX_RING, &z),
+            Err(Denied::Object)
+        );
+        assert_eq!(e1000::rctl(1 << 1 | 1 << 15 | 1 << 26), Ok(()));
+        assert_eq!(e1000::rctl(1 << 1 | 1 << 16), Err(Denied::Field));
+        assert_eq!(e1000::rctl(1 << 27), Err(Denied::Field));
     }
 
     #[test]
@@ -653,6 +738,32 @@ mod proofs {
                 }
                 .holds(dequeue, 16)
             );
+        }
+    }
+
+    #[kani::proof]
+    fn e1000_descriptors_stay_in_data() {
+        let ring = any_object();
+        let objects = [ring];
+        let z = Zones {
+            data: Range {
+                start: kani::any(),
+                len: kani::any(),
+            },
+            objects: &objects,
+        };
+        let d: [u8; 16] = kani::any();
+        if e1000::rx(&d, &z).is_ok() {
+            assert!(z.data.holds(le64(&d, 0), e1000::RX_BUF));
+        }
+        if e1000::tx(&d, &z).is_ok() {
+            assert!(d[11] & e1000::DEXT == 0);
+            assert!(z.data.holds(le64(&d, 0), le16(&d, 8) as u64));
+        }
+        let (pa, len, kind) = (kani::any(), kani::any(), kani::any());
+        if let Ok(n) = e1000::ring(pa, len, kind, &z) {
+            assert!(ring.kind == kind && ring.pa == pa && len as u64 <= ring.len);
+            assert!(n as u64 * 16 == len as u64);
         }
     }
 }

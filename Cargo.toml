@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/aotfile", "crates/cpubench", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/caps", "crates/devtree", "crates/dmacheck", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "servers/blk", "servers/usb", "servers/dmaguard", "servers/sysinit", "drivers/pl011", "drivers/nvme", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcmgr", "apps/sshd", "apps/wasm", "xtask"]
+members = ["crates/abi", "crates/aotfile", "crates/cpubench", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ipc", "crates/libos", "crates/resource", "crates/caps", "crates/devtree", "crates/dmacheck", "crates/server", "crates/usertimer", "crates/tls", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/accounts", "crates/font", "crates/term", "crates/widgets", "servers/init", "servers/ui", "servers/devices", "servers/fs", "servers/net", "servers/nic", "servers/blk", "servers/usb", "servers/dmaguard", "servers/sysinit", "drivers/pl011", "drivers/nvme", "drivers/e1000", "drivers/virtio-net", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "apps/demo", "apps/desk", "apps/shell", "apps/coreutils", "apps/sample", "apps/bench", "apps/login", "apps/fetch", "apps/httpd", "apps/svcmgr", "apps/sshd", "apps/wasm", "xtask"]
 # Host-buildable crates only; OS crates are built by `cargo xtask` for the seL4 target.
 default-members = ["crates/abi", "crates/aotfile", "crates/cpubench", "crates/dns", "crates/sandbox", "crates/firewall", "crates/x509", "crates/font", "crates/term", "crates/widgets", "crates/cmdline", "crates/elf", "crates/ext2", "crates/ext2", "crates/ipc", "crates/resource", "crates/dmacheck", "drivers/pl011", "drivers/xhci", "drivers/usb-hid", "drivers/fw-cfg", "drivers/ramfb", "xtask"]
 
@@ -57,6 +57,7 @@ server = { path = "crates/server" }
 dmacheck = { path = "crates/dmacheck" }
 pl011 = { path = "drivers/pl011" }
 nvme = { path = "drivers/nvme" }
+e1000 = { path = "drivers/e1000" }
 virtio-net = { path = "drivers/virtio-net" }
 xhci = { path = "drivers/xhci" }
 usb-hid = { path = "drivers/usb-hid" }

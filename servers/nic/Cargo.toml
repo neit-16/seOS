@@ -8,3 +8,4 @@ abi.workspace = true
 libos.workspace = true
 server.workspace = true
 virtio-net.workspace = true
+e1000.workspace = true

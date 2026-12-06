@@ -494,7 +494,23 @@ impl Sys {
         };
         let frames = self.kept.nic_regions[i].clone();
         let class = match card {
-            NicCard::Pci(_) => abi::dmaguard::VIRTIO_PCI,
+            NicCard::Pci(bdf) => {
+                let page = *self
+                    .pci
+                    .ecam
+                    .get(bdf as usize)
+                    .ok_or(SpawnError::NoSuchProgram)?;
+                // SAFETY: `at` maps the function's configuration page; the vendor is its
+                // first 16-bit register.
+                let vendor = Sys::on_page(page, true, |at| unsafe {
+                    core::ptr::read_volatile(at as *const u16)
+                })?;
+                if vendor == abi::nic::INTEL {
+                    abi::dmaguard::E1000
+                } else {
+                    abi::dmaguard::VIRTIO_PCI
+                }
+            }
             NicCard::Mmio { .. } => abi::dmaguard::VIRTIO_MMIO,
         };
         let nic = self.create(

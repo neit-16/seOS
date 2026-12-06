@@ -296,6 +296,7 @@ fn main() {
     }
     let release = flag("--release");
     HEADLESS.store(flag("--headless"), Ordering::Relaxed);
+    E1000E.store(flag("--e1000e"), Ordering::Relaxed);
     if flag("--assured") {
         ASSURED.store(true, Ordering::Relaxed);
         TCG.store(true, Ordering::Relaxed);
@@ -980,6 +981,8 @@ static TCG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 
 /// `--pcap` on `chaos-one`/`timers`: QEMU dumps card 0's frames (`qemu_machine`).
 static PCAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--e1000e`: QEMU's card 0 is an Intel 82574L instead of virtio-net.
+static E1000E: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hardware acceleration for an aarch64 guest on this host, if any.
 fn accel() -> Option<&'static str> {
@@ -1046,7 +1049,13 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
             // UDP 5353 for asking the guest's mDNS responder from the host.
             "user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::8443-:8443,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:18481-:81,hostfwd=tcp:127.0.0.1:18482-:82,hostfwd=udp:127.0.0.1:15353-:5353"
         })
-        .args(["-device", "virtio-net-pci,netdev=n0,addr=0x6"]);
+        .arg("-device")
+        // `romfile=`: no iPXE option ROM (x86 code the firmware cannot run anyway).
+        .arg(if E1000E.load(Ordering::Relaxed) {
+            "e1000e,netdev=n0,addr=0x6,romfile="
+        } else {
+            "virtio-net-pci,netdev=n0,addr=0x6"
+        });
     // `--pcap`: card 0's frames, headers only, to `logs/<run>/qemu-n0.pcap`.
     if PCAP.load(Ordering::Relaxed) {
         let file = log_dir().join("qemu-n0.pcap");

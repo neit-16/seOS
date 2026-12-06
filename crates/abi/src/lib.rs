@@ -280,7 +280,7 @@ pub struct DevPage {
     pub init_deadline: core::sync::atomic::AtomicU64,
     pub wall_base_us: core::sync::atomic::AtomicU64,
     pub clock_source: core::sync::atomic::AtomicU64,
-    /// the virtio-net cards `devices` found on PCI bus 0, as `bdf + 1` (0: none),
+    /// the network cards (virtio-net; Intel 82574L) `devices` found on PCI bus 0, as `bdf + 1` (0: none),
     /// written before `DEVICES_READY`. `init` starts a `nic` for each.
     pub nics: [core::sync::atomic::AtomicU32; nic::MAX],
     /// earlier, a black box for hangs: per process slot (`init`'s index), the first 8 bytes
@@ -720,6 +720,9 @@ pub struct NetPage {
 pub mod nic {
     /// Cards (ports) `net` handles.
     pub const MAX: usize = 4;
+    /// Intel's PCI vendor, and the 82574L (QEMU's `e1000e`).
+    pub const INTEL: u16 = 0x8086;
+    pub const E1000E: u16 = 0x10d3;
     pub const SLOTS: u32 = 64;
     /// A slot: one Ethernet frame (at most 1514 bytes).
     pub const SLOT: usize = 2048;
@@ -942,6 +945,8 @@ pub mod dmaguard {
     pub const NVME: u64 = 3;
     pub const XHCI: u64 = 4;
     pub const RAMFB: u64 = 5;
+    /// Intel 82574L (`e1000e`).
+    pub const E1000: u64 = 6;
 
     /// Requests on `CAP_GUARD` (`Request::handle`).
     /// The control zone's physical address.

@@ -1,5 +1,5 @@
-//! `nic` (ADR-35): the driver of one virtio-net card, a process of its own; `init`
-//! starts one per card. Frames go to and from `net` through the card's shared region
+//! `nic` (ADR-35): the driver of one network card, a process of its own; `init`
+//! starts one per card: virtio-net (PCI or MMIO), or Intel 82574L (`e1000e`). Frames go to and from `net` through the card's shared region
 //! (`abi::NicPage` and two rings); `net` keeps TCP/IP, the firewall, capture and loopback. If
 //! `nic` crashes, `init` starts it again and TCP sends again what was lost.
 #![no_std]
@@ -16,7 +16,7 @@ use abi::nic::{REGION, RX, SLOT, SLOTS, TX};
 use card::Card;
 use libos::eprintln;
 use libos::sel4::{seL4_IPCBuffer, seL4_Word};
-use server::{Ctx, Handler, Reply, Request, Response, Status};
+use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 use virtio_net::Bus;
 use virtio_net::virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 use virtio_net::virtio_drivers::transport::pci::PciTransport;
@@ -52,52 +52,112 @@ fn signal_net() {
     ipc().seL4_Signal(abi::nic::CAP_NET as seL4_Word);
 }
 
+/// ADR-51: the Intel card through `dmaguard`. A refusal means this driver asked for
+/// what it must not (`init` is ending it): stop here.
+fn guard(code: u64, offset: u64, len: u64) -> u64 {
+    libos::Handle::from_slot(abi::dmaguard::CAP_GUARD)
+        .call(Op::Control, code, offset, len)
+        .expect("dmaguard refused a request")
+}
+
+struct Guarded;
+
+impl e1000::Guard for Guarded {
+    fn write(&self, reg: usize, value: u32) {
+        guard(abi::dmaguard::REG | 4 << 8, reg as u64, value as u64);
+    }
+
+    fn object(&self, kind: u8, bytes: usize, shadow: usize) -> usize {
+        let len = bytes as u64 | (shadow as u64 + 1) << 32;
+        guard(abi::dmaguard::OBJECT, kind as u64, len) as usize
+    }
+
+    fn sync(&self, ring: usize, tail: u32) {
+        guard(abi::dmaguard::SYNC, ring as u64, tail as u64);
+    }
+
+    fn control(&self) -> (usize, u64) {
+        let pa = guard(abi::dmaguard::CONTROL_PA, 0, 0);
+        (abi::dmaguard::CONTROL, pa)
+    }
+}
+
+// One per process, for its whole life: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum Dev {
+    /// With its device configuration (MAC, then the link status at +6), if it has one.
+    Virtio(Card, usize),
+    Intel(e1000::E1000<Guarded>),
+}
+
 struct Nic {
-    card: Card,
-    /// The card's device configuration (MAC, then the link status at +6), if it has one.
-    device_cfg: usize,
+    card: Dev,
 }
 
 impl Nic {
-    /// The link from the card's status (virtio-net `STATUS` bit 0); up without one.
+    /// The link: virtio-net's `STATUS` bit 0 (up without one), the Intel card's `STATUS.LU`.
     fn link_up(&self) -> bool {
-        if self.device_cfg == 0 {
-            return true;
+        match &self.card {
+            Dev::Virtio(_, 0) => true,
+            Dev::Virtio(_, cfg) => {
+                // SAFETY: the device configuration is mapped there (device memory); offset 6 is
+                // the 16-bit status register.
+                let status = unsafe { core::ptr::read_volatile((cfg + 6) as *const u16) };
+                status & 1 != 0
+            }
+            Dev::Intel(c) => c.link_up(),
         }
-        // SAFETY: the device configuration is mapped there (device memory); offset 6 is the
-        // 16-bit status register.
-        let status = unsafe { core::ptr::read_volatile((self.device_cfg + 6) as *const u16) };
-        status & 1 != 0
     }
 
     /// Frames from the card into the receive ring, frames from the send ring to the card.
     fn service(&mut self) {
         let p = page();
         let mut wake = false;
-        while let Ok(frame) = self.card.receive() {
+        let mut deliver = |packet: &[u8]| {
             let head = p.rx_head.load(Relaxed);
             // No room: net is behind, the frame is dropped (as a full card queue would).
             if head.wrapping_sub(p.rx_tail.load(Acquire)) < SLOTS {
-                let packet = frame.packet();
                 let n = packet.len().min(SLOT);
                 slot(RX, head)[..n].copy_from_slice(&packet[..n]);
                 p.rx_len[(head % SLOTS) as usize].store(n as u16, Relaxed);
                 p.rx_head.store(head.wrapping_add(1), Release);
                 wake = true;
             }
-            let _ = self.card.recycle_rx_buffer(frame);
+        };
+        match &mut self.card {
+            Dev::Virtio(card, _) => {
+                while let Ok(frame) = card.receive() {
+                    deliver(frame.packet());
+                    let _ = card.recycle_rx_buffer(frame);
+                }
+            }
+            Dev::Intel(c) => c.receive(deliver),
         }
         let mut took = false;
         loop {
             let tail = p.tx_tail.load(Relaxed);
-            if tail == p.tx_head.load(Acquire) || !self.card.can_send() {
+            if tail == p.tx_head.load(Acquire) {
                 break;
             }
             // net's length is not trusted: past a bounce slot, the driver would panic.
-            let n = (p.tx_len[(tail % SLOTS) as usize].load(Relaxed) as usize).min(card::MAX_FRAME);
-            let mut frame = self.card.new_tx_buffer(n);
-            frame.packet_mut().copy_from_slice(&slot(TX, tail)[..n]);
-            let _ = self.card.send(frame);
+            let len = p.tx_len[(tail % SLOTS) as usize].load(Relaxed) as usize;
+            match &mut self.card {
+                Dev::Virtio(card, _) => {
+                    if !card.can_send() {
+                        break;
+                    }
+                    let n = len.min(card::MAX_FRAME);
+                    let mut frame = card.new_tx_buffer(n);
+                    frame.packet_mut().copy_from_slice(&slot(TX, tail)[..n]);
+                    let _ = card.send(frame);
+                }
+                Dev::Intel(c) => {
+                    if !c.can_send() {
+                        break;
+                    }
+                    c.send(&slot(TX, tail)[..len.min(SLOT)]);
+                }
+            }
             p.tx_tail.store(tail.wrapping_add(1), Release);
             took = true;
         }
@@ -105,7 +165,10 @@ impl Nic {
             wake = true;
         }
         // ADR-51: the device sees new entries only once dmaguard copies them.
-        virtio_net::sync();
+        match &mut self.card {
+            Dev::Virtio(..) => virtio_net::sync(),
+            Dev::Intel(c) => c.flush(),
+        }
         if wake {
             signal_net();
         }
@@ -121,13 +184,22 @@ impl Handler for Nic {
     fn notified(&mut self, _ctx: &mut Ctx, bits: u64) {
         // Test builds: the "bad driver"; dmaguard refuses, init ends nic.
         if bits & abi::nic::NOTIFY_ATTACK != 0 {
-            virtio_net::attack(1, page().attack.load(Acquire));
+            let pa = page().attack.load(Acquire);
+            match &mut self.card {
+                Dev::Virtio(..) => virtio_net::attack(1, pa),
+                Dev::Intel(c) => c.attack(pa),
+            }
         }
         if bits & abi::NOTIFY_IRQ != 0 {
             // Clear the card's interrupt before acknowledging the line (it may be shared).
-            let status = self.card.ack_interrupt();
+            let link = match &mut self.card {
+                Dev::Virtio(card, _) => card
+                    .ack_interrupt()
+                    .contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT),
+                Dev::Intel(c) => c.ack_interrupt() & e1000::ICR_LSC != 0,
+            };
             ipc().seL4_IRQHandler_Ack(abi::CAP_IRQ as seL4_Word);
-            if status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
+            if link {
                 page().link.store(self.link_up() as u32, Release);
                 signal_net();
             }
@@ -136,15 +208,36 @@ impl Handler for Nic {
     }
 }
 
-/// Sets up the card at `bdf`: its registers, DMA memory, interrupt line and queues; returns the
-/// card and where its device configuration is (0 if it has no link status).
-fn start_card(bdf: u16) -> Result<(Card, usize), String> {
+/// Sets up the PCI card at `bdf`, by its vendor.
+fn start_pci(bdf: u16) -> Result<Dev, String> {
     let mut list = [abi::PciInfo::default(); 32];
     let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
     let dev = list[..n]
         .iter()
         .find(|d| d.bdf == bdf)
         .ok_or_else(|| alloc::format!("no PCI function {bdf:#x}"))?;
+    if dev.vendor == abi::nic::INTEL {
+        return start_intel(dev);
+    }
+    let (card, cfg) = start_card(dev)?;
+    Ok(Dev::Virtio(card, cfg))
+}
+
+/// The Intel card: its registers (BAR 0), DMA region, interrupt line, then its queues.
+fn start_intel(dev: &abi::PciInfo) -> Result<Dev, String> {
+    let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
+    let dma_pa = libos::sys::dma_alloc(e1000::AREA).map_err(|e| alloc::format!("DMA: {e:?}"))?;
+    // The line first: once the card can interrupt, its driver must be there to answer (the
+    // line may be shared with the disk, ADR-24).
+    libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
+    let card = e1000::E1000::new(Guarded, regs, abi::DMA, dma_pa)
+        .map_err(|e| alloc::format!("e1000e: {e}"))?;
+    Ok(Dev::Intel(card))
+}
+
+/// Sets up the virtio card `dev`: its registers, DMA memory, interrupt line and queues; returns
+/// the card and where its device configuration is (0 if it has no link status).
+fn start_card(dev: &abi::PciInfo) -> Result<(Card, usize), String> {
     let config = libos::sys::map_pci(dev.bdf, abi::init::PCI_CONFIG_BAR)
         .map_err(|e| alloc::format!("configuration page: {e:?}"))?;
     let mut bar_va = [0usize; 6];
@@ -228,11 +321,11 @@ fn main(args: libos::Args) -> i64 {
             .and_then(|v| u64::from_str_radix(v, 16).ok())
     };
     let started = match (hex("pci="), hex("mmio=")) {
-        (Some(bdf), _) => start_card(bdf as u16),
-        (None, Some(pa)) => start_mmio(pa),
+        (Some(bdf), _) => start_pci(bdf as u16),
+        (None, Some(pa)) => start_mmio(pa).map(|(card, cfg)| Dev::Virtio(card, cfg)),
         (None, None) => Err(String::from("no card given")),
     };
-    let (mut card, device_cfg) = match started {
+    let mut card = match started {
         Ok(c) => c,
         Err(e) => {
             eprintln!("nic: {e}");
@@ -240,9 +333,17 @@ fn main(args: libos::Args) -> i64 {
             return 1;
         }
     };
-    let mac = card.mac_address();
-    card.enable_interrupts();
-    let mut nic = Nic { card, device_cfg };
+    let mac = match &mut card {
+        Dev::Virtio(c, _) => {
+            c.enable_interrupts();
+            c.mac_address()
+        }
+        Dev::Intel(c) => {
+            c.enable_interrupts();
+            c.mac_address()
+        }
+    };
+    let mut nic = Nic { card };
     let p = page();
     let mac48 = mac.iter().fold(0u64, |m, &b| m << 8 | b as u64);
     p.mac.store(mac48, Relaxed);
