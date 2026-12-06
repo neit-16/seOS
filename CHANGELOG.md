@@ -6,6 +6,7 @@
 - **`sysinit`** (ADR-54), an 11th system process: it starts every server and driver and holds their device registers, interrupt lines, DMA memory and `dmaguard`'s windows; drivers call it for `MAP_PCI`, `PCI_IRQ`, `DMA_ALLOC`, `FRAMEBUFFER` (`CAP_SYSINIT`). `init` keeps creating processes, the sessions and its own pages with each server. `root_task_loc` 5,221 → 3,923, a budget gate at 4,000. `crates/caps`: the allocator glue and mapping helpers both share.
 - **`docs/security/tcb.md`:** what is proven (not the kernel on these VMs; five Kani properties), what is trusted, what is only tested.
 - The ext3 journal sends an NVMe Flush between its steps and at the end of a `sync` when the disk has a volatile write cache (`blk`'s `FLUSH` request). Writes are slower on QEMU (345 MB/s, was 452).
+- `chaos 8` (2.9 million operations, 104 service restarts) and an 8-hour VirtualBox soak, 0 errors. Fixed on the way: `sysinit` running out of slots, a shared INTx line left masked after a `dmaguard` restart (the earlier `chaos` hang), two `init` slot leaks.
 - `svcmgr` no longer logs a restart `init` already did. The headless RAM budget is 13 MiB (`sysinit`).
 
 ## a journal, crashes on purpose, `chaos`
