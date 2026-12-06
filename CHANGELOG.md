@@ -1,5 +1,10 @@
 # Changelog
 
+## Intel network cards
+
+- the earlier open items, fixed: a restarted server no longer costs `init` capability slots (its old send caps were on two lists); `init`'s timer threads are no longer seconds late after a host stall (the MCS budget is half the wait, no 5 ms cap; at most 340 ms in a 2-hour VirtualBox soak, was 8 s); the UEFI boot passes under `--assured` (QEMU runs it with `acpi=off`, which also gives the usual UEFI boot its power button); `login` backs off when its console is gone.
+- `free` shows the slots in untyped pieces; `init` logs free slots at each server restart and a VM fault's FSR. `cargo xtask uefi [--assured]`. `crates/devtree`: what `init` and `sysinit` read from the device tree.
+
 ## the assured kernel, `sysinit`, the TCB
 
 - **seOS runs on an unpatched seL4** (ADR-53): `cargo xtask <build|test> --assured` builds seL4 17.0.0 without seOS's patches, in the verified MCS configuration's options (EL2), and runs it on QEMU TCG. Every QEMU test passes on it except the UEFI boot.
