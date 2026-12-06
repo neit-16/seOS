@@ -2122,14 +2122,21 @@ impl Processes {
             }
             abi::init::PS => Response::ok(self.ps(index)),
             abi::init::MEMINFO => {
-                let (free, reserved, slots) =
-                    res::with(|r| (r.ram_free(), r.reserved_ram(), r.slots_free()));
+                let (free, reserved, slots, pieces) = res::with(|r| {
+                    (
+                        r.ram_free(),
+                        r.reserved_ram(),
+                        r.slots_free(),
+                        r.slots_in_pieces(),
+                    )
+                });
                 let info = abi::MemInfo {
                     total: self.total_ram,
                     free,
                     programs_free: free.saturating_sub(reserved),
                     slots_free: slots as u64,
                     small_fallbacks: SMALL_FALLBACKS.load(core::sync::atomic::Ordering::Relaxed),
+                    slots_in_pieces: pieces as u64,
                 };
                 // SAFETY: the caller's session page, mapped in init at spawn; MemInfo is plain data.
                 unsafe { session(index).cast::<abi::MemInfo>().write_unaligned(info) };

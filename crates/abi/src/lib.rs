@@ -1506,6 +1506,9 @@ pub struct MemInfo {
     /// 2 MiB pieces of heaps mapped with 4 KiB pages since boot because no free
     /// 2 MiB block was left (fragmentation).
     pub small_fallbacks: u64,
+    /// CSlots holding untyped pieces (free or split). Pieces are merged back only
+    /// when free slots run short, so a leak check counts `slots_free + slots_in_pieces`.
+    pub slots_in_pieces: u64,
 }
 
 /// Page shared by `init` and `ui`: `init`'s log ring (bytes `init` writes and `ui` prints), the

@@ -593,27 +593,28 @@ impl Processes {
         if kind == Kind::Fs {
             l.log_frames = self.log_frames.clone();
         }
-        // The send caps to the server's last notification died with it.
-        let old = match kind {
-            Kind::Ui => self.ui_signal.take(),
-            Kind::Devices => self.dev_signal.take(),
-            Kind::Fs => {
-                if let Some(old) = self.fs_power.take() {
-                    let _ = res::delete(old);
-                }
-                if let Some(old) = self.fs_log.take() {
-                    crate::console::set_log_signal(0);
-                    let _ = res::delete(old);
-                }
-                self.fs_signal.take()
-            }
-            Kind::Net => self.net_signal.take(),
-            Kind::Usb => self.usb_signal.take(),
-            _ => None,
-        };
-        if let Some(old) = old {
-            let _ = res::delete(old);
+        // The send caps to the server's last notification died with it. They are `ROOT`'s
+        // copies (`send_cap`): `free` takes them off its list, `delete` would not.
+        if kind == Kind::Fs && self.fs_log.is_some() {
+            crate::console::set_log_signal(0);
         }
+        let old = match kind {
+            Kind::Ui => [self.ui_signal.take(), None, None],
+            Kind::Devices => [self.dev_signal.take(), None, None],
+            Kind::Fs => [
+                self.fs_signal.take(),
+                self.fs_power.take(),
+                self.fs_log.take(),
+            ],
+            Kind::Net => [self.net_signal.take(), None, None],
+            Kind::Usb => [self.usb_signal.take(), None, None],
+            _ => [None; 3],
+        };
+        res::with(|r| {
+            old.into_iter().flatten().for_each(|s| {
+                let _ = r.free(s);
+            })
+        });
         Ok(l)
     }
 
@@ -663,7 +664,16 @@ impl Processes {
             && let Some(s) = self.services.iter_mut().find(|s| s.which == which)
         {
             s.restarts += 1;
-            log::warn!("{} started again ({} restarts)", s.name, s.restarts);
+            // Slots too: a leak shows in `chaos` logs without a probe.
+            let (free, pieces, root) =
+                res::with(|r| (r.slots_free(), r.slots_in_pieces(), r.owner(res::ROOT)));
+            log::warn!(
+                "{} started again ({} restarts); slots free {free}, in pieces {pieces}, init's {} objects {} copies",
+                s.name,
+                s.restarts,
+                root.objects,
+                root.copies
+            );
         }
         let result = match kind {
             Kind::Ui => {

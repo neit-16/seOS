@@ -4,7 +4,9 @@ use core::cell::RefCell;
 
 use resource::{Allocator, Error, Meta, Owner, Slot};
 
-use crate::kernel::{Sel4, abs, err};
+#[cfg(feature = "selftest")]
+use crate::kernel::abs;
+use crate::kernel::{Sel4, err};
 
 pub const ROOT: Owner = 0;
 #[cfg(feature = "selftest")]
@@ -56,6 +58,7 @@ pub fn with<R>(f: impl FnOnce(&mut Allocator<'static, Sel4>) -> R) -> R {
 }
 
 /// Deletes a cap made with `alloc_slot` (IRQ handlers) and frees its slot.
+#[cfg(feature = "selftest")]
 pub fn delete(slot: Slot) -> Result<(), Error> {
     abs(slot).delete().map_err(err)?;
     with(|r| r.free_slot(slot));

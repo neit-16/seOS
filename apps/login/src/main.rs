@@ -245,6 +245,7 @@ fn login(metrics: bool) -> i64 {
     // prompts, and what is typed there answers too.
     let screen = libos::gfx::screen_size().is_ok();
     GREETER.store(screen, Ordering::Relaxed);
+    let mut idle = Duration::ZERO;
     loop {
         // Every login screen: a size changed in /etc/ui shows after logging out.
         screen_mode();
@@ -257,16 +258,18 @@ fn login(metrics: bool) -> i64 {
         first = false;
         let mut buf = [0u8; 64];
         let name = if screen {
-            match ask("User name", false) {
-                Some(n) => String::from(n.trim()),
-                None => continue,
-            }
+            ask("User name", false)
         } else {
-            match libos::read_line(&mut buf) {
-                Ok(n) => String::from(n.trim()),
-                Err(_) => continue,
-            }
+            libos::read_line(&mut buf).ok().map(String::from)
         };
+        let Some(name) = name.map(|n| String::from(n.trim())) else {
+            // No console session (`ui` gone and not back): wait longer each time instead of
+            // printing the prompt in a loop (`chaos 8` run 2: 4.8 GB of prompts).
+            idle = (idle * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+            let _ = libos::sleep(idle);
+            continue;
+        };
+        idle = Duration::ZERO;
         if name.is_empty() {
             continue;
         }
