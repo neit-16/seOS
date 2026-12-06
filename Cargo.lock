@@ -705,6 +705,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "devtree"
+version = "0.1.0"
+dependencies = [
+ "fdt",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,6 +1157,7 @@ dependencies = [
  "abi",
  "aotfile",
  "caps",
+ "devtree",
  "dlmalloc",
  "elf",
  "fdt",
@@ -2329,6 +2337,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "caps",
+ "devtree",
  "fdt",
  "ipc",
  "libos",

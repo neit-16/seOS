@@ -1,0 +1,9 @@
+[package]
+name = "devtree"
+version = "0.1.0"
+edition = "2024"
+
+# what `init` (its console) and `sysinit` (every device) read from the device tree,
+# with one copy of the VirtualBox-without-serial-port rule (`NO_UART`).
+[dependencies]
+fdt.workspace = true

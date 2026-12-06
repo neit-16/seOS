@@ -7,6 +7,7 @@ edition = "2024"
 [dependencies]
 abi.workspace = true
 caps.workspace = true
+devtree.workspace = true
 fdt.workspace = true
 ipc.workspace = true
 libos.workspace = true

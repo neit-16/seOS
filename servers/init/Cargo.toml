@@ -22,6 +22,7 @@ fdt.workspace = true
 log.workspace = true
 resource.workspace = true
 caps.workspace = true
+devtree.workspace = true
 sel4.workspace = true
 sel4-root-task.workspace = true
 sha2.workspace = true
