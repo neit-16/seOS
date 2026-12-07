@@ -70,6 +70,7 @@ pub fn state(path: &str) -> Wasi {
         files: crate::files::Files::new(sandbox::Grants::default()),
         wall_base: None,
         memory: None,
+        reserve: 0,
     }
 }
 

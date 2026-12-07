@@ -20,7 +20,7 @@ arg 2: b
 | `run --dir /data:/ app.wasm` | Gives the module the directory `/data`, seen as `/` inside it (`--dir /data` alone: seen as `/data`). Repeat for more |
 | `run --env NAME --env MODE=fast app.wasm` | Gives it environment variables: copied from yours, or as written. Without `--env` (and no manifest), it gets your whole environment |
 | `run --net 'listen tcp 8080' app.wasm` | Gives it network access (see "Network" below). Repeat for more rules |
-| `run --memory 64 app.wasm` | Lets its memory grow to 64 MiB (16 by default, 1,024 at most), taken when it starts: if that much is not free, it does not start |
+| `run --memory 64 app.wasm` | Lets its memory grow to 64 MiB (16 by default, 1,024 at most), all of it reserved when it starts: if that much is not free, it does not start (ADR-56) |
 | `run --fuel 500 app.wasm` | Its CPU limit: 500 million instructions without input or output, then it stops with code 152 (100,000 million by default, about 30 s; 0: no limit) |
 | `run --engine aot app.wasm` | Runs it compiled ahead of time, about 6 times faster on computation (see "Two engines" below) |
 | `wasm <module.wasm> [args]` | The same (`run` is another name for `/bin/wasm`) |
@@ -62,7 +62,7 @@ A call that is not in Preview 1 answers `ENOSYS`; the module goes on.
 Nothing leads out of a directory given: `..` past the directory descriptor it starts from, an absolute path, a symbolic link pointing out of it (followed one name at a time inside it; an absolute target never) or a made-up descriptor all fail with `ENOTCAPABLE` or `EBADF`. `fs` itself follows no link, for any program (ADR-41). A module also gets only what you may: files you cannot read, it cannot either.
 
 Limits:
-- **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`).
+- **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`). Memory asked for this way is reserved at start, so the module can use all of it (ADR-56). A program, the engine and its module together, may take at most a quarter of the programs' RAM (about 49 MiB on QEMU's 256 MB machine, 230 MiB on a 1 GB one).
 - **CPU:** the fuel limit above (`--fuel`, `fuel_millions`).
 - **Size:** 4,000 functions per MiB of its memory, at least 10,000 and at most 100,000 (64,000 with the default 16 MiB); one memory; `wasmi`'s other strict limits. A larger module is refused, saying how many functions it has and that more memory allows more.
 - **SIMD** (`simd128`, relaxed SIMD) and the other standardized proposals `wasmi` has are on.

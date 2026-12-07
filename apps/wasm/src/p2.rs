@@ -97,6 +97,7 @@ impl State {
             files: crate::files::Files::new(grants),
             wall_base: None,
             memory: None,
+            reserve: w.reserve,
         })
     }
 }

@@ -104,6 +104,8 @@ fn run(path: &str, state: Wasi, mib: u32) -> Result<i64, String> {
     let module = Module::new(&engine, bytes)
         .map_err(|e| alloc::format!("bad module: {}", alloc::format!("{e}").replace('\n', " ")))?;
     let fuel = state.fuel;
+    // the module's memory takes what it asked for at once (vendor/wasmi_core).
+    wasmi_core::GROWTH_RESERVATION.store(state.reserve, core::sync::atomic::Ordering::Relaxed);
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.limits);
     store.set_fuel(fuel).map_err(|e| alloc::format!("{e}"))?;

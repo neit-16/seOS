@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 libos.workspace = true
 wasmi.workspace = true
+wasmi_core.workspace = true
 sandbox.workspace = true
 abi.workspace = true
 # ADR-42: /bin/aot (src/bin/aot.rs) runs signed modules compiled ahead of time.

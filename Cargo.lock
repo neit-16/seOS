@@ -2541,6 +2541,7 @@ dependencies = [
  "sandbox",
  "tls",
  "wasmi",
+ "wasmi_core",
  "wasmtime",
 ]
 
@@ -2601,8 +2602,6 @@ checksum = "e7e053dad75ea3b41b5a6973af3e923bd7c608e9d3b7415a7cf0018c280c16b3"
 [[package]]
 name = "wasmi_core"
 version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1709ad297d9dc05a4b109148e1c0908691b1553b1473f6b08f4f5b969c3c81fe"
 dependencies = [
  "libm",
 ]

@@ -58,6 +58,9 @@ pub(crate) struct Wasi {
     pub(crate) wall_base: Option<(u64, u64)>,
     /// The module's memory, once it is instantiated (`engine::memory` may use it).
     pub(crate) memory: Option<engine::Memory>,
+    /// bytes the engine reserves for the module's memory at start (what it asked for
+    /// by name; 0: grown as needed), so it grows without copying up to what it was promised.
+    pub(crate) reserve: usize,
 }
 
 /// The real-time clock, in nanoseconds since the Unix epoch (0 if there is no RTC).
@@ -229,6 +232,7 @@ pub(crate) fn main(
         0 => u64::MAX,
         m => m.saturating_mul(1_000_000),
     };
+    let reserve = grants.memory_mib.map_or(0, |m| (m as usize) << 20);
     let files = files::Files::new(grants);
     let state = Wasi {
         fuel,
@@ -241,6 +245,7 @@ pub(crate) fn main(
         files,
         wall_base: None,
         memory: None,
+        reserve,
     };
     match run(path, state, mib) {
         Ok(code) => code,

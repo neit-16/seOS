@@ -245,7 +245,11 @@ const STACK: usize = 2 << 20;
 /// "fuel" for the CPU limit, as `/bin/wasm`).
 fn run(path: &str, state: Wasi, _mib: u32) -> Result<i64, String> {
     let code = load(path)?;
-    let engine = Engine::new(&config()).map_err(|e| alloc::format!("{e}"))?;
+    let mut config = config();
+    // each memory takes what the module asked for at once, so it grows without a
+    // copy (Wasmtime checks no compiled code against this setting).
+    config.memory_reservation_for_growth(state.reserve as u64);
+    let engine = Engine::new(&config).map_err(|e| alloc::format!("{e}"))?;
     if Engine::detect_precompiled(code) == Some(Precompiled::Component) {
         return run_component(path, &engine, code, state);
     }
