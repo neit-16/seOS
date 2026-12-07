@@ -469,6 +469,40 @@ pub mod e1000 {
     }
 }
 
+/// SD host controllers: ADMA2 with 32-bit addresses. The controller reads its
+/// descriptor table from `ADMASYSADDR`, which may only name the table `dmaguard` made.
+pub mod sdhci {
+    use super::*;
+
+    pub const ADMA_TABLE: u8 = 50;
+    /// Entries in the table (a page of 8-byte descriptors).
+    pub const ENTRIES: usize = 512;
+    pub const VALID: u8 = 1 << 0;
+    pub const END: u8 = 1 << 1;
+    /// The action field (bits 4 and 5): 0b10 transfers data; 0b11 would link to another table
+    /// anywhere, 0b01 is ADMA1's.
+    pub const ACT: u8 = 3 << 4;
+    pub const TRAN: u8 = 2 << 4;
+    /// `HOSTCTL`'s DMA select (bits 3 and 4) for ADMA2 with 32-bit addresses.
+    pub const DMA_SELECT: u8 = 3 << 3;
+    pub const ADMA2_32: u8 = 2 << 3;
+
+    /// An ADMA2 descriptor (attributes, reserved, length, address): data moved between the
+    /// card and `length` bytes at its address (0 means 65,536; the controller ignores the low
+    /// two bits of the address). Only the last descriptor of a table may end it, and it must.
+    pub fn entry(d: &[u8; 8], last: bool, z: &Zones) -> Result {
+        let attr = d[0] & 0x7f;
+        if attr & VALID == 0 || attr & ACT != TRAN || (attr & END != 0) != last {
+            return Err(Denied::Kind);
+        }
+        let len = match le16(d, 2) {
+            0 => 1 << 16,
+            n => n as u64,
+        };
+        z.buffer(le32(d, 4) as u64 & !3, len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +526,57 @@ mod tests {
         d[12..14].copy_from_slice(&flags.to_le_bytes());
         d[14..].copy_from_slice(&next.to_le_bytes());
         d
+    }
+
+    #[test]
+    fn sdhci_descriptors() {
+        let z = zones(&[]);
+        let d = |attr: u8, len: u16, pa: u64| {
+            let mut d = [0u8; 8];
+            d[0] = attr;
+            d[2..4].copy_from_slice(&len.to_le_bytes());
+            d[4..8].copy_from_slice(&(pa as u32).to_le_bytes());
+            d
+        };
+        let tran = sdhci::VALID | sdhci::TRAN;
+        assert_eq!(sdhci::entry(&d(tran, 4096, DATA.start), false, &z), Ok(()));
+        assert_eq!(
+            sdhci::entry(&d(tran | sdhci::END, 4096, DATA.start), true, &z),
+            Ok(())
+        );
+        // The end only on the last, and always there.
+        assert_eq!(
+            sdhci::entry(&d(tran, 4096, DATA.start), true, &z),
+            Err(Denied::Kind)
+        );
+        assert_eq!(
+            sdhci::entry(&d(tran | sdhci::END, 4096, DATA.start), false, &z),
+            Err(Denied::Kind)
+        );
+        // A link to another table, an invalid or ADMA1 descriptor.
+        assert_eq!(
+            sdhci::entry(&d(sdhci::VALID | sdhci::ACT, 0, DATA.start), false, &z),
+            Err(Denied::Kind)
+        );
+        assert_eq!(
+            sdhci::entry(&d(sdhci::TRAN, 4096, DATA.start), false, &z),
+            Err(Denied::Kind)
+        );
+        assert_eq!(
+            sdhci::entry(&d(sdhci::VALID | 1 << 4, 4096, DATA.start), false, &z),
+            Err(Denied::Kind)
+        );
+        // Length 0 is 64 KiB: past the zone's end from its last page.
+        let last_page = DATA.start + DATA.len - 4096;
+        assert_eq!(sdhci::entry(&d(tran, 4096, last_page), false, &z), Ok(()));
+        assert_eq!(
+            sdhci::entry(&d(tran, 0, last_page), false, &z),
+            Err(Denied::Buffer)
+        );
+        assert_eq!(
+            sdhci::entry(&d(tran, 512, DATA.start - 512), false, &z),
+            Err(Denied::Buffer)
+        );
     }
 
     #[test]
@@ -752,6 +837,29 @@ mod proofs {
                 }
                 .holds(dequeue, 16)
             );
+        }
+    }
+
+    #[kani::proof]
+    fn sdhci_descriptors_stay_in_data() {
+        let z = Zones {
+            data: Range {
+                start: kani::any(),
+                len: kani::any(),
+            },
+            objects: &[],
+        };
+        let d: [u8; 8] = kani::any();
+        let last: bool = kani::any();
+        if sdhci::entry(&d, last, &z).is_ok() {
+            assert!(d[0] & sdhci::ACT == sdhci::TRAN);
+            assert!((d[0] & sdhci::END != 0) == last);
+            let len = if le16(&d, 2) == 0 {
+                1 << 16
+            } else {
+                le16(&d, 2) as u64
+            };
+            assert!(z.data.holds(le32(&d, 4) as u64 & !3, len));
         }
     }
 

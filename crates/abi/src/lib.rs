@@ -858,6 +858,13 @@ pub mod usb {
     /// `offset` = slot | endpoint << 8: after `Stalled`, clears the halt at both ends (the
     /// controller's endpoint, and CLEAR_FEATURE(ENDPOINT_HALT) to the device).
     pub const CLEAR_HALT: u64 = 3;
+    /// a class request to an interface on endpoint 0 (`bmRequestType` 0x21 or 0xa1:
+    /// mass storage's Get Max LUN, Bulk-Only reset): `offset` = slot, `len` = the data stage's
+    /// bytes (at most `CONTROL_MAX`). The session holds the 8-byte setup packet, then the data
+    /// (sent, or received in its place). Reply: the data stage's bytes. Standard requests stay
+    /// `usb`'s.
+    pub const CONTROL: u64 = 4;
+    pub const CONTROL_MAX: usize = 4096;
     /// The most one `TRANSFER` moves on a bulk endpoint; 4 KiB on an interrupt one.
     pub const TRANSFER_MAX: usize = 64 << 10;
     /// A `LIST` record: slot, port, class, subclass, protocol, endpoints (n ≤ 4), 2 zero
@@ -951,6 +958,8 @@ pub mod dmaguard {
     pub const E1000: u64 = 6;
     /// Intel 82576 (`igb`).
     pub const IGB: u64 = 7;
+    /// an SD host controller (SDHCI, ADMA2), `blk`'s when there is no NVMe.
+    pub const SDHCI: u64 = 8;
 
     /// Requests on `CAP_GUARD` (`Request::handle`).
     /// The control zone's physical address.

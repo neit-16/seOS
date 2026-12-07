@@ -14,6 +14,7 @@ mod net;
 mod sftp;
 mod sys;
 mod text;
+mod usbdisk;
 mod users;
 
 use alloc::string::String;
@@ -69,6 +70,7 @@ fn main(args: libos::Args) -> i64 {
         "dig" | "traceroute" | "capture" | "netperf" | "fw" => diag::run(name, rest),
         "sftp-server" => sftp::run(rest),
         "edit" => edit::run(rest),
+        "usbdisk" => usbdisk::run(rest),
         _ => sys::run(name, rest),
     }
 }

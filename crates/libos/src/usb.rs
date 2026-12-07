@@ -62,6 +62,19 @@ pub fn list() -> Result<Vec<Device>> {
         .collect())
 }
 
+/// a class request to an interface of device `slot` on endpoint 0 (`setup[0]` 0x21
+/// or 0xa1): `data` sent, or filled for an IN request (its length is the setup's `wLength`).
+/// Returns the data stage's bytes.
+pub fn control(slot: u8, setup: [u8; 8], data: &mut [u8]) -> Result<usize> {
+    let shm = shm();
+    let len = data.len().min(abi::usb::CONTROL_MAX);
+    shm[..8].copy_from_slice(&setup);
+    shm[8..8 + len].copy_from_slice(&data[..len]);
+    let n = usb().call(ipc::Op::Control, abi::usb::CONTROL, slot as u64, len as u64)? as usize;
+    data[..n.min(len)].copy_from_slice(&shm[8..8 + n.min(len)]);
+    Ok(n)
+}
+
 /// Sends `data` (at most `abi::usb::TRANSFER_MAX` bytes) on OUT endpoint `endpoint` of device
 /// `slot`; returns the bytes sent. `timeout`: `TimedOut` after it, the transfer cancelled.
 pub fn send(slot: u8, endpoint: u8, data: &[u8], timeout: Option<Duration>) -> Result<usize> {

@@ -396,12 +396,18 @@ impl Sys {
         Ok((page, self.kept.disk_region.clone()))
     }
 
-    /// `blk` (ADR-48): it takes the NVMe controller itself (`MAP_PCI`, `PCI_IRQ`);
+    /// `blk` (ADR-48): it takes the disk's controller itself (`MAP_PCI`, `PCI_IRQ`):
+    /// NVMe, or an SD host controller when there is no NVMe, as `blk` chooses;
     /// the page of requests at `abi::blk::PAGE_AT`, the disk region at `abi::DMA`, also its data
     /// zone in `dmaguard`.
     pub fn start_blk(&mut self) -> Result<(), SpawnError> {
         let (page, region) = self.disk_shared()?;
-        let class = Some(abi::dmaguard::NVME);
+        let sd = !self.pci_has(0x0108) && self.pci_has(0x0805);
+        let class = Some(if sd {
+            abi::dmaguard::SDHCI
+        } else {
+            abi::dmaguard::NVME
+        });
         let blk = self.create(Kind::Blk, &["blk"], class, |r, p, side| {
             let owner = owner_of(p.index);
             map_copies(r, owner, p.vspace, &[page], abi::blk::PAGE_AT)?;

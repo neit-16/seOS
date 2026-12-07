@@ -9,3 +9,4 @@ libos.workspace = true
 ipc.workspace = true
 nvme.workspace = true
 server.workspace = true
+sdhci.workspace = true

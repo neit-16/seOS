@@ -299,6 +299,7 @@ fn lspci() -> i64 {
     for d in &list[..n] {
         let kind = match d.class >> 8 {
             0x0108 => "NVMe",
+            0x0805 => "SD host",
             0x0200 => "Ethernet",
             0x0300 => "display",
             0x0600 => "host bridge",

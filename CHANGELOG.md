@@ -1,6 +1,10 @@
 # Changelog
 
-## open items first
+## SD cards, USB sticks
+
+- **An SD card as the system disk** (ADR-57): `blk` drives an SD host controller (SDHCI, ADMA2) when there is no NVMe controller; `dmaguard` class `SDHCI` checks every descriptor (Kani-proven). `cargo xtask <command> --sd`: QEMU's disk is a 512 MiB SD card; the whole suite passes on it.
+- **USB sticks** (ADR-57): `usbdisk` (root) lists them and copies raw blocks to or from a file; USB pipes take class requests on endpoint 0 (`usb::CONTROL`).
+- A module's memory asked for by name is reserved at start (ADR-56).
 
 - Fixed: with more than 31 programs in `sleep` at once, `sleep` failed (`devices` has 32 reply objects), and a WebAssembly module's sleep loop then spun. A program now takes at most 24 of them; past that, `devices` answers `Pending` and signals its ready notification at the deadline. 8 stay for services and daemons. Process self-test `sleepers` (48 at once).
 - `bench ipcload`: 1 to 32 programs asking `fs` at once (`fs_N_calls_per_s`, `fs_N_over_100us_permille`, `fs_N_slowest_us`).

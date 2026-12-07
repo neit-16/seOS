@@ -753,6 +753,46 @@ impl Xhci {
         result
     }
 
+    /// a class request to an interface of the `Other` device in `slot` (USB 2.0
+    /// §9.3: `bmRequestType` of type class, recipient interface), such as mass storage's Get
+    /// Max LUN or reset: `setup`, then `data` sent (OUT) or filled (IN), at most a page.
+    /// Standard requests stay `usb`'s: they could change the device's address or configuration
+    /// under it. Returns the bytes of the data stage.
+    pub fn class_control(
+        &mut self,
+        slot: u8,
+        setup: [u8; 8],
+        data: &mut [u8],
+        wait: &mut dyn FnMut(),
+    ) -> Result<usize, Error> {
+        let len = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+        if setup[0] & 0x7f != 0x21 || len > data.len() || len > PAGE {
+            return Err(Error::Unsupported);
+        }
+        let d = self
+            .devices
+            .iter_mut()
+            .find(|d| d.slot == slot && d.class.0 != 3);
+        let d = d.ok_or(Error::Unsupported)?;
+        let (ctrl, ctrl_pa) = (d.pages[0], d.ctrl_pa);
+        let input = setup[0] & 0x80 != 0;
+        if !input {
+            // SAFETY: the device's control page, which the controller reads only once rung.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ctrl as *mut u8, len) };
+        }
+        let mut ep0 = d.ep0.take().ok_or(Error::Unsupported)?;
+        let result = self.control(&mut ep0, slot, setup, ctrl_pa, wait);
+        if let Some(d) = self.devices.iter_mut().find(|d| d.slot == slot) {
+            d.ep0 = Some(ep0);
+        }
+        result?;
+        if input {
+            // SAFETY: the control page; the device wrote up to `len` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(ctrl as *const u8, data.as_mut_ptr(), len) };
+        }
+        Ok(len)
+    }
+
     /// Starts a transfer on endpoint `endpoint` (bit 7: IN) of the `Other` device in `slot`:
     /// `out` is sent (OUT), or up to `len` bytes are received (IN). One at a time per endpoint;
     /// it ends with `Event::Transfer`.

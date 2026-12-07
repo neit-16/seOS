@@ -197,6 +197,27 @@ impl Host {
         Response::err(Status::Pending)
     }
 
+    /// `CONTROL`: at once. The session holds the setup packet, then the data.
+    fn class_control(&mut self, badge: u64, slot: u64, len: u64) -> Result<u64, Status> {
+        let shm = session(badge);
+        let len = len as usize;
+        if slot > 0xff || len > abi::usb::CONTROL_MAX || 8 + len > shm.len() {
+            return Err(Status::BadRequest);
+        }
+        let setup: [u8; 8] = shm[..8].try_into().unwrap();
+        if u16::from_le_bytes([setup[6], setup[7]]) as usize != len {
+            return Err(Status::BadRequest);
+        }
+        let mut data = alloc::vec![0u8; len];
+        data.copy_from_slice(&shm[8..8 + len]);
+        let n = self
+            .usb
+            .class_control(slot as u8, setup, &mut data)
+            .map_err(status_of)?;
+        session(badge)[8..8 + len].copy_from_slice(&data);
+        Ok(n as u64)
+    }
+
     /// `CLEAR_HALT`: at once (a few commands and a control transfer).
     fn clear_halt(&mut self, offset: u64) -> Result<u64, Status> {
         if offset >> 16 != 0 {
@@ -297,8 +318,12 @@ impl Handler for Host {
                 Err(s) => Response::err(s),
             }),
             (Op::Control, abi::usb::TRANSFER) => Reply::Now(self.transfer(badge, req)),
-            (Op::Control, abi::usb::CLEAR_HALT) => {
-                let r = self.clear_halt(req.offset);
+            (Op::Control, abi::usb::CLEAR_HALT | abi::usb::CONTROL) => {
+                let r = if req.handle == abi::usb::CONTROL {
+                    self.class_control(badge, req.offset, req.len)
+                } else {
+                    self.clear_halt(req.offset)
+                };
                 // What its waits read.
                 let input = self.usb.take_input(&mut log);
                 self.deliver(input, usb::now_us());

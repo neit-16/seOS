@@ -17,6 +17,7 @@ extern crate alloc;
 mod e1000;
 mod nvme;
 mod ramfb;
+mod sdhci;
 mod virtio;
 mod xhci;
 
@@ -64,6 +65,7 @@ pub struct Slot {
     pub e1000: e1000::State,
     pub nvme: nvme::State,
     pub xhci: xhci::State,
+    pub sdhci: sdhci::State,
 }
 
 impl Slot {
@@ -205,7 +207,14 @@ impl Guard {
                 {
                     return Ok(off);
                 }
-                self.object(i, req.offset as u8, req.len)
+                let off = self.object(i, req.offset as u8, req.len)?;
+                if class == g::SDHCI {
+                    if req.offset as u8 != dmacheck::sdhci::ADMA_TABLE {
+                        return Err(Refused(Denied::Kind, req.offset));
+                    }
+                    sdhci::object(self, i, off, (req.len >> 32).checked_sub(1))?;
+                }
+                Ok(off)
             }
             g::REG => {
                 let (bar, off, width) = (
@@ -227,6 +236,7 @@ impl Guard {
                     }
                     g::NVME => nvme::reg(self, i, bar, off, width, req.len)?,
                     g::E1000 | g::IGB => e1000::reg(self, i, bar, off, width, req.len)?,
+                    g::SDHCI => sdhci::reg(self, i, bar, off, width, req.len)?,
                     _ => return Err(Refused(Denied::Kind, off)),
                 }
                 write_reg(va, width, req.len);
@@ -239,6 +249,7 @@ impl Guard {
                 g::NVME => nvme::sync(self, i, req.offset, req.len),
                 g::XHCI => xhci::sync(self, i, req.offset, req.len),
                 g::E1000 | g::IGB => e1000::sync(self, i, req.offset, req.len),
+                g::SDHCI => sdhci::sync(self, i, req.offset, req.len),
                 _ => Err(Refused(Denied::Kind, 0)),
             },
             g::BATCH => self.batch(i, req.offset, req.len),
@@ -321,6 +332,7 @@ impl Handler for Guard {
                     match w.class.load(Relaxed) {
                         g::NVME => nvme::release(self, i),
                         g::E1000 | g::IGB => e1000::release(i),
+                        g::SDHCI => sdhci::release(i),
                         _ => {}
                     }
                 }

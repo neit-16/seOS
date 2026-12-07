@@ -7,6 +7,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{OnceLock, mpsc};
 
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
+/// QEMU's disk is an SD card behind an SD host controller, not NVMe.
+static SD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// QEMU takes only SD cards whose size is a power of two.
+const SD_DISK_MIB: u64 = 512;
+
+fn sd() -> bool {
+    SD.load(Ordering::Relaxed)
+}
 /// `release`: the disk is the same on every build from the same sources.
 static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
 const VERSION: &str = "0.4.0";
@@ -296,6 +304,10 @@ fn main() {
     }
     let release = flag("--release");
     HEADLESS.store(flag("--headless"), Ordering::Relaxed);
+    if flag("--sd") {
+        SD.store(true, Ordering::Relaxed);
+        let _ = DISK_SIZE_MIB.set(SD_DISK_MIB);
+    }
     let card = if flag("--igb") {
         "igb,netdev=n0,addr=0x6,romfile="
     } else if flag("--e1000e") {
@@ -1044,7 +1056,16 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
         .args(["-device", "ramfb", "-display", "none"])
         .arg("-drive")
         .arg(format!("file={},if=none,id=d0,format=raw", disk.display()))
-        .args(["-device", "nvme,drive=d0,serial=os0,addr=0x2"])
+        // `--sd`, the same disk as an SD card (SDHC: over 2 GB, SDSC below).
+        // Dumping the DTB (no PCI device is in it) may come before the disk is made at a size
+        // QEMU takes for an SD card: no card then.
+        .args(if sd() && machine.contains("dumpdtb") {
+            ["-device", "sdhci-pci,addr=0x2"].as_slice()
+        } else if sd() {
+            ["-device", "sdhci-pci,addr=0x2", "-device", "sd-card,drive=d0"].as_slice()
+        } else {
+            ["-device", "nvme,drive=d0,serial=os0,addr=0x2"].as_slice()
+        })
         // user-mode networking like VirtualBox's NAT, with the guest's port 80 at
         // the host's 8080. Slot 6 shares slot 2's INTx line, as the NIC and the disk do on
         // VirtualBox, so the shared-interrupt path runs on both targets (ADR-24).
@@ -4635,9 +4656,9 @@ fn demo_steps<'a>(
         Step::Expect(" UTC"),
         Step::Send("xyz\r"),
         Step::Expect("command not found: xyz"),
-        // PCIe bus 0 enumerated by devices; both VMs have an NVMe disk.
+        // PCIe bus 0 enumerated by devices; both VMs have an NVMe disk (        // or an SD card, `--sd`).
         Step::Send("lspci\r"),
-        Step::Expect("NVMe"),
+        Step::Expect(if sd() { "SD host" } else { "NVMe" }),
         // which mechanism confines DMA.
         Step::Expect("DMA: confined by dmaguard"),
         Step::Expect("> "),
@@ -5059,6 +5080,20 @@ fn qemu_net_steps() -> Vec<Step<'static>> {
         Step::Expect("usbtest: READ(10): 65536 bytes in one transfer, pattern ok"),
         Step::Expect("usbtest: interrupt IN with nothing to send: Err(TimedOut), Err(TimedOut)"),
         Step::Expect("> "),
+        // `usbdisk`, the stick's raw blocks: all of it to a file (on the disk: /tmp
+        // is 2 MiB of RAM), then a file onto block 2000 and back (the stick's image is made
+        // again at the next run).
+        Step::Send("usbdisk\r"),
+        Step::Expect("QEMU HARDDISK, 1 MiB (2048 blocks of 512 B)"),
+        Step::Send("usbdisk read - /root/u1\r"),
+        Step::Expect("usbdisk: read 1048576 bytes"),
+        Step::Send(
+            "echo stick-roundtrip > /root/u2; usbdisk write - /root/u2 2000; usbdisk read - /root/u3 2000 1; grep stick-roundtrip /root/u3; rm /root/u1 /root/u2 /root/u3\r",
+        ),
+        Step::Expect("usbdisk: wrote 16 bytes"),
+        Step::Expect("usbdisk: read 512 bytes"),
+        Step::Expect("\nstick-roundtrip\r"),
+        Step::Expect("> "),
     ]
 }
 
@@ -5393,6 +5428,11 @@ fn test(verbose: bool) -> Result {
     )?;
     println!("panic test: PASS");
 
+    // The UEFI boot is VirtualBox's path, from an NVMe disk; edk2 boots no SD card here.
+    if sd() {
+        println!("UEFI boot test: skipped (--sd)");
+        return Ok(());
+    }
     uefi_test()
 }
 

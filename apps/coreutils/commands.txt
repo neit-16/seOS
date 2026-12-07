@@ -48,6 +48,7 @@ traceroute	the routers on the way to a host: traceroute [-4] [-6] [-I] [-m hops]
 true	do nothing, successfully
 uniq	drop repeated adjacent lines
 uptime	time since boot
+usbdisk	USB sticks' raw blocks (root): usbdisk | usbdisk read <slot|-> <file> [first [count]] | usbdisk write <slot|-> <file> [first] (-: the only stick)
 wc	count lines, words, bytes: wc [-l] [-w] [-c] [file]...
 which	where a command is: which <name>...
 whoami	your user name

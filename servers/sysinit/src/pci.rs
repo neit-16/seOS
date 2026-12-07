@@ -179,6 +179,20 @@ impl Sys {
         })
     }
 
+    /// whether a function of bus 0 has class `class` (base and subclass).
+    pub fn pci_has(&self, class: u16) -> bool {
+        self.pci.ecam.iter().any(|&page| {
+            let mut found = false;
+            let _ = Sys::on_page(page, true, |at| {
+                // SAFETY: `at` maps the function's configuration page; the class code is the
+                // 32-bit word at offset 8 (revision, interface, subclass, base class).
+                let word = unsafe { ((at + 8) as *const u32).read_volatile() };
+                found = (word >> 16) as u16 == class;
+            });
+            found
+        })
+    }
+
     /// `PCI_IRQ`: INTx line `spi` for the caller (its `CAP_IRQ`, signals with `NOTIFY_IRQ`).
     /// The first driver of a line gets the line directly; a second one makes it shared.
     pub fn pci_irq(&mut self, index: usize, spi: u64) -> Result<(), SpawnError> {

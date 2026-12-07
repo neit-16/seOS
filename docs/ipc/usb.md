@@ -36,6 +36,7 @@ Class drivers in other processes move data on the bulk and interrupt endpoints o
 | `usb::LIST` (1) | 0 | 0 | How many `DEVICE_LEN` (32-byte) records `usb` wrote into the session |
 | `usb::TRANSFER` (2) | slot \| endpoint << 8 (bit 7: IN) \| timeout in ms << 16 (0: none) | bytes, at most `TRANSFER_MAX` (64 KiB; 4 KiB on an interrupt endpoint) | The bytes moved, once the transfer ended |
 | `usb::CLEAR_HALT` (3) | slot \| endpoint << 8 | 0 | 0, once the halt is cleared at both ends |
+| `usb::CONTROL` (4) | slot | data bytes (at most 4096) | the data stage's bytes. The session holds the 8-byte setup packet, then the data (sent, or received in its place). Class requests to an interface only (`bmRequestType` 0x21, 0xa1: Get Max LUN, Bulk-Only reset); not on HID devices |
 
 A `LIST` record: slot, port, class, subclass, protocol, endpoint count (at most 4), two zero bytes, vendor and product (u16 LE), four zero bytes; then per endpoint its address, attributes (2 bulk, 3 interrupt) and max packet size (u16 LE). HID devices are listed (class 3) but refused.
 

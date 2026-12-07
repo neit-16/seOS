@@ -48,6 +48,7 @@ All these commands are one program, `/bin/core`; `/bin/ls` and the others are sm
 | `touch <file>...` | Create empty files |
 | `uniq [file]...` | Drop repeated adjacent lines |
 | `uptime` | Time since the machine started |
+| `usbdisk` | USB sticks (root): `usbdisk` lists them; `usbdisk read <slot\|-> <file> [first [count]]` copies blocks (all by default) into a file; `usbdisk write <slot\|-> <file> [first]` copies a file onto the stick from block `first`. `-`: the only stick. Raw blocks: a stick's files are not read |
 | `wc [-l] [-w] [-c] [file]...` | Count lines, words, bytes |
 | `which <name>...` | Where a command is (searches `PATH`) |
 | `whoami` | Your user name |

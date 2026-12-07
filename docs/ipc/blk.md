@@ -1,6 +1,6 @@
 # The `blk` protocol
 
-`blk` (ADR-48) drives the NVMe controller for `fs`. It has no IPC clients: `fs` talks to it through memory both map and a doorbell each way. Constants and layouts are in `abi::blk` and `abi::BlkPage`; `fs`'s side is `servers/fs/src/disk.rs`.
+`blk` (ADR-48) drives the disk's controller for `fs`: NVMe, or (ADR-57) an SD card behind an SD host controller when there is no NVMe controller. It has no IPC clients: `fs` talks to it through memory both map and a doorbell each way. Constants and layouts are in `abi::blk` and `abi::BlkPage`; `fs`'s side is `servers/fs/src/disk.rs`.
 
 ## Memory
 
@@ -21,7 +21,7 @@ The region starts with the driver's queues (`nvme::RESERVED`, 24 KiB); `fs`'s bl
 | `block_size`, `blocks`, `model` | `blk` | The disk, written before `generation` |
 | `generation` | `blk` | Bumped each time the controller is ready; 0: never yet |
 | `reqs[i]` | `fs` | Request `i`: `op` (`READ` 0, `WRITE` 1), `len` bytes (whole blocks, at most 64 KiB), disk block `lba`, `pages` (region pages, each 4 KiB, one per 4 KiB of `len`) |
-| `reqs[i].status` | `blk` | 0, an NVMe status, or `u32::MAX` (refused: bad pages or bounds) |
+| `reqs[i].status` | `blk` | 0, an NVMe status, an SD error (0x10000 \| the error interrupt bits), or `u32::MAX` (refused: bad pages or bounds) |
 | `submitted` | `fs` | Bit `i`: request `i` is filled in |
 | `done` | `blk` | Bit `i`: request `i` finished (`status` set) |
 | `crash` | `fs` | Test builds (`fs::BLK_CRASH`): `blk` panics once its next commands are in flight |

@@ -1,4 +1,5 @@
-//! `blk` (ADR-48): the NVMe driver, a process of its own. `fs` puts requests in the
+//! `blk` (ADR-48): the disk's driver, a process of its own: NVMe, or an
+//! SD card behind an SD host controller when the machine has no NVMe controller. `fs` puts requests in the
 //! `BlkPage` both share and rings; `blk` gives them to the controller, which reads and writes
 //! `fs`'s cache directly (the disk region, `init`'s, mapped in both at `abi::DMA`). If `blk`
 //! crashes, `init` starts it again; the new one sends every request not yet done again, so
@@ -19,6 +20,9 @@ use server::{Ctx, Handler, Reply, Request, Response, Status};
 libos::entry!(main);
 
 const _: () = assert!(REQS == nvme::QUEUE - 1 && PAGES == nvme::MAX_IO / nvme::PAGE);
+// `fs` lays out its cache after `nvme::RESERVED` whatever the disk; ids index `of` alike.
+const _: () = assert!(sdhci::RESERVED == nvme::RESERVED && sdhci::QUEUE == nvme::QUEUE);
+const _: () = assert!(sdhci::MAX_IO == nvme::MAX_IO);
 
 fn ipc() -> &'static mut seL4_IPCBuffer {
     // SAFETY: init maps the IPC buffer there; blk is single-threaded.
@@ -63,6 +67,111 @@ impl nvme::Guard for Guarded {
     }
 }
 
+impl sdhci::Guard for Guarded {
+    fn write(&self, reg: usize, width: u8, value: u32) {
+        guard(
+            abi::dmaguard::REG | (width as u64) << 8,
+            reg as u64,
+            value as u64,
+        );
+    }
+
+    fn object(&self, kind: u8, bytes: usize, shadow: Option<usize>) -> usize {
+        nvme::Guard::object(self, kind, bytes, shadow)
+    }
+
+    fn sync(&self, table: usize, entries: u16) {
+        guard(abi::dmaguard::SYNC, table as u64, entries as u64);
+    }
+
+    fn control(&self) -> (usize, u64) {
+        nvme::Guard::control(self)
+    }
+}
+
+/// The controller `blk` drives. A failed request's status for `fs` is the NVMe status, the SD
+/// error interrupt bits above 0xffff, or `u32::MAX`.
+// One value for the process's life: the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+enum Disk {
+    Nvme(nvme::Nvme),
+    Sd(sdhci::Sd),
+}
+
+impl Disk {
+    fn submit(&mut self, write: bool, lba: u64, len: usize, pages: &[usize]) -> Result<u16, u32> {
+        match self {
+            Disk::Nvme(d) => d.submit(write, lba, len, pages).map_err(nvme_status),
+            Disk::Sd(d) => d.submit(write, lba, len, pages).map_err(sd_status),
+        }
+    }
+
+    fn submit_flush(&mut self) -> Result<u16, u32> {
+        match self {
+            Disk::Nvme(d) => d.submit_flush().map_err(nvme_status),
+            // No volatile cache (`vwc` false): never asked.
+            Disk::Sd(_) => Err(u32::MAX),
+        }
+    }
+
+    fn flush(&mut self) {
+        match self {
+            Disk::Nvme(d) => d.flush(),
+            Disk::Sd(d) => d.flush(),
+        }
+    }
+
+    fn in_flight(&self) -> u32 {
+        match self {
+            Disk::Nvme(d) => d.in_flight(),
+            Disk::Sd(d) => d.in_flight(),
+        }
+    }
+
+    fn complete(&mut self, mut done: impl FnMut(u16, Result<(), u32>)) -> usize {
+        match self {
+            Disk::Nvme(d) => d.complete(|id, r| done(id, r.map_err(nvme_status))),
+            Disk::Sd(d) => d.complete(|id, r| done(id, r.map_err(sd_status))),
+        }
+    }
+
+    fn attack(&mut self, pa: u64) {
+        match self {
+            Disk::Nvme(d) => d.attack(pa),
+            Disk::Sd(d) => d.attack(pa),
+        }
+    }
+
+    fn model(&self) -> &str {
+        match self {
+            Disk::Nvme(d) => d.model(),
+            Disk::Sd(d) => d.model(),
+        }
+    }
+
+    /// Block size, blocks, volatile write cache.
+    fn geometry(&self) -> (u32, u64, bool) {
+        match self {
+            Disk::Nvme(d) => (d.block_size, d.blocks, d.vwc),
+            Disk::Sd(d) => (d.block_size, d.blocks, d.vwc),
+        }
+    }
+}
+
+fn nvme_status(e: nvme::Error) -> u32 {
+    match e {
+        nvme::Error::Command(s) => s as u32,
+        _ => u32::MAX,
+    }
+}
+
+fn sd_status(e: sdhci::Error) -> u32 {
+    match e {
+        sdhci::Error::Command(_, bits) => 0x1_0000 | bits as u32,
+        _ => u32::MAX,
+    }
+}
+
 fn page() -> &'static abi::BlkPage {
     // SAFETY: init maps the BlkPage there before starting blk; it is all atomics.
     unsafe { &*(PAGE_AT as *const abi::BlkPage) }
@@ -73,7 +182,7 @@ fn signal_fs() {
 }
 
 struct Blk {
-    disk: nvme::Nvme,
+    disk: Disk,
     /// Requests given to the controller, and the request of each command id.
     taken: u32,
     of: [u8; nvme::QUEUE],
@@ -100,14 +209,14 @@ impl Blk {
             let op = r.op.load(Relaxed);
             // fs's pages are not trusted past the region: the controller would DMA anywhere.
             let result = if op == abi::blk::FLUSH {
-                if !self.disk.vwc {
+                if !self.disk.geometry().2 {
                     // No volatile cache: what completed is already durable.
                     self.finish(i, Ok(()));
                     continue;
                 }
                 self.disk.submit_flush()
             } else if pages[..n].iter().any(|&at| at + nvme::PAGE > self.dma_len) {
-                Err(nvme::Error::BadRequest)
+                Err(u32::MAX)
             } else {
                 let write = op == abi::blk::WRITE;
                 self.disk
@@ -126,14 +235,9 @@ impl Blk {
         }
     }
 
-    fn finish(&mut self, i: usize, result: Result<(), nvme::Error>) {
+    fn finish(&mut self, i: usize, result: Result<(), u32>) {
         let p = page();
-        let status = match result {
-            Ok(()) => 0,
-            Err(nvme::Error::Command(s)) => s as u32,
-            Err(_) => u32::MAX,
-        };
-        p.reqs[i].status.store(status, Relaxed);
+        p.reqs[i].status.store(result.err().unwrap_or(0), Relaxed);
         p.done.fetch_or(1 << i, Release);
         self.taken &= !(1 << i);
     }
@@ -176,14 +280,22 @@ impl Handler for Blk {
     }
 }
 
-/// Sets up the NVMe controller: its registers, interrupt line and queues, in the disk region.
+/// Sets up the disk's controller: its registers, interrupt line and queues, in the disk
+/// region. An NVMe controller if there is one, else an SD host controller (`sysinit` chose the
+/// same for `dmaguard`'s class).
 fn start() -> Result<Blk, String> {
     let mut list = [abi::PciInfo::default(); 32];
     let n = libos::sys::pci_devices(&mut list).unwrap_or(0);
-    let dev = list[..n]
-        .iter()
-        .find(|d| d.class >> 8 == 0x0108)
-        .ok_or_else(|| String::from("no NVMe controller on the PCIe bus"))?;
+    let find = |class: u32| list[..n].iter().find(|d| d.class >> 8 == class);
+    let (dev, sd) = match (find(0x0108), find(0x0805)) {
+        (Some(d), _) => (d, false),
+        (None, Some(d)) => (d, true),
+        _ => {
+            return Err(String::from(
+                "no NVMe or SD host controller on the PCIe bus",
+            ));
+        }
+    };
     let regs = libos::sys::map_pci(dev.bdf, 0).map_err(|e| alloc::format!("BAR 0: {e:?}"))?;
     let (dma_pa, dma_len) = (
         page().dma_pa.load(Acquire),
@@ -197,8 +309,17 @@ fn start() -> Result<Blk, String> {
     libos::sys::pci_irq(dev.irq).map_err(|e| alloc::format!("IRQ: {e:?}"))?;
     // SAFETY: init mapped BAR 0 at `regs` (read-only), the disk region at abi::DMA and the
     // control zone at CONTROL for this process.
-    let disk = unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa, &GUARD) }
-        .map_err(|e| alloc::format!("{e:?}"))?;
+    let disk = if sd {
+        Disk::Sd(
+            unsafe { sdhci::Sd::new(regs, abi::DMA, dma_pa, &GUARD) }
+                .map_err(|e| alloc::format!("SD: {e:?}"))?,
+        )
+    } else {
+        Disk::Nvme(
+            unsafe { nvme::Nvme::new(regs, abi::DMA, dma_pa, &GUARD) }
+                .map_err(|e| alloc::format!("{e:?}"))?,
+        )
+    };
     Ok(Blk {
         disk,
         taken: 0,
@@ -231,16 +352,22 @@ fn main(_args: libos::Args) -> i64 {
             Relaxed,
         );
     }
-    p.block_size.store(blk.disk.block_size, Relaxed);
-    p.blocks.store(blk.disk.blocks, Relaxed);
+    let (block_size, blocks, vwc) = blk.disk.geometry();
+    p.block_size.store(block_size, Relaxed);
+    p.blocks.store(blocks, Relaxed);
     let generation = p.generation.fetch_add(1, Release) + 1;
     if generation == 1 {
         println!(
-            "blk: NVMe {} ({} MiB, {} B blocks{})",
+            "blk: {}{} ({} MiB, {} B blocks{})",
+            if matches!(blk.disk, Disk::Nvme(_)) {
+                "NVMe "
+            } else {
+                ""
+            },
             blk.disk.model(),
-            (blk.disk.blocks * blk.disk.block_size as u64) >> 20,
-            blk.disk.block_size,
-            if blk.disk.vwc { ", volatile cache" } else { "" }
+            (blocks * block_size as u64) >> 20,
+            block_size,
+            if vwc { ", volatile cache" } else { "" }
         );
     } else {
         println!("blk: started again; sending the requests in progress again");

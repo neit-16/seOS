@@ -343,6 +343,18 @@ impl Usb {
         r
     }
 
+    /// a class request on endpoint 0 (`xhci::Xhci::class_control`).
+    pub fn class_control(
+        &mut self,
+        slot: u8,
+        setup: [u8; 8],
+        data: &mut [u8],
+    ) -> Result<usize, xhci::Error> {
+        let r = self.xhci.class_control(slot, setup, data, &mut wait);
+        ack_irq();
+        r
+    }
+
     /// After a stall: the endpoint works again.
     pub fn clear_halt(&mut self, slot: u8, ep: u8) -> Result<(), xhci::Error> {
         let r = self.xhci.clear_halt(slot, ep, &mut wait);
