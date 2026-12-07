@@ -10,6 +10,7 @@
 - `bench ipcload`: 1 to 32 programs asking `fs` at once (`fs_N_calls_per_s`, `fs_N_over_100us_permille`, `fs_N_slowest_us`).
 - `crash.wasm alloc` prints how far it got. Measured: a module may get less memory than `--memory` gave it (`docs/security/known-limits.md`).
 - Release notes for 0.4.0; `cargo xtask release` builds `os-0.4.0` (its `VERSION` was still 0.3.0). `bench` warns when the host is busy.
+- Measured: on QEMU an SD card reads 6 MB/s and writes 3 MB/s; a USB stick reads 137–185 MB/s and writes 238–249 MB/s.
 
 ## Intel network cards
 
