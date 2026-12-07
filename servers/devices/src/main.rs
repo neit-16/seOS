@@ -19,6 +19,9 @@ libos::entry!(main);
 
 /// `SLEEP` callers (at most one per reply slot), alarms, and programs' `READY_AT` deadlines.
 const SLEEPERS: usize = abi::CAP_REPLY_COUNT + 96;
+/// reply objects a program's `SLEEP` never takes, kept for services and daemons.
+/// Past the rest, a program sleeps through `Pending` (`asleep`).
+const RESERVED_REPLIES: u32 = 8;
 
 struct Devices {
     /// The power button's GPIO pin, if the DTB names one.
@@ -31,6 +34,9 @@ struct Devices {
     slew: Option<(i64, u64)>,
     /// Deadlines and who to wake.
     sleepers: [Option<(u64, Wake)>; SLEEPERS],
+    /// per client, a `SLEEP` answered `Pending`: its deadline (ticks; 0: none) and
+    /// the microseconds asked, to know the same request asked again (`libos::Handle::call`).
+    asleep: [(u64, u64); 256],
     timer: usertimer::Timer,
     /// The target the timer thread has, until it fires.
     armed: Option<u64>,
@@ -202,6 +208,23 @@ fn ticks() -> u64 {
 }
 
 impl Devices {
+    /// a program's `SLEEP` without a reply object: its ready notification is
+    /// signalled at `at` (as `READY_AT`), and it is told `Pending`, so it asks again then.
+    fn sleep_ready(&mut self, client: usize, at: u64, us: u64) -> Response {
+        let mine =
+            |s: &Option<(u64, Wake)>| matches!(s, Some((_, Wake::Ready(c))) if *c == client as u64);
+        if let Some(s) = self.sleepers.iter_mut().find(|s| mine(s)) {
+            *s = None;
+        }
+        let Some(free) = self.sleepers.iter().position(Option::is_none) else {
+            return Response::err(Status::WouldBlock);
+        };
+        self.sleepers[free] = Some((at, Wake::Ready(client as u64)));
+        self.asleep[client] = (at, us);
+        self.rearm();
+        Response::err(Status::Pending)
+    }
+
     /// The clock's base (µs since the epoch at counter 0) with the slew applied so far: 0.5 ms
     /// a second (500 ppm), never past its total. A finished slew is folded into the base.
     fn wall_base(&mut self) -> u64 {
@@ -304,11 +327,32 @@ impl Handler for Devices {
         if req.op == Op::Control && privileged && ipc::badge_uid(badge) != 0 {
             return Reply::Now(Response::err(Status::NotPermitted));
         }
+        let client = ipc::badge_client(badge) as usize;
+        let sleep = (req.op, req.handle) == (Op::Control, abi::devices::SLEEP);
+        // Another request: the client is not asleep any more (or an ended one's index is reused).
+        let asleep = self.asleep.get_mut(client).map(core::mem::take);
         match (req.op, req.handle) {
             (Op::Control, abi::devices::SLEEP) => {
                 let delta = (req.offset as u128 * self.hz as u128 / 1_000_000) as u64;
                 if delta == 0 {
                     return Reply::Now(Response::ok(0));
+                }
+                let now = ticks();
+                // The same `SLEEP` asked again after `Pending`: done once its deadline passed.
+                // Over a second after it, an ended client's leftover: a new sleep.
+                if let Some((at, us)) = asleep
+                    .filter(|&(at, us)| sleep && at != 0 && us == req.offset && now < at + self.hz)
+                {
+                    if now >= at {
+                        return Reply::Now(Response::ok(0));
+                    }
+                    return Reply::Now(self.sleep_ready(client, at, us));
+                }
+                if !ipc::badge_daemon(badge)
+                    && ctx.free() <= RESERVED_REPLIES
+                    && client < self.asleep.len()
+                {
+                    return Reply::Now(self.sleep_ready(client, now + delta, req.offset));
                 }
                 let (Some(free), Some(token)) =
                     (self.sleepers.iter().position(Option::is_none), ctx.defer())
@@ -525,6 +569,7 @@ fn main(args: libos::Args) -> i64 {
         hz,
         slew: None,
         sleepers: [None; SLEEPERS],
+        asleep: [(0, 0); 256],
         timer: usertimer::Timer {
             sched_control: abi::CAP_SCHED_CONTROL as seL4_Word,
             sc: abi::CAP_TIMER_SC as seL4_Word,

@@ -9,7 +9,7 @@ use std::sync::{OnceLock, mpsc};
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
 /// `release`: the disk is the same on every build from the same sources.
 static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 /// Every file time in a release disk: 2026-11-17 00:00 UTC.
 const RELEASE_EPOCH: u64 = 1_794_873_600;
 
@@ -6193,6 +6193,19 @@ fn bench(runs: usize, save: bool) -> Result {
     }
     let loader = build(Platform::Qemu, true, true)?;
     tls_server()?;
+    // a busy host voids the timings (the earlier ran at load 4-5.5); said, not refused.
+    let load = Command::new("sysctl").args(["-n", "vm.loadavg"]).output();
+    if let Some(one) = load.ok().and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|l| l.parse::<f64>().ok())
+    }) && one > 2.0
+    {
+        println!(
+            "WARNING: the host's load is {one:.1} (1 min): timings may be slow; run bench on a quiet Mac."
+        );
+    }
     // the CPU benchmarks on wasmi add about a minute to each boot.
     SESSION_SECS.store(300, Ordering::Relaxed);
     let mut samples: Vec<(String, Vec<u64>)> = Vec::new();
@@ -6218,6 +6231,9 @@ fn bench(runs: usize, save: bool) -> Result {
                 Step::Expect("pipebench: done"),
                 Step::Send("membench\r"),
                 Step::Expect("membench: "),
+                Step::Expect("> "),
+                Step::Send("ipcload\r"),
+                Step::Expect("ipcload: "),
                 Step::Expect("> "),
                 Step::Send("netbench\r"),
                 Step::Expect("netbench: "),
@@ -6707,6 +6723,8 @@ const BENCH_COMMANDS: &[&str] = &[
     "grab",
     "shrink",
     "membench",
+    // programs asking `fs` at once.
+    "ipcload",
     "ptytest",
     "fscrash",
     "blkcrash",

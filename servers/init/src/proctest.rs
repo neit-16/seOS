@@ -36,6 +36,7 @@ pub fn run_all(pm: &mut Processes) {
     scheduling(pm);
     memory_budget(pm);
     ipc_benchmark(pm);
+    sleepers(pm);
     rescue(pm);
     assert_eq!(pm.alive(), 0, "processes left behind");
     log::info!("PROCESS TESTS: PASS");
@@ -272,6 +273,28 @@ fn rescue(pm: &mut Processes) {
     assert_eq!(pm.wait(next), Exit::Code(0));
     pm.kill(server);
     log::info!("rescue: a client killed in a passive server's request; the server served the next");
+}
+
+/// more programs sleeping at once than `devices` has reply objects (32). `counter 1`
+/// sleeps 100 ms and ends 1 if `sleep` failed.
+fn sleepers(pm: &mut Processes) {
+    const N: usize = 48;
+    let start = counter();
+    let pids: Vec<Pid> = (0..N)
+        .map(|_| spawn(pm, "counter", &["1"], Priority::Focus))
+        .collect();
+    let failed = pids
+        .iter()
+        .filter(|&&p| pm.wait(p) != Exit::Code(0))
+        .count();
+    assert_eq!(
+        failed, 0,
+        "{N} programs sleeping at once: {failed} sleeps failed"
+    );
+    log::info!(
+        "{N} programs sleeping at once: each slept 100 ms ({} us in all)",
+        us(counter() - start)
+    );
 }
 
 /// handle requests between two programs (fastpath, ADR-13): a 0-byte read and a

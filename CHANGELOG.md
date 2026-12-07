@@ -1,5 +1,12 @@
 # Changelog
 
+## open items first
+
+- Fixed: with more than 31 programs in `sleep` at once, `sleep` failed (`devices` has 32 reply objects), and a WebAssembly module's sleep loop then spun. A program now takes at most 24 of them; past that, `devices` answers `Pending` and signals its ready notification at the deadline. 8 stay for services and daemons. Process self-test `sleepers` (48 at once).
+- `bench ipcload`: 1 to 32 programs asking `fs` at once (`fs_N_calls_per_s`, `fs_N_over_100us_permille`, `fs_N_slowest_us`).
+- `crash.wasm alloc` prints how far it got. Measured: a module may get less memory than `--memory` gave it (`docs/security/known-limits.md`).
+- Release notes for 0.4.0; `cargo xtask release` builds `os-0.4.0` (its `VERSION` was still 0.3.0). `bench` warns when the host is busy.
+
 ## Intel network cards
 
 - the earlier open items, fixed: a restarted server no longer costs `init` capability slots (its old send caps were on two lists); `init`'s timer threads are no longer seconds late after a host stall (the MCS budget is half the wait, no 5 ms cap; at most 340 ms in a 2-hour VirtualBox soak, was 8 s); the UEFI boot passes under `--assured` (QEMU runs it with `acpi=off`, which also gives the usual UEFI boot its power button); `login` backs off when its console is gone.

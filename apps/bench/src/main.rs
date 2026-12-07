@@ -43,6 +43,10 @@ fn main(args: libos::Args) -> i64 {
         "grab" => grab(args.get(1).unwrap_or("")),
         "shrink" => shrink(),
         "membench" => membench(),
+        "ipcload" if args.get(1) == Some("worker") => {
+            ipcload_worker(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1000))
+        }
+        "ipcload" => ipcload(),
         "sectest" => sectest(args.get(1)),
         "timers" => timers(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         "stress" => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
@@ -1946,6 +1950,72 @@ fn membench() -> i64 {
     drop((held, big));
     println!("membench: done");
     0
+}
+
+/// 1 to 32 programs asking `fs` at once (a `stat` of `/`, its cheapest request
+/// through a path; one CPU: they take turns). For each count: requests a second over all of
+/// them (from the first spawn to the last exit, spawning included), the share slower than
+/// 100 µs, and the slowest.
+fn ipcload() -> i64 {
+    use libos::Command;
+    const CALLS: u64 = 64_000;
+    for n in [1u64, 4, 16, 32] {
+        let rounds = alloc::format!("{}", CALLS / n);
+        let start = libos::now();
+        let mut pids = alloc::vec::Vec::new();
+        for _ in 0..n {
+            match Command::new("ipcload")
+                .args(&["worker", rounds.as_str()])
+                .focus(false)
+                .spawn()
+            {
+                Ok(pid) => pids.push(pid),
+                Err(e) => {
+                    println!("ipcload: FAIL: spawn {e:?}");
+                    return 1;
+                }
+            }
+        }
+        let (mut slow, mut slowest) = (0, 0);
+        for pid in pids {
+            // Each exit code: requests slower than 100 µs << 32 | the slowest in µs.
+            match libos::wait(pid) {
+                Ok(c) if c >= 0 => {
+                    slow += c >> 32;
+                    slowest = slowest.max(c & 0xffff_ffff);
+                }
+                other => {
+                    println!("ipcload: FAIL: a worker of {n} ended {other:?}");
+                    return 1;
+                }
+            }
+        }
+        let took = (libos::now() - start).as_micros().max(1) as u64;
+        println!("METRIC fs_{n}_calls_per_s={}", CALLS * 1_000_000 / took);
+        println!(
+            "METRIC fs_{n}_over_100us_permille={}",
+            slow as u64 * 1000 / CALLS
+        );
+        println!("METRIC fs_{n}_slowest_us={slowest}");
+    }
+    println!("ipcload: done");
+    0
+}
+
+/// One `ipcload` client: `rounds` stats of `/`, each timed. Exit code: those slower than
+/// 100 µs << 32 | the slowest in µs; -1 if one failed.
+fn ipcload_worker(rounds: u64) -> i64 {
+    let (mut slow, mut slowest) = (0i64, 0i64);
+    for _ in 0..rounds {
+        let t = libos::now();
+        if libos::fs::metadata("/").is_err() {
+            return -1;
+        }
+        let us = (libos::now() - t).as_micros() as i64;
+        slow += (us > 100) as i64;
+        slowest = slowest.max(us);
+    }
+    slow << 32 | slowest.min(u32::MAX as i64)
 }
 
 fn shrink() -> i64 {

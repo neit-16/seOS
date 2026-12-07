@@ -52,6 +52,11 @@ impl Ctx {
         Some(t)
     }
 
+    /// Reply objects a [`Ctx::defer`] could still take.
+    pub fn free(&self) -> u32 {
+        abi::CAP_REPLY_COUNT as u32 - 1 - self.used.count_ones()
+    }
+
     pub fn respond(&mut self, t: Token, r: Response) {
         let (label, [value]) = r.encode();
         // Sending on a reply object delivers the reply and frees the object.

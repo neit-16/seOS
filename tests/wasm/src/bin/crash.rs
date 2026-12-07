@@ -37,6 +37,8 @@ fn main() {
             loop {
                 keep.push(vec![1u8; 1 << 20]);
                 black_box(&keep);
+                // how far it got before the limit (the engine's own growth may stop it early).
+                if keep.len() % 4 == 0 { eprintln!("crash: alloc {} MiB", keep.len()); }
             }
         }
         _ => {

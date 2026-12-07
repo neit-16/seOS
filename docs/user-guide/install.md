@@ -2,9 +2,9 @@
 
 You need a Mac with Apple Silicon (M1 or later) and Oracle VirtualBox 7.2 or later (free, from virtualbox.org). Nothing else is installed on the Mac.
 
-1. Download `os-0.1.0.ova` (about 2 MB).
+1. Download `os-0.4.0.ova` (about 6 MB), or build it with `cargo xtask release` (`target/dist/os-0.4.0/`).
 2. Open VirtualBox and choose **File → Import Appliance…**.
-3. Choose the downloaded file and click **Next**. The window shows *seOS 0.1.0*. Keep every setting as it is and click **Finish**. Importing takes a second.
+3. Choose the downloaded file and click **Next**. The window shows *seOS 0.4.0*. Keep every setting as it is and click **Finish**. Importing takes a second.
 4. Select **seOS** in the list and click **Start**.
 5. A few seconds later the login screen appears.
 
@@ -25,7 +25,7 @@ To remove seOS: right-click **seOS** in VirtualBox → **Remove… → Delete al
 | What you see | What to do |
 |---|---|
 | Import fails, or the VM does not start with a message about the platform or architecture | VirtualBox is older than 7.2. Install 7.2 or later. |
-| VirtualBox says the machine's architecture is not supported | The Mac has an Intel processor. seOS 0.1 runs on Apple Silicon only; an x86_64 version is planned. |
+| VirtualBox says the machine's architecture is not supported | The Mac has an Intel processor. seOS runs on Apple Silicon (ARM64) only. |
 | A black window, nothing after 30 seconds | Close the window and choose **Power off**, then start again. If it stays black, send a serial log (below). |
 | The login screen is too large for the Mac's screen | **View → Scaled Mode** in the VM's window. The size inside seOS stays 1920 × 1080. |
 | The mouse pointer is offset | **Input → Mouse Integration** must be on (the default). |
