@@ -96,6 +96,10 @@ opt-level = 3
 # seOS patches to dependencies, each recorded in docs/deps.md and offered upstream.
 [patch.crates-io]
 sunset = { path = "vendor/sunset" }
+# one ARP/NDP quiet time per address, not one for the whole neighbor cache: the
+# first packet to a neighbor waited up to 1 s after a request for another (docs/deps.md;
+# offered upstream through patches/upstream/smoltcp-neighbor-rate-limit).
+smoltcp = { path = "vendor/smoltcp" }
 # store8_lane/store16_lane offsets decoded as u64 but encoded as u32 without
 # `memory64` (docs/deps.md; offered upstream through patches/upstream/wasmi-store-lane-offset).
 wasmi_ir = { path = "vendor/wasmi_ir" }

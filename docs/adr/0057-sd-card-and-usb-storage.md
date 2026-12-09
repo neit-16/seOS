@@ -1,6 +1,6 @@
 # ADR-57: SD cards in `blk`, USB sticks through `usbdisk`
 
-**Status:** Proposed. USB storage is a root tool for raw blocks (`usbdisk`), no mount, no FAT.
+**Status:** Accepted.
 
 ## Context
 
@@ -43,4 +43,5 @@
 
 - `cargo xtask <command> --sd`: QEMU's disk is a 512 MiB SD card (SDSC) instead of NVMe; the suite runs on it, except the UEFI boot (VirtualBox's path, from NVMe). VirtualBox has no SD host controller.
 - One command at a time: an SD card is slower than NVMe under several requests (measured in the report).
+- On QEMU an SD card reads 6 MB/s and writes 2–3 MB/s, whatever the driver does: QEMU's card model moves one byte at a time and reads or writes the image one block at a time (`known-limits.md`).
 - `usbdisk` reads and writes raw blocks only; a stick's files need a host.
