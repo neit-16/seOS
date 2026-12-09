@@ -36,6 +36,10 @@ pub trait Guard {
     fn sync(&self, sq: usize, tail: u16);
     /// The control zone: where it is mapped here (read-only), its physical address.
     fn control(&self) -> (usize, u64);
+    /// The caches around DMA (ADR-58): before the controller reads `[va, va + len)` here.
+    fn clean(&self, va: usize, len: usize);
+    /// Before the controller writes `[va, va + len)`, and before reading what it wrote.
+    fn clean_invalidate(&self, va: usize, len: usize);
 }
 
 use dmacheck::nvme as kind;
@@ -150,6 +154,7 @@ impl Nvme {
         cmd[7] = (identify >> 32) as u32;
         cmd[10] = 1;
         n.admin(cmd)?;
+        n.g.clean_invalidate(n.control + n.identify, PAGE);
         for i in 0..n.model.len() {
             n.model[i] = n.ctl_read8(n.identify + 24 + i);
         }
@@ -158,6 +163,7 @@ impl Nvme {
         cmd[1] = 1;
         cmd[10] = 0;
         n.admin(cmd)?;
+        n.g.clean_invalidate(n.control + n.identify, PAGE);
         let mut nsze = [0u8; 8];
         for (i, b) in nsze.iter_mut().enumerate() {
             *b = n.ctl_read8(n.identify + i);
@@ -393,6 +399,7 @@ impl Nvme {
     fn pop(&mut self, io: bool, ring: bool) -> Option<(u16, u16)> {
         let q = if io { &mut self.io } else { &mut self.admin };
         let at = q.cq + q.head as usize * 16;
+        self.g.clean_invalidate(self.control + at, 16);
         // SAFETY: inside the completion queue (control zone, mapped read-only); dword 3 holds
         // phase, command id and status.
         let dw3 = unsafe { read_volatile((self.control + at + 12) as *const u32) };

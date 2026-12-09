@@ -26,6 +26,10 @@ pub trait Guard {
     fn sync(&self, ring: usize, tail: u32);
     /// The control zone: where it is mapped here (read-only), its physical address.
     fn control(&self) -> (usize, u64);
+    /// The caches around DMA (ADR-58): before the card reads `[va, va + len)` here.
+    fn clean(&self, va: usize, len: usize);
+    /// Before the card writes `[va, va + len)`, and before reading what it wrote.
+    fn clean_invalidate(&self, va: usize, len: usize);
 }
 
 /// Which card.
@@ -210,14 +214,15 @@ impl<G: Guard> E1000<G> {
     /// The second half of descriptor `i` of a real ring, which the card writes back into: a
     /// legacy descriptor's length (bits 0-15), status (32-39) and errors (40-47); an advanced
     /// receive descriptor's status and errors (0-31) and length (32-47).
-    fn written_back(ring: &Ring, i: usize) -> u64 {
+    fn written_back(&self, ring: &Ring, i: usize) -> u64 {
+        self.guard.clean_invalidate(ring.real + i * 16, 16);
         // SAFETY: the real ring is a control object mapped read-only here.
         unsafe { read_volatile((ring.real + i * 16 + 8) as *const u64) }
     }
 
     /// Receive descriptor `i`'s status (DD, EOP, errors as `*_ERRORS`) and length.
     fn received(&self, i: usize) -> (u32, usize) {
-        let w = Self::written_back(&self.rx, i);
+        let w = self.written_back(&self.rx, i);
         match self.model {
             Model::E1000e => ((w >> 32) as u32 & 0xffff, w as u16 as usize),
             Model::Igb => (w as u32, (w >> 32) as u16 as usize),
@@ -259,6 +264,7 @@ impl<G: Guard> E1000<G> {
             // A frame with errors, or longer than a buffer (spread over several), is dropped.
             if status & EOP != 0 && status & errors == 0 && len <= RX_BUF {
                 let at = self.dma + RX_BUFS + self.rx_next * RX_BUF;
+                self.guard.clean_invalidate(at, len);
                 // SAFETY: buffer `rx_next` of the DMA region, which the card filled and holds no
                 // more (its descriptor is done and not given back yet).
                 f(unsafe { core::slice::from_raw_parts(at as *const u8, len) });
@@ -274,7 +280,7 @@ impl<G: Guard> E1000<G> {
     /// Whether a frame can be queued: descriptors the card has sent are taken back first.
     pub fn can_send(&mut self) -> bool {
         while self.tx_clean != self.tx_shown
-            && Self::written_back(&self.tx, self.tx_clean) >> 32 & DD as u64 != 0
+            && self.written_back(&self.tx, self.tx_clean) >> 32 & DD as u64 != 0
         {
             self.tx_clean = (self.tx_clean + 1) % QUEUE;
         }
@@ -290,6 +296,7 @@ impl<G: Guard> E1000<G> {
         // SAFETY: buffer `i` of the DMA region; its descriptor is not the card's (`can_send`).
         unsafe { core::slice::from_raw_parts_mut((self.dma + off) as *mut u8, n) }
             .copy_from_slice(&frame[..n]);
+        self.guard.clean(self.dma + off, n);
         self.shadow(TX_SHADOW, i, self.dma_pa + off as u64, n as u16, TX_CMD);
         self.tx_tail = (i + 1) % QUEUE;
     }
@@ -356,6 +363,8 @@ mod tests {
         fn control(&self) -> (usize, u64) {
             (self.control, CONTROL_PA)
         }
+        fn clean(&self, _va: usize, _len: usize) {}
+        fn clean_invalidate(&self, _va: usize, _len: usize) {}
     }
 
     fn mem(bytes: usize) -> usize {

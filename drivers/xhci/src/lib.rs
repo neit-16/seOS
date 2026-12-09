@@ -40,6 +40,10 @@ pub trait Guard {
     fn sync(&self, obj: usize, from: usize, count: usize, clear: bool);
     /// The control zone: where it is mapped here (read-only), its physical address.
     fn control(&self) -> (usize, u64);
+    /// The caches around DMA (ADR-58): before the controller reads `[va, va + len)` here.
+    fn clean(&self, va: usize, len: usize);
+    /// Before the controller writes `[va, va + len)`, and before reading what it wrote.
+    fn clean_invalidate(&self, va: usize, len: usize);
     /// `write`s and `sync`s until `end` may be sent to `dmaguard` together (one
     /// request instead of one each), in order.
     fn begin(&self) {}
@@ -589,6 +593,7 @@ impl Xhci {
     fn drain(&mut self) {
         loop {
             let at = self.event.0 + self.event_next * 16;
+            self.g.clean_invalidate(at, 16);
             // SAFETY: an event TRB in the event ring page.
             let (param, status, control) = unsafe {
                 (
@@ -628,6 +633,7 @@ impl Xhci {
                         let d = &self.devices[i];
                         let n =
                             (d.max_packet as usize).saturating_sub((status & 0xff_ffff) as usize);
+                        self.g.clean_invalidate(d.report_buf.0, n);
                         // SAFETY: the report page of this device; the controller wrote `n` bytes.
                         let data =
                             unsafe { core::slice::from_raw_parts(d.report_buf.0 as *const u8, n) }
@@ -673,6 +679,7 @@ impl Xhci {
             CC_SUCCESS | CC_SHORT_PACKET => {
                 let n = len.saturating_sub(status & 0xff_ffff);
                 let data = if p.address & 0x80 != 0 {
+                    self.g.clean_invalidate(p.buf.0, n as usize);
                     // SAFETY: the pipe's buffer page; the controller wrote `n` bytes.
                     unsafe { core::slice::from_raw_parts(p.buf.0 as *const u8, n as usize) }
                         .to_vec()
@@ -816,8 +823,10 @@ impl Xhci {
         let len = if endpoint & 0x80 == 0 {
             // SAFETY: the pipe's buffer page, which the controller reads only once rung.
             unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), p.buf.0 as *mut u8, out.len()) };
+            self.g.clean(p.buf.0, out.len());
             out.len()
         } else {
+            self.g.clean_invalidate(p.buf.0, len);
             len
         } as u32;
         // Normal TRB: interrupt on completion (bit 5) and on short packets (bit 2).
@@ -889,6 +898,13 @@ impl Xhci {
         // Status: the opposite direction of the data, interrupt on completion.
         let status_in = len == 0 || !input;
         ep0.push(0, 0, TRB_STATUS << 10 | (status_in as u32) << 16 | 1 << 5);
+        // The data stage's page: in memory for OUT, no line left for IN (ADR-58).
+        let va = self.dma_va + (buf_pa - self.dma_pa) as usize;
+        if len > 0 && input {
+            self.g.clean_invalidate(va, len as usize);
+        } else if len > 0 {
+            self.g.clean(va, len as usize);
+        }
         self.done = None;
         ep0.flush(self.g);
         self.w32(self.db + 4 * slot as usize, 1);
@@ -900,7 +916,11 @@ impl Xhci {
             (0x0b, _) => "set protocol",
             _ => "control transfer",
         };
-        self.complete(step, wait).map(drop)
+        self.complete(step, wait)?;
+        if len > 0 && input {
+            self.g.clean_invalidate(va, len as usize);
+        }
+        Ok(())
     }
 
     /// Resets root port `port` (USB 2 ports need it; USB 3 ports enable themselves) and waits

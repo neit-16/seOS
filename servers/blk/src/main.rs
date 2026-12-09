@@ -65,6 +65,14 @@ impl nvme::Guard for Guarded {
             guard(abi::dmaguard::CONTROL_PA, 0, 0),
         )
     }
+
+    fn clean(&self, va: usize, len: usize) {
+        libos::dma::to_device(va, len);
+    }
+
+    fn clean_invalidate(&self, va: usize, len: usize) {
+        libos::dma::from_device(va, len);
+    }
 }
 
 impl sdhci::Guard for Guarded {
@@ -219,6 +227,15 @@ impl Blk {
                 Err(u32::MAX)
             } else {
                 let write = op == abi::blk::WRITE;
+                // fs's data in memory for a write; for a read, no line of the pages left to be
+                // written back over what the disk puts there (ADR-58).
+                for &at in &pages[..n] {
+                    if write {
+                        libos::dma::to_device(abi::DMA + at, nvme::PAGE);
+                    } else {
+                        libos::dma::from_device(abi::DMA + at, nvme::PAGE);
+                    }
+                }
                 self.disk
                     .submit(write, r.lba.load(Relaxed), len, &pages[..n])
             };
@@ -237,6 +254,19 @@ impl Blk {
 
     fn finish(&mut self, i: usize, result: Result<(), u32>) {
         let p = page();
+        // What the disk read, not lines fetched before it wrote (ADR-58).
+        let r = &p.reqs[i];
+        if result.is_ok() && r.op.load(Relaxed) == abi::blk::READ {
+            let n = (r.len.load(Relaxed) as usize)
+                .div_ceil(nvme::PAGE)
+                .min(PAGES);
+            for k in 0..n {
+                let at = r.pages[k].load(Relaxed) as usize * nvme::PAGE;
+                if at + nvme::PAGE <= self.dma_len {
+                    libos::dma::from_device(abi::DMA + at, nvme::PAGE);
+                }
+            }
+        }
         p.reqs[i].status.store(result.err().unwrap_or(0), Relaxed);
         p.done.fetch_or(1 << i, Release);
         self.taken &= !(1 << i);

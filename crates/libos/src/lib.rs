@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod dma;
 pub mod fs;
 pub mod gfx;
 mod heap;

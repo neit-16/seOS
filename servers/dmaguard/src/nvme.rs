@@ -184,6 +184,8 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, tail: u64) -> Result<u64, Ref
                 // FLBAS selects the LBA format; its LBADS is the block size's log2.
                 Some(pa) => {
                     let va = window(i) + abi::dmaguard::W_CONTROL + (pa - control) as usize;
+                    // The controller wrote it: read memory, not a stale line (ADR-58).
+                    libos::dma::from_device(va, abi::PAGE);
                     // SAFETY: the identify page is a control object of this driver, mapped here.
                     let b = |at: usize| unsafe { core::ptr::read_volatile((va + at) as *const u8) };
                     b(128 + 4 * (b(26) & 0xf) as usize + 2)
@@ -230,6 +232,10 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, tail: u64) -> Result<u64, Ref
         e = (e + 1) % q.size;
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    // The PRP lists object, written beside the queue (ADR-58).
+    if let Some(l) = lists {
+        guard.slots[i].touch(l.pa - control, l.len);
+    }
     let s = &mut guard.slots[i].nvme;
     s.identify = identify;
     s.sqs[k].tail = tail as u16;
@@ -275,6 +281,9 @@ pub fn release(guard: &mut Guard, i: usize) {
         }
         tail = (tail + 1) % admin.size;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // The entry just written, in memory before the doorbell (ADR-58).
+        let written = (tail as usize + admin.size as usize - 1) % admin.size as usize;
+        libos::dma::to_device(real + written * 64, 64);
         if let Some(va) = reg_va(i, 0, DOORBELLS, 4) {
             write_reg(va, 4, tail as u64);
         }
@@ -282,6 +291,7 @@ pub fn release(guard: &mut Guard, i: usize) {
         // out (the admin completion head doorbell): a completion left unread when the next
         // driver resets the controller would hold the INTx line up for good (ADR-48).
         'wait: for _ in 0..2_000_000 {
+            libos::dma::from_device(cq, cqs as usize * 16);
             for e in 0..cqs as usize {
                 // SAFETY: the admin completion queue, a control object mapped here.
                 let dw3 = unsafe { core::ptr::read_volatile((cq + e * 16 + 12) as *const u32) };

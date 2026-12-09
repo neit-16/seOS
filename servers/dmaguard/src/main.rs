@@ -60,6 +60,9 @@ pub struct Slot {
     next: usize,
     /// Objects the driver keeps a shadow of: physical address, shadow's offset in the data zone.
     shadows: Vec<(u64, u64)>,
+    /// Control zone pages written here since the last request ended (bit `k`: page `k`; the
+    /// zone is at most 64 pages): cleaned before the reply (ADR-58).
+    dirty: u64,
     /// Class state.
     pub virtio: virtio::State,
     pub e1000: e1000::State,
@@ -90,6 +93,26 @@ impl Slot {
     }
 
     /// The object that starts at control-zone offset `off`.
+    /// Control zone bytes `[off, off + len)` were written: cleaned when the request ends.
+    pub fn touch(&mut self, off: u64, len: u64) {
+        let (first, last) = (
+            off / abi::PAGE as u64,
+            (off + len.max(1) - 1) / abi::PAGE as u64,
+        );
+        for k in first..=last.min(63) {
+            self.dirty |= 1 << k;
+        }
+    }
+
+    /// Cleans the pages written (ADR-58): what the device reads next is in memory.
+    fn clean(&mut self, i: usize) {
+        while self.dirty != 0 {
+            let k = self.dirty.trailing_zeros() as usize;
+            self.dirty &= self.dirty - 1;
+            libos::dma::to_device(window(i) + g::W_CONTROL + k * abi::PAGE, abi::PAGE);
+        }
+    }
+
     pub fn object_at(&self, i: usize, off: u64) -> Option<Object> {
         let pa = table().windows[i]
             .control_pa
@@ -189,6 +212,8 @@ impl Guard {
                 pages * abi::PAGE,
             )
         };
+        // The zeros in memory, no line left: the device may write these pages (ADR-58).
+        libos::dma::from_device(window(i) + g::W_CONTROL + off, pages * abi::PAGE);
         let pa = table().windows[i].control_pa.load(Relaxed) + off as u64;
         s.objects.push(Object { kind, pa, len });
         if let Some(shadow) = shadow {
@@ -205,6 +230,7 @@ impl Guard {
                 if class == g::XHCI
                     && let Some(off) = xhci::object(self, i, req.offset as u8, req.len)?
                 {
+                    self.slots[i].clean(i);
                     return Ok(off);
                 }
                 let off = self.object(i, req.offset as u8, req.len)?;
@@ -244,14 +270,22 @@ impl Guard {
             }
             g::CONFIG => config(i, req.offset, req.len).map(|()| 0),
             g::RAMFB_SHOW if class == g::RAMFB => ramfb::show(self, i, req.offset, req.len),
-            g::SYNC => match class {
-                g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
-                g::NVME => nvme::sync(self, i, req.offset, req.len),
-                g::XHCI => xhci::sync(self, i, req.offset, req.len),
-                g::E1000 | g::IGB => e1000::sync(self, i, req.offset, req.len),
-                g::SDHCI => sdhci::sync(self, i, req.offset, req.len),
-                _ => Err(Refused(Denied::Kind, 0)),
-            },
+            g::SYNC => {
+                let r = match class {
+                    g::VIRTIO_PCI | g::VIRTIO_MMIO => virtio::sync(self, i, req.offset, req.len),
+                    g::NVME => nvme::sync(self, i, req.offset, req.len),
+                    g::XHCI => xhci::sync(self, i, req.offset, req.len),
+                    g::E1000 | g::IGB => e1000::sync(self, i, req.offset, req.len),
+                    g::SDHCI => sdhci::sync(self, i, req.offset, req.len),
+                    _ => Err(Refused(Denied::Kind, 0)),
+                };
+                // The object synced was written; objects written beside it are touched where.
+                if let Some(o) = self.slots[i].object_at(i, req.offset) {
+                    self.slots[i].touch(req.offset, o.len);
+                }
+                self.slots[i].clean(i);
+                r
+            }
             g::BATCH => self.batch(i, req.offset, req.len),
             _ => Err(Refused(Denied::Kind, req.handle)),
         }

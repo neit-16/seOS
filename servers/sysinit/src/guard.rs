@@ -83,6 +83,8 @@ pub fn guard_mmio(r: &mut Remote, g: GuardSide, page: Slot, pa: u64) -> Result<(
 pub fn open_window(r: &mut Remote, p: &Built, g: GuardSide, class: u64) -> Result<(), SpawnError> {
     let owner = owner_of(p.index);
     p.mint(d::CAP_GUARD, g.ep, ipc::badge(p.index as u64, 0))?;
+    // Its own VSpace, for the cache operations around DMA (ADR-58).
+    p.copy(abi::CAP_VSPACE_SELF, p.vspace.bits() as Slot)?;
     let (frames, pa) = r.piece(ROOT, d::control_size(class) / PAGE, false)?;
     r.windows[g.window].extend_from_slice(&frames);
     for (k, &frame) in frames.iter().enumerate() {
@@ -133,6 +135,8 @@ impl Sys {
                 .map_err(kernel)?;
             map(r, owner, p.vspace, copy, d::TABLE_AT, Rights::R)?;
             caps::map_copies(r, owner, p.vspace, &[reports], d::REPORTS_AT)?;
+            // Its own VSpace: it cleans the control objects it writes (ADR-58).
+            p.copy(abi::CAP_VSPACE_SELF, p.vspace.bits() as Slot)?;
             send_only(p.slot(d::CAP_REPORT), NTFN, d::NOTIFY_REPORT)
         })?;
         let ep = self.procs[guard].as_ref().unwrap().ep;

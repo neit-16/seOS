@@ -80,6 +80,14 @@ impl e1000::Guard for Guarded {
         let pa = guard(abi::dmaguard::CONTROL_PA, 0, 0);
         (abi::dmaguard::CONTROL, pa)
     }
+
+    fn clean(&self, va: usize, len: usize) {
+        libos::dma::to_device(va, len);
+    }
+
+    fn clean_invalidate(&self, va: usize, len: usize) {
+        libos::dma::from_device(va, len);
+    }
 }
 
 // One per process, for its whole life: the size difference costs nothing.

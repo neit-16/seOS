@@ -119,6 +119,9 @@ pub mod poll {
     /// `init`: a server started again; arm everything again.
     pub const FROM_INIT: u64 = 128;
 }
+/// ADR-58: drivers and `dmaguard` only: their own VSpace, for the cache operations
+/// around DMA (`libos::dma`). Without frame or page table caps it maps nothing.
+pub const CAP_VSPACE_SELF: usize = 31;
 /// Server extras: the IRQ handler, `IRQControl` (for `devices`' timer), and a send cap to the
 /// process's bound notification (for registering wake-ups).
 pub const CAP_IRQ: usize = 16;

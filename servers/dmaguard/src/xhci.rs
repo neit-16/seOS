@@ -139,6 +139,7 @@ pub fn object(guard: &mut Guard, i: usize, kind: u8, len: u64) -> Result<Option<
                     core::ptr::write_volatile((at(array) + 8 * k) as *mut u64, control + page)
                 };
             }
+            guard.slots[i].touch(array, 8 * len);
             Ok(Some(array))
         }
         x::ERST => {
@@ -155,6 +156,7 @@ pub fn object(guard: &mut Guard, i: usize, kind: u8, len: u64) -> Result<Option<
                 core::ptr::write_volatile(at(erst) as *mut u64, ring.pa);
                 core::ptr::write_volatile((at(erst) + 8) as *mut u32, (ring.len / 16) as u32);
             }
+            guard.slots[i].touch(erst, 64);
             Ok(Some(erst))
         }
         x::SCRATCH_PAGE => Err(Refused(Denied::Kind, len)),
@@ -209,6 +211,8 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, arg: u64) -> Result<u64, Refu
         return Err(Refused(Denied::Field, arg));
     }
     let csz = layout(i)?.csz;
+    // Input contexts written (control offset, length): cleaned with the ring (ADR-58).
+    let mut inputs = Vec::new();
     for k in 0..count {
         let e = (from + k) % entries;
         let mut t = [0u8; 16];
@@ -236,6 +240,7 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, arg: u64) -> Result<u64, Refu
                 c.extend_from_slice(&read(at).to_le_bytes());
             }
             x::input_context(&c, csz, &z).map_err(|d| Refused(d, input))?;
+            inputs.push((input - control, ctx.len));
             let to = window(i) + abi::dmaguard::W_CONTROL + (input - control) as usize;
             for (w, chunk) in c.chunks(4).enumerate() {
                 write(
@@ -256,6 +261,9 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, arg: u64) -> Result<u64, Refu
             real + 16 * e + 12,
             u32::from_le_bytes([t[12], t[13], t[14], t[15]]),
         );
+    }
+    for (off, len) in inputs {
+        guard.slots[i].touch(off, len);
     }
     Ok(count as u64)
 }
