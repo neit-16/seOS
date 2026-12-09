@@ -380,7 +380,10 @@ fn main() {
         ),
         Some("stress") => stress(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("repeat") => match (args.get(1).and_then(|n| n.parse().ok()), args.get(2)) {
-            (Some(n), Some(line)) => repeat(n, line),
+            (Some(n), Some(line)) => {
+                PCAP.store(flag("--pcap"), Ordering::Relaxed);
+                repeat(n, line)
+            }
             _ => Err("usage: cargo xtask repeat <n> '<command line>'".into()),
         },
         Some("image") => image(
