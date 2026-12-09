@@ -15,6 +15,8 @@ What it does today:
 
 It runs on QEMU and on VirtualBox (Apple silicon). Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/`](docs/user-guide/).
 
+**Status: alpha.** seOS is under active development and its interfaces change between releases. It is meant for virtual machines (QEMU, VirtualBox), not yet for machines that matter. The image comes with demo accounts (`root`, `alice`, `bob`) whose passwords are their names; each must choose a new password at its first login (`docs/user-guide/accounts.md`). To report a security problem, see [SECURITY.md](SECURITY.md); [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to the project's spaces.
+
 **License:** MIT (the seL4 kernel inside the image stays GPL-2.0): see [LICENSING.md](LICENSING.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## First-time setup
