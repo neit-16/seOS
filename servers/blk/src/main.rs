@@ -203,7 +203,12 @@ impl Blk {
     /// Gives the controller every request submitted and not yet taken.
     fn take(&mut self) {
         let p = page();
-        let mut new = p.submitted.load(Acquire) & !p.done.load(Acquire) & !self.taken;
+        // `done` first: fs clears `submitted` before `done`, so a cleared `done` read here
+        // orders a cleared `submitted` after it. The other order could see a finished request's
+        // old `submitted` with its new `done` and send it to the disk again (a time slice may end
+        // between the two loads: blk and fs share a priority).
+        let done = p.done.load(Acquire);
+        let mut new = p.submitted.load(Acquire) & !done & !self.taken;
         while new != 0 {
             let i = new.trailing_zeros() as usize;
             new &= new - 1;
