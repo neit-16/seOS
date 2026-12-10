@@ -81,6 +81,9 @@ impl Processes {
             (crate::dtb::no_uart(), "no-uart"),
             (cfg!(feature = "headless"), "headless"),
             (cfg!(feature = "selftest"), "selftest"),
+            // The test suites' build (debug, self-tests) runs the cache operations around DMA
+            // on every path, coherent or not; `bench` (release) measures what users get (ADR-58).
+            (cfg!(all(feature = "selftest", debug_assertions)), "dma-ops"),
         ] {
             if on {
                 strings.push(String::from(flag));

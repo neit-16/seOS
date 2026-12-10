@@ -250,9 +250,12 @@ impl Sys {
         extra: impl FnOnce(&mut Remote, &mut Built, Option<GuardSide>) -> Result<(), SpawnError>,
     ) -> Result<usize, SpawnError> {
         let side = class.and(self.free_window());
+        // Drivers and dmaguard skip the cache operations on coherent DMA (ADR-58).
+        let dma = (self.hw.dma_skip && (side.is_some() || kind == Kind::Dmaguard))
+            .then_some(libos::dma::COHERENT_ARG);
         let mut len = 0;
         let shm = abi::SHM_INIT as *mut u8;
-        for a in strings {
+        for a in strings.iter().copied().chain(dma) {
             if len + a.len() + 1 > abi::PAGE {
                 return Err(SpawnError::TooManyArgs);
             }
@@ -505,6 +508,9 @@ fn main(args: libos::Args) -> i64 {
         dma_victim: None,
         starts: alloc::collections::BTreeMap::new(),
     };
+    if sys.hw.dma_skip {
+        say!("dma: PCIe is dma-coherent, cache operations skipped");
+    }
     if let Err(e) = sys.start_servers() {
         say!("system servers: {e:?}");
     }

@@ -388,7 +388,8 @@ impl Handler for Guard {
     }
 }
 
-fn main(_args: libos::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
+    libos::dma::configure(&args);
     let mut guard = Guard {
         slots: (0..g::DRIVERS).map(|_| Slot::default()).collect(),
     };

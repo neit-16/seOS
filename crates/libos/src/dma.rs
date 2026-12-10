@@ -11,9 +11,24 @@
 //! VSpace (`abi::CAP_VSPACE_SELF`), one call per page: the kernel refuses a range across pages,
 //! and user mode may not run the instructions under every kernel build (not with hypervisor
 //! support, the assured build). QEMU's and VirtualBox's devices snoop: there the calls cost
-//! time and change nothing.
+//! time and change nothing, so they are skipped when the device tree says so ([`configure`]).
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const PAGE: usize = 4096;
+
+/// The argument `sysinit` adds for drivers and `dmaguard` when the PCIe host bridge is
+/// `dma-coherent` and the build is not a test build.
+pub const COHERENT_ARG: &str = "dma-coherent";
+
+static COHERENT: AtomicBool = AtomicBool::new(false);
+
+/// At a driver's start: with [`COHERENT_ARG`], [`to_device`] and [`from_device`] do nothing.
+pub fn configure(args: &crate::Args) {
+    if args.iter().any(|a| a == COHERENT_ARG) {
+        COHERENT.store(true, Ordering::Relaxed);
+    }
+}
 
 fn ipc() -> &'static mut sel4_sys::seL4_IPCBuffer {
     // SAFETY: init maps the IPC buffer there; drivers and `dmaguard` are single-threaded.
@@ -23,6 +38,9 @@ fn ipc() -> &'static mut sel4_sys::seL4_IPCBuffer {
 /// `op` on `[va, va + len)`, a page at a time. A failure is a bug (no cap, a range not mapped
 /// here): panics, so that it shows in the tests rather than as stale data on hardware.
 fn each_page(va: usize, len: usize, clean_only: bool) {
+    if COHERENT.load(Ordering::Relaxed) {
+        return;
+    }
     let cap = abi::CAP_VSPACE_SELF as sel4_sys::seL4_CPtr;
     let end = va + len;
     let mut at = va;

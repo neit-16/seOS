@@ -338,6 +338,7 @@ fn start_mmio(pa: u64) -> Result<(Card, usize), String> {
 }
 
 fn main(args: libos::Args) -> i64 {
+    libos::dma::configure(&args);
     let hex = |key: &str| {
         args.iter()
             .find_map(|a| a.strip_prefix(key))

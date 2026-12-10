@@ -376,7 +376,8 @@ impl Handler for Host {
     }
 }
 
-fn main(_args: libos::Args) -> i64 {
+fn main(args: libos::Args) -> i64 {
+    libos::dma::configure(&args);
     let t0 = libos::now();
     let usb = match usb::Usb::start(&mut log) {
         Ok(u) => u,

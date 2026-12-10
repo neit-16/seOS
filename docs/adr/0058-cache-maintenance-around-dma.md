@@ -35,6 +35,10 @@
   | e1000e, igb (`nic`) | each frame sent | each written-back descriptor, each frame received |
   | xHCI (`usb`) | OUT data, control stages | each event TRB, reports, IN data, control stages |
 
+- **Skipped on coherent DMA**, as Linux does:
+  - `sysinit` reads `dma-coherent` on the PCIe host bridge's node (`pci-host-ecam-generic`), which QEMU's and VirtualBox's device trees carry.
+  - It then starts the drivers with a window and `dmaguard` with the argument `dma-coherent`. `libos::dma::configure` reads it, and `to_device` and `from_device` return at once. `sysinit` logs `dma: PCIe is dma-coherent, cache operations skipped`.
+  - **The test suites' build** (debug with self-tests: `test`, `vbox-test`) gets `dma-ops` from `init` and runs the operations on every path anyway, so that they stay tested. `bench` and `budget` (release) measure what users get.
 - **Not done:**
   - **virtio** (`nic`, `devices`' random numbers): a virtio device is a hypervisor's, on the CPUs that share the guest's caches.
   - **QEMU's fw-cfg and ramfb**: they exist only in QEMU.
@@ -49,7 +53,9 @@
 ## Consequences
 
 - **Not verifiable on VMs.** QEMU (TCG or Hypervisor.framework) and VirtualBox emulate devices coherently: a missing call changes nothing there.
-- **What the tests do show:** the calls are made on every path the suites run (NVMe, SD card, e1000e, igb, xHCI, USB pipes), they succeed (no range or rights error), and on Apple silicon under Hypervisor.framework they run the real instructions. The cost is in `bench`.
+- **What the tests do show:** the calls are made on every path the suites run (NVMe, SD card, e1000e, igb, xHCI, USB pipes), they succeed (no range or rights error), and on Apple silicon under Hypervisor.framework they run the real instructions.
+- **The cost, when they run** (earlier `bench`, before the skip): NVMe read −25%, `fs` read −42%, `fs` write −10%. On VMs the skip removes it. On a non-coherent SoC it is the price of correct data.
+- **A device tree that wrongly says `dma-coherent`** gives stale data; one that leaves it out only costs speed.
 - **A driver that polls memory the device writes** must invalidate on each poll. Every poll here does: completion entries, event TRBs, written-back descriptors.
 
 ## Effect on simplicity, resources and speed
