@@ -54,7 +54,7 @@
 
 - **Not verifiable on VMs.** QEMU (TCG or Hypervisor.framework) and VirtualBox emulate devices coherently: a missing call changes nothing there.
 - **What the tests do show:** the calls are made on every path the suites run (NVMe, SD card, e1000e, igb, xHCI, USB pipes), they succeed (no range or rights error), and on Apple silicon under Hypervisor.framework they run the real instructions.
-- **The cost, when they run** (earlier `bench`, before the skip): NVMe read −25%, `fs` read −42%, `fs` write −10%. On VMs the skip removes it. On a non-coherent SoC it is the price of correct data.
+- **The cost, when they run** (`bench 3`, the same evening on the same Mac: before ADR-58, always run, skipped): NVMe read 1,302 → 1,047 MB/s (−20%), `fs` read 2,873 → 1,276 (−56%), `fs` write 513 → 434 (−15%); network, IPC and spawn unchanged. Skipped: 1,461, 2,846, 518, as before ADR-58. On a non-coherent SoC the cost is the price of correct data.
 - **A device tree that wrongly says `dma-coherent`** gives stale data; one that leaves it out only costs speed.
 - **A driver that polls memory the device writes** must invalidate on each poll. Every poll here does: completion entries, event TRBs, written-back descriptors.
 
