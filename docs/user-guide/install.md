@@ -2,9 +2,9 @@
 
 You need a Mac with Apple Silicon (M1 or later) and Oracle VirtualBox 7.2 or later (free, from virtualbox.org). Nothing else is installed on the Mac.
 
-1. Download `os-0.4.0.ova` (about 6 MB), or build it with `cargo xtask release` (`target/dist/os-0.4.0/`).
+1. Download `os-0.5.0.ova` (about 6 MB), or build it with `cargo xtask release` (`target/dist/os-0.5.0/`).
 2. Open VirtualBox and choose **File → Import Appliance…**.
-3. Choose the downloaded file and click **Next**. The window shows *seOS 0.4.0*. Keep every setting as it is and click **Finish**. Importing takes a second.
+3. Choose the downloaded file and click **Next**. The window shows *seOS 0.5.0*. Keep every setting as it is and click **Finish**. Importing takes a second.
 4. Select **seOS** in the list and click **Start**.
 5. A few seconds later the login screen appears.
 

@@ -1,11 +1,12 @@
 # Changelog
 
-## caches around DMA (in progress)
+## caches around DMA, 0.5.0
 
 - **The caches around DMA** (ADR-58): `libos::dma` cleans, or cleans and invalidates, the CPU's caches around every DMA in `dmaguard` and the real-chip drivers (NVMe, SDHCI, e1000e, igb, xHCI), through seL4 on each process's own VSpace. Skipped when the PCIe bridge is `dma-coherent` (QEMU, VirtualBox), except in the test suites' build.
 - Fixed: the first ping after boot took up to a second. smoltcp held back every new ARP or NDP request for a second after any one; the quiet time is now per address (`vendor/smoltcp`, a patch prepared for upstream).
 - Explained: an SD card's 6 MB/s on QEMU is QEMU's card model, which moves one byte and one 512-byte block at a time (`docs/security/known-limits.md`).
 - `cargo xtask repeat` takes `--pcap`.
+- Release notes for 0.5.0 "hardware-ready"; `cargo xtask release` builds `os-0.5.0`. A new `bench` baseline.
 
 ## SD cards, USB sticks
 
