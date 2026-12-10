@@ -6,6 +6,8 @@
 - Fixed: the first ping after boot took up to a second. smoltcp held back every new ARP or NDP request for a second after any one; the quiet time is now per address (`vendor/smoltcp`, a patch prepared for upstream).
 - Explained: an SD card's 6 MB/s on QEMU is QEMU's card model, which moves one byte and one 512-byte block at a time (`docs/security/known-limits.md`).
 - `cargo xtask repeat` takes `--pcap`.
+- Fixed: `blk` could send a finished request to the disk again: it read the request bits in the opposite order to `fs`'s clearing them (a time slice ending between the two reads). Found by review.
+- Fixed: System Info showed version 0.2.0; it and the new `/etc/os-release` show the release's version.
 - Release notes for 0.5.0 "hardware-ready"; `cargo xtask release` builds `os-0.5.0`. A new `bench` baseline.
 
 ## SD cards, USB sticks

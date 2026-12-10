@@ -792,6 +792,8 @@ fn digest(program: &str) -> (String, usize) {
 fn cargo_app(subcommand: &str) -> Command {
     let mut cmd = cargo();
     cmd.env("SEL4_PREFIX", kernel_install())
+        // The release's version, for what programs show (System Info).
+        .env("SEOS_VERSION", VERSION)
         .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
         .args([
             "-p",
@@ -6612,6 +6614,11 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
     }
     let write = |p: &str, data: &[u8]| fs::write(tree.join(p), data).map_err(|e| e.to_string());
+    write(
+        "etc/os-release",
+        format!("NAME=seOS\nID=seos\nVERSION_ID={VERSION}\nPRETTY_NAME=\"seOS {VERSION}\"\n")
+            .as_bytes(),
+    )?;
     write(
         "etc/fs",
         b"# Block cache size of fs, in KiB (at most 2024).\ncache_kib=2048\n",

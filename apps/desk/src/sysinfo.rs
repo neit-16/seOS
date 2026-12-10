@@ -95,7 +95,11 @@ impl App for SysInfo {
         label(
             c,
             parts[0],
-            concat!("seOS ", env!("CARGO_PKG_VERSION"), " · seL4 · aarch64"),
+            // The release's version (xtask's `VERSION`), not this crate's.
+            &format!(
+                "seOS {} · seL4 · aarch64",
+                option_env!("SEOS_VERSION").unwrap_or("dev")
+            ),
         );
         label(
             c,
