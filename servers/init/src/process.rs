@@ -110,6 +110,9 @@ pub(crate) const PRIO_DEVICES: u8 = 190;
 /// `devices`' timer thread (ADR-47): above every service, so wake-ups are on time; its
 /// scheduling context limits it to 200 µs a period.
 pub(crate) const PRIO_TIMER: u8 = 250;
+/// ADR-61: `devices`' software watchdog thread, at `init`'s own priority: a spinning
+/// `init` (its 10 ms round-robin slice) still lets it run each second; below, it would starve.
+pub(crate) const PRIO_WATCHDOG: u8 = 255;
 pub(crate) const PRIO_FS: u8 = 185;
 /// The same as `fs`: drivers sharing a PCIe line must not starve each other. If one has to
 /// wait (a new `net` starting while its card holds the shared line), round robin still gives it

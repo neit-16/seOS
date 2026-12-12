@@ -2676,6 +2676,7 @@ fn aot_checks() -> Result {
 
 /// a module loops with no CPU limit while the gateway is pinged; it runs below the
 /// other programs (`init::NICE`), so the replies stay within 1 ms. The ten modules run on.
+/// the median of 20 replies is judged, not the slowest (see `Step::PingMedian`).
 fn loop_ping() -> Result {
     let crash = "/usr/share/wasm/crash.wasm";
     // A module loops (no CPU limit) while the gateway is pinged.
@@ -2683,20 +2684,24 @@ fn loop_ping() -> Result {
         &[
             "root@127.0.0.1",
             // Started as `wasm` so that `kill wasm` ends it alone (web.wasm runs as `run`).
-            &format!("wasm --fuel 0 {crash} loop & ping -c 5 10.0.2.2; kill wasm"),
+            &format!("wasm --fuel 0 {crash} loop & ping -c 20 10.0.2.2; kill wasm"),
         ],
         &[],
         None,
     )?;
-    let times: Vec<f64> = out
-        .lines()
-        .filter_map(|l| l.split("time=").nth(1)?.strip_suffix(" ms")?.parse().ok())
-        .collect();
-    let worst = times.iter().cloned().fold(0.0, f64::max);
-    if times.len() < 5 || worst > 1.0 {
-        return Err(format!("ping while a module loops: {times:?} ms ({out:?})"));
+    let mut times = ping_times(&out);
+    times.sort_unstable();
+    let (Some(&median), Some(&worst)) = (times.get(times.len() / 2), times.last()) else {
+        return Err(format!("ping while a module loops: no reply ({out:?})"));
+    };
+    if times.len() < 20 || median > 1000 {
+        return Err(format!(
+            "ping while a module loops: median {median} µs, slowest {worst} µs ({out:?})"
+        ));
     }
-    println!("crash: ping to the gateway while a module loops: at most {worst:.3} ms");
+    println!(
+        "crash: ping to the gateway while a module loops: median {median} µs, slowest {worst} µs"
+    );
     Ok(())
 }
 
@@ -5482,28 +5487,7 @@ fn test(verbose: bool) -> Result {
         &|path| host_check(&qemu_disk(), path),
     )?;
 
-    // ADR-60: init hangs (test builds), so svcmgr's next call to it never returns
-    // and nobody feeds the watchdog: within its minute it resets the machine, which boots again.
-    let hung = Instant::now();
-    boot(
-        "watchdog",
-        &loader,
-        &[
-            Step::Expect("login: "),
-            Step::Send("root\r"),
-            Step::Expect("Password: "),
-            Step::Send("root-pw\r"),
-            Step::Expect("/root> "),
-            Step::Send("wdtest\r"),
-            Step::Expect("init hangs now"),
-            Step::Expect("ELF-loader started"),
-            Step::Expect("login: "),
-        ],
-    )?;
-    println!(
-        "watchdog test: PASS (init hung; the machine was reset and at the login prompt again after {:.0}s)",
-        hung.elapsed().as_secs_f64()
-    );
+    watchdog_tests(&|name, steps| boot(name, &loader, steps).map(drop), true)?;
 
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
@@ -7832,6 +7816,58 @@ fn vbox_test() -> Result {
         &|name, steps| vbox_session(&format!("vbox-{name}"), None, steps).map(drop),
         &vbox_host_check,
     )?;
+    // ADR-61: VirtualBox has no hardware watchdog, the software one resets it.
+    watchdog_tests(
+        &|name, steps| vbox_session(&format!("vbox-{name}"), None, steps).map(drop),
+        false,
+    )?;
+    Ok(())
+}
+
+/// ADR-60, 45 (ADR-61): `init` hangs (test builds), so `svcmgr`'s next call to it
+/// never returns and nobody feeds the watchdogs: the software one resets the machine 45 s
+/// later; with it stopped (`wdtest hw`, `hardware`: QEMU), the hardware one within its minute.
+/// The machine boots again to the login prompt.
+fn watchdog_tests(run: &dyn Fn(&str, &[Step]) -> Result, hardware: bool) -> Result {
+    let cases = [
+        ("watchdog", "wdtest\r", 40..56),
+        ("watchdog-hw", "wdtest hw\r", 56..75),
+    ];
+    for (name, cmd, after) in cases.into_iter().take(if hardware { 2 } else { 1 }) {
+        let hung = std::sync::Mutex::new(None::<Instant>);
+        let took = std::sync::Mutex::new(Duration::ZERO);
+        let mark = || {
+            *hung.lock().unwrap() = Some(Instant::now());
+            Ok(())
+        };
+        let measure = || {
+            *took.lock().unwrap() = hung.lock().unwrap().map_or(Duration::ZERO, |t| t.elapsed());
+            Ok(())
+        };
+        run(
+            name,
+            &[
+                Step::Expect("login: "),
+                Step::Send("root\r"),
+                Step::Expect("Password: "),
+                Step::Send("root-pw\r"),
+                Step::Expect("/root> "),
+                Step::Send(cmd),
+                Step::Expect("init hangs now"),
+                Step::Do(&mark),
+                Step::Expect("ELF-loader started"),
+                Step::Do(&measure),
+                Step::Expect("login: "),
+            ],
+        )?;
+        let s = took.lock().unwrap().as_secs();
+        if !after.contains(&s) {
+            return Err(format!(
+                "{name}: the reset came {s} s after init hung (expected {after:?} s)"
+            ));
+        }
+        println!("{name} test: PASS (init hung; reset after {s} s, at the login prompt again)");
+    }
     Ok(())
 }
 

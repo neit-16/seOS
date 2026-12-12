@@ -135,6 +135,10 @@ pub const CAP_SCHED_CONTROL: usize = 27;
 pub const CAP_TIMER_ARM: usize = 28;
 /// `devices` only: seL4's SMC cap, for PSCI power off and reset.
 pub const CAP_SMC: usize = 20;
+/// `devices` only (ADR-61): its software watchdog thread, which `init` made with a
+/// 1 s period at the top priority and its own IPC buffer at `WATCHDOG_IPC`.
+pub const CAP_WATCHDOG_TCB: usize = 70;
+pub const WATCHDOG_IPC: usize = 0x7f_0013_0000;
 /// `devices` only: a send cap to `fs`'s notification (`NOTIFY_TIMER`), for `devices::ALARM`.
 pub const CAP_ALARM: usize = 21;
 /// Servers' reply objects (MCS, ADR-47): each request binds its caller to one; a deferred
@@ -555,8 +559,9 @@ pub mod devices {
     /// Reply: how often the PL031's alarm found the timer more than a second late and woke it
     /// (low 32 bits), and how often the timer thread, woken before its target, yielded another
     /// period (high 32).
-    /// ADR-60: `svcmgr` is alive and `init` answered it: the hardware watchdog is
-    /// fed (system processes and root only). `NotFound`: the machine has none.
+    /// ADR-60: `svcmgr` is alive and `init` answered it: the watchdogs are fed
+    /// (system processes and root only); ADR-61: the software one on every machine.
+    /// `offset` 1, test builds: the software watchdog stops (`wdtest hw`).
     pub const WATCHDOG: u64 = 17;
     pub const TIMER_RESCUES: u64 = 16;
     /// Sources of the wall clock.

@@ -220,6 +220,8 @@ impl Sys {
             ]
         });
         let strings: Vec<&str> = core::iter::once("devices")
+            // Test builds: `wdtest hw` may stop the software watchdog (ADR-61).
+            .chain(hw.selftest.then_some("selftest"))
             .chain(power_arg.iter().map(|s| s.as_str()))
             .chain(rtc_arg.iter().map(|s| s.as_str()))
             .chain(pci_args.iter().flatten().map(|s| s.as_str()))

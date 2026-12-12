@@ -1,5 +1,10 @@
 # Changelog
 
+## a software watchdog on every machine
+
+- **A software watchdog** (ADR-61): a thread of `devices`, at `init`'s priority with 200 µs of CPU each second (MCS), resets the machine 45 s after `svcmgr`'s last feed, on every machine. VirtualBox, which has no watchdog device, now recovers from a hung `init`, `svcmgr` or service (51 s in the test). On QEMU the hardware watchdog stays as the last resort, for a hung kernel; `wdtest hw` tests it alone.
+- The "ping while a module loops" check judges the median of 20 replies too.
+
 ## After 0.6.0
 
 - The test suite's "ping while a program spins" check judges the median of 20 replies against its 1 ms budget, not the slowest of 5. The slowest depends on the Mac: a packet capture showed delays in QEMU's user-mode network and in waking the vCPU, larger without the spinning program than with it. A broken CPU limit would make most replies slow, and so the median. `METRIC ping_busy_median_us` also prints the slowest.

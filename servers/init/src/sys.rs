@@ -497,6 +497,7 @@ impl LinkInputs {
                 }
                 out.signal = Some(send_cap(r, ntfn, abi::NOTIFY_INIT_TIMER)?);
                 devices_timer(r, p, self.init_ep)?;
+                devices_watchdog(r, p, self.init_ep)?;
                 // The SMC cap: devices becomes its only holder (it powers off).
                 p.slot(abi::CAP_SMC)
                     .move_(&abs(SMC.cptr().bits() as Slot))
@@ -518,6 +519,40 @@ impl LinkInputs {
         }
         Ok(out)
     }
+}
+
+/// ADR-61: `devices`' software watchdog thread, in its address space and CSpace,
+/// started by `devices`. A 1 s period at `init`'s priority (it runs whatever else is stuck), and
+/// an IPC buffer of its own: it resets the machine through the SMC cap.
+fn devices_watchdog(
+    r: &mut resource::Allocator<crate::kernel::Sel4>,
+    p: &Built,
+    init_ep: Slot,
+) -> Result<(), SpawnError> {
+    let owner = owner_of(p.index);
+    let tcb = r.alloc(owner, ObjectBlueprint::Tcb)?;
+    let buffer = r.alloc(owner, FrameObjectType::GRANULE.blueprint())?;
+    vspace::map(r, owner, p.vspace, buffer, abi::WATCHDOG_IPC, Rights::RW)?;
+    cap::<sel4::cap_type::Tcb>(tcb)
+        .tcb_configure(
+            cap(p.cnode),
+            sel4::CNodeCapData::new(0, sel4::WORD_SIZE - p.cnode_bits),
+            p.vspace,
+            abi::WATCHDOG_IPC as u64,
+            cap(buffer),
+        )
+        .map_err(kernel)?;
+    let fault = r.alloc_copy(owner)?;
+    abs(fault)
+        .mint(
+            &abs(init_ep),
+            CapRights::new(true, false, false, true),
+            abi::FAULT_BADGE | p.index as u64,
+        )
+        .map_err(kernel)?;
+    res::schedule_in(r, tcb, owner, PRIO_WATCHDOG, 200, 1_000_000, Some(fault))?;
+    p.copy(abi::CAP_WATCHDOG_TCB, tcb)?;
+    Ok(())
 }
 
 /// `devices`' timer thread (ADR-47), in its address space and CSpace, started by `devices` (its

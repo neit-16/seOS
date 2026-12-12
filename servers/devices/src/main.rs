@@ -32,6 +32,8 @@ struct Devices {
     random: random::Random,
     /// ADR-60: the hardware watchdog, if the machine has one.
     watchdog: Option<watchdog::Watchdog>,
+    /// Test builds (`selftest`): `WATCHDOG` 1 stops the software watchdog (`wdtest hw`).
+    test: bool,
     hz: u64,
     /// A slew in progress (`ADJUST_WALL_CLOCK`): its total (µs) and when it started (ticks).
     slew: Option<(i64, u64)>,
@@ -158,7 +160,7 @@ fn ipc() -> &'static mut seL4_IPCBuffer {
 }
 
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+pub(crate) const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 
 /// A PSCI call that does not return when it succeeds.
 fn psci(function: u64) {
@@ -432,13 +434,18 @@ impl Handler for Devices {
                 Reply::Now(Response::err(Status::NotPermitted))
             }
             (Op::Control, abi::devices::RANDOM) => Reply::Now(Response::ok(self.random.next())),
-            (Op::Control, abi::devices::WATCHDOG) => Reply::Now(match self.watchdog.as_mut() {
-                Some(w) => {
+            (Op::Control, abi::devices::WATCHDOG) if req.offset == 1 && self.test => {
+                watchdog::stop_soft();
+                Reply::Now(Response::ok(0))
+            }
+            (Op::Control, abi::devices::WATCHDOG) => {
+                // ADR-61: the software watchdog on every machine, the hardware one too.
+                watchdog::feed_soft(self.hz);
+                if let Some(w) = self.watchdog.as_mut() {
                     w.feed();
-                    Response::ok(0)
                 }
-                None => Response::err(Status::NotFound),
-            }),
+                Reply::Now(Response::ok(0))
+            }
             (Op::Control, abi::devices::ADD_ENTROPY) => {
                 self.random.add(req.offset);
                 Reply::Now(Response::ok(0))
@@ -578,6 +585,7 @@ fn main(args: libos::Args) -> i64 {
         pci,
         random: random::Random::new(wall),
         watchdog: None,
+        test: args.iter().any(|a| a == "selftest"),
         hz,
         slew: None,
         sleepers: [None; SLEEPERS],
@@ -615,7 +623,9 @@ fn main(args: libos::Args) -> i64 {
     for (slot, card) in dev_page().nics.iter().zip(cards) {
         slot.store(card.bdf as u32 + 1, Ordering::Release);
     }
-    // ADR-60: the watchdog, armed for the boot.
+    // ADR-61: the software watchdog, on every machine, for the boot.
+    watchdog::start_soft(hz);
+    // ADR-60: the hardware watchdog, armed for the boot.
     match watchdog::Watchdog::start(list) {
         Ok(w) => {
             devices.watchdog = Some(w);

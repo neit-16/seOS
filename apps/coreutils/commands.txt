@@ -50,6 +50,6 @@ uniq	drop repeated adjacent lines
 uptime	time since boot
 usbdisk	USB sticks' raw blocks (root): usbdisk | usbdisk read <slot|-> <file> [first [count]] | usbdisk write <slot|-> <file> [first] (-: the only stick)
 wc	count lines, words, bytes: wc [-l] [-w] [-c] [file]...
-wdtest	test builds, root: init hangs for good; the watchdog must reset the machine within a minute
+wdtest	test builds, root: init hangs for good; the software watchdog must reset the machine within 45 s (hw: it stops first, and QEMU's hardware watchdog must, within a minute): wdtest [hw]
 which	where a command is: which <name>...
 whoami	your user name

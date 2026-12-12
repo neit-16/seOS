@@ -127,6 +127,13 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
         // ADR-60, test builds: init hangs for good; the watchdog must reset the
         // machine (within a minute of svcmgr's last feed).
         "wdtest" => {
+            // ADR-61: `hw`, the software watchdog stopped first: QEMU's hardware one.
+            if args == ["hw"] {
+                if let Err(e) = libos::sys::stop_software_watchdog() {
+                    return fail("wdtest", "software watchdog", e);
+                }
+                println!("wdtest: software watchdog stopped");
+            }
             println!("wdtest: init hangs now; the watchdog must reset the machine");
             let init = libos::Handle::from_slot(abi::CAP_INIT);
             let r = init.control(abi::init::HANG, 0);

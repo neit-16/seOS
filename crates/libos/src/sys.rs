@@ -128,6 +128,11 @@ pub fn feed_watchdog() -> Result<u64> {
     devices().control(abi::devices::WATCHDOG, 0)
 }
 
+/// Test builds (`wdtest hw`): stops the software watchdog, leaving the hardware one.
+pub fn stop_software_watchdog() -> Result<u64> {
+    devices().control(abi::devices::WATCHDOG, 1)
+}
+
 pub fn reboot() -> Error {
     let _ = fs::sync();
     devices()
