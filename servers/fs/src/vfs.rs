@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 pub use ext2::{Entry, Error, Kind, Owner, Stat};
 
-use crate::cache::Cache;
+use crate::cache::View;
 
 pub trait Vfs {
     fn root(&self) -> u32;
@@ -70,7 +70,7 @@ pub trait Vfs {
     fn statfs(&self) -> (u64, u64);
 }
 
-impl Vfs for ext2::Ext2<Cache> {
+impl Vfs for ext2::Ext2<View> {
     fn root(&self) -> u32 {
         2
     }
@@ -154,7 +154,11 @@ impl Vfs for ext2::Ext2<Cache> {
     }
     fn sync(&mut self) -> Result<(), Error> {
         ext2::Ext2::sync(self)?;
-        self.blocks_mut().flush().map_err(|_| Error::Io)?;
+        self.blocks_mut()
+            .cache
+            .borrow_mut()
+            .flush()
+            .map_err(|_| Error::Io)?;
         // ADR-52: committed: blocks freed before it may be given out again.
         ext2::Ext2::committed(self);
         Ok(())
@@ -627,8 +631,8 @@ impl Vfs for RamFs {
 /// ADR-52: blocks freed since the last commit are held back. On a disk full but
 /// for those, the operation commits and tries once more.
 fn again<T>(
-    fs: &mut ext2::Ext2<Cache>,
-    op: impl Fn(&mut ext2::Ext2<Cache>) -> Result<T, Error>,
+    fs: &mut ext2::Ext2<View>,
+    op: impl Fn(&mut ext2::Ext2<View>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     match op(fs) {
         Err(Error::NoSpace) => {
@@ -636,5 +640,80 @@ fn again<T>(
             op(fs)
         }
         r => r,
+    }
+}
+
+/// ADR-62: a system slot, mounted read-only: reads go through, every change is
+/// `ReadOnly`. Only an update writes a slot, whole and raw, while it is not mounted.
+pub struct ReadOnly(pub ext2::Ext2<View>);
+
+impl Vfs for ReadOnly {
+    fn root(&self) -> u32 {
+        Vfs::root(&self.0)
+    }
+    fn lookup(&mut self, dir: u32, name: &str) -> Result<u32, Error> {
+        Vfs::lookup(&mut self.0, dir, name)
+    }
+    fn stat(&mut self, ino: u32) -> Result<Stat, Error> {
+        Vfs::stat(&mut self.0, ino)
+    }
+    fn read(&mut self, ino: u32, pos: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        Vfs::read(&mut self.0, ino, pos, buf)
+    }
+    fn write(&mut self, _: u32, _: u64, _: &[u8], _: u32) -> Result<usize, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn truncate(&mut self, _: u32, _: u64, _: u32) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn set_times(
+        &mut self,
+        _: u32,
+        _: Option<(u32, u32)>,
+        _: Option<(u32, u32)>,
+    ) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn readdir(&mut self, ino: u32, pos: u64) -> Result<Option<(Entry, u64)>, Error> {
+        Vfs::readdir(&mut self.0, ino, pos)
+    }
+    fn create(&mut self, _: u32, _: &str, _: Owner, _: u32) -> Result<u32, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn mkdir(&mut self, _: u32, _: &str, _: Owner, _: u32) -> Result<u32, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn set_attr(&mut self, _: u32, _: Option<u16>, _: Option<(u32, u32)>) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn unlink(&mut self, _: u32, _: &str, _: u32) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn unlink_keep(&mut self, _: u32, _: &str, _: u32) -> Result<u32, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn release(&mut self, _: u32, _: u32) -> Result<(), Error> {
+        Ok(()) // nothing is ever removed here
+    }
+    fn rmdir(&mut self, _: u32, _: &str, _: u32) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn rename(&mut self, _: u32, _: &str, _: u32, _: &str, _: u32) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn symlink(&mut self, _: u32, _: &str, _: &str, _: Owner, _: u32) -> Result<u32, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn readlink(&mut self, ino: u32) -> Result<String, Error> {
+        Vfs::readlink(&mut self.0, ino)
+    }
+    fn link(&mut self, _: u32, _: &str, _: u32, _: u32) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn sync(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn statfs(&self) -> (u64, u64) {
+        Vfs::statfs(&self.0)
     }
 }

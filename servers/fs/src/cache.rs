@@ -375,25 +375,62 @@ impl Cache {
     }
 }
 
-impl ext2::Blocks for Cache {
+/// ADR-62: the one cache of the disk, shared by the data file system and the
+/// system slot (`fs` runs one request at a time: no borrow outlives a call).
+pub type Shared = alloc::rc::Rc<core::cell::RefCell<Cache>>;
+
+/// A file system's blocks in the shared cache: block `n` is the cache's `offset + n`, below
+/// `len`. The cache's blocks start at the data partition (offset 0, its journal's numbering);
+/// a system slot comes after it. A read-only view never marks a block dirty: its file system
+/// is wrapped in `vfs::ReadOnly`, which refuses every change before it reaches here.
+pub struct View {
+    pub cache: Shared,
+    offset: u64,
+    len: u64,
+    writable: bool,
+}
+
+impl View {
+    pub fn new(cache: Shared, offset: u64, len: u64, writable: bool) -> View {
+        View {
+            cache,
+            offset,
+            len,
+            writable,
+        }
+    }
+}
+
+impl ext2::Blocks for View {
     fn get(&mut self, n: u64) -> Result<&mut [u8], ext2::Error> {
-        if n >= self.len {
+        let mut cache = self.cache.borrow_mut();
+        if n >= self.len || self.offset + n >= cache.len {
             return Err(ext2::Error::Corrupt);
         }
-        let s = self.get_block(n).map_err(|_| ext2::Error::Io)?;
+        let s = cache
+            .get_block(self.offset + n)
+            .map_err(|_| ext2::Error::Io)?;
+        // The slot is DMA memory, not the cache's: valid until the next `get` (as `Blocks`
+        // promises), whatever borrows the cache in between.
         Ok(dma(slot_at(s), BLOCK))
     }
 
     fn dirty(&mut self, n: u64) {
-        self.mark(n, Dirty::Meta);
+        if self.writable {
+            self.cache.borrow_mut().mark(self.offset + n, Dirty::Meta);
+        }
     }
 
     fn dirty_data(&mut self, n: u64) {
-        self.mark(n, Dirty::Data);
+        if self.writable {
+            self.cache.borrow_mut().mark(self.offset + n, Dirty::Data);
+        }
     }
 
     fn journal(&mut self, journal: ext2::journal::Journal) {
-        self.journal = Some(journal);
+        if self.writable {
+            self.cache.borrow_mut().journal = Some(journal);
+        }
     }
 }
 

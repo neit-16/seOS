@@ -35,6 +35,8 @@ pub enum Error {
     Corrupt,
     /// A directory cannot move into itself or below itself.
     Invalid,
+    /// ADR-62: a change to a file system mounted read-only (`fs`'s system slot).
+    ReadOnly,
 }
 
 /// The block cache the file system runs on. Blocks are `BLOCK` bytes.

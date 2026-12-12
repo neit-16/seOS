@@ -24,7 +24,7 @@ use abi::fs as api;
 use libos::{eprintln, println};
 use server::{Ctx, Handler, Op, Reply, Request, Response, Status};
 
-use cache::{Cache, dma};
+use cache::{Cache, View, dma};
 use disk::{Disk, wait_disk};
 use vfs::{Error, Kind, Owner, RamFs, Stat, Vfs};
 
@@ -45,9 +45,15 @@ const LINUX_FS: [u8; 16] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mount {
+    /// The disk's file system at `/`: the data partition on an A/B disk.
     Disk,
     Tmp,
+    /// ADR-62: the running system slot, read-only: `/bin`, `/sbin`, `/usr`.
+    Sys,
 }
+
+/// ADR-62: the directories a system slot holds; the data partition has them empty.
+const SYSTEM_DIRS: [&str; 3] = ["bin", "sbin", "usr"];
 
 #[derive(Clone)]
 struct Open {
@@ -183,7 +189,10 @@ struct Shared {
 }
 
 struct Fs {
-    disk: Option<ext2::Ext2<Cache>>,
+    disk: Option<ext2::Ext2<View>>,
+    /// ADR-62: the running system slot, and the cache both share with the disk.
+    sys: Option<vfs::ReadOnly>,
+    cache: Option<cache::Shared>,
     tmp: RamFs,
     opens: Vec<Option<Open>>,
     /// Files removed while open: freed when their last handle closes.
@@ -236,6 +245,7 @@ fn to_status(e: Error) -> Status {
         Error::NoSpace => Status::NoSpace,
         Error::NameTooLong | Error::TooLarge => Status::TooLarge,
         Error::Io | Error::Corrupt | Error::Invalid => Status::BadRequest,
+        Error::ReadOnly => Status::NotPermitted,
     }
 }
 
@@ -285,11 +295,17 @@ impl Fs {
                 .map(|d| d as &mut dyn Vfs)
                 .ok_or(Error::NotFound),
             Mount::Tmp => Ok(&mut self.tmp),
+            Mount::Sys => self
+                .sys
+                .as_mut()
+                .map(|d| d as &mut dyn Vfs)
+                .ok_or(Error::NotFound),
         }
     }
 
-    /// The mount and the components below it of `path` (normalized, taken from `/`).
-    fn split(path: &str) -> (Mount, Vec<String>) {
+    /// The mount and the components below it of `path` (normalized, taken from `/`). A
+    /// system slot's root holds `bin`, `sbin` and `usr` themselves: those paths stay whole.
+    fn split(&self, path: &str) -> (Mount, Vec<String>) {
         let norm = cmdline::absolute("/", path);
         let parts: Vec<String> = norm
             .split('/')
@@ -298,6 +314,12 @@ impl Fs {
             .collect();
         if parts.first().is_some_and(|p| p == "tmp") {
             (Mount::Tmp, parts[1..].to_vec())
+        } else if self.sys.is_some()
+            && parts
+                .first()
+                .is_some_and(|p| SYSTEM_DIRS.contains(&p.as_str()))
+        {
+            (Mount::Sys, parts)
         } else {
             (Mount::Disk, parts)
         }
@@ -307,7 +329,7 @@ impl Fs {
     /// on the way (`/tmp` itself is a directory of `/` for that purpose). A symbolic link on
     /// the way is `Perm::Link`: none is followed (ADR-41). The last part may be one.
     fn walk(&mut self, c: &Cred, m: Mount, parts: &[String]) -> Result<u32, Perm> {
-        if m == Mount::Tmp {
+        if m != Mount::Disk {
             self.check(c, Mount::Disk, 2, SEARCH)?;
         }
         let fs = self.vfs(m)?;
@@ -336,14 +358,14 @@ impl Fs {
     }
 
     fn resolve(&mut self, c: &Cred, path: &str) -> Result<(Mount, u32), Perm> {
-        let (m, parts) = Self::split(path);
+        let (m, parts) = self.split(path);
         Ok((m, self.walk(c, m, &parts)?))
     }
 
     /// The directory holding the last component of `path`, and that name. A mount's root has
     /// no parent here (`Exists`: it cannot be created, removed or renamed).
     fn parent(&mut self, c: &Cred, path: &str) -> Result<(Mount, u32, String), Perm> {
-        let (m, mut parts) = Self::split(path);
+        let (m, mut parts) = self.split(path);
         let name = parts.pop().ok_or(Error::Exists)?;
         if m == Mount::Disk && parts.is_empty() && name == "tmp" {
             return Err(Error::Exists.into());
@@ -1134,16 +1156,20 @@ impl Fs {
 
     /// One pass of `after`; whether signals (the timer's too) were stashed meanwhile.
     fn after_once(&mut self) -> bool {
-        let Some(d) = self.disk.as_mut() else {
+        let Some(shared) = self.cache.clone() else {
             return false;
         };
-        let cache = d.blocks_mut();
-        let timer = core::mem::take(&mut cache.timer_pending);
-        let other = core::mem::take(&mut cache.other_signals);
-        let dirty = cache.dirty_count != 0;
-        // ADR-52: a transaction commits here, between requests, before the cache
-        // has to make room by writing metadata in the middle of one.
-        let crowded = cache.meta_dirty() > cache.slots() / 4;
+        let (timer, other, dirty, crowded) = {
+            let mut cache = shared.borrow_mut();
+            (
+                core::mem::take(&mut cache.timer_pending),
+                core::mem::take(&mut cache.other_signals),
+                cache.dirty_count != 0,
+                // ADR-52: a transaction commits here, between requests, before the
+                // cache has to make room by writing metadata in the middle of one.
+                cache.meta_dirty() > cache.slots() / 4,
+            )
+        };
         if other & abi::NOTIFY_CLIENTS != 0 {
             self.close_ended();
         }
@@ -1161,9 +1187,8 @@ impl Fs {
             let devices = libos::Handle::from_slot(abi::CAP_DEVICES);
             self.alarm_set = devices.control(abi::devices::ALARM, 1_000_000).is_ok();
         }
-        self.disk
-            .as_mut()
-            .is_some_and(|d| d.blocks_mut().other_signals != 0 || d.blocks_mut().timer_pending)
+        let cache = shared.borrow();
+        cache.other_signals != 0 || cache.timer_pending
     }
 
     /// `init`'s new log records to the end of `/var/log/system.log`, as one write. At
@@ -1297,6 +1322,7 @@ fn put_stat(shm: &mut [u8], at: usize, st: &vfs::Stat, m: Mount) {
             dev: match m {
                 Mount::Disk => 1,
                 Mount::Tmp => 2,
+                Mount::Sys => 3,
             },
             links: st.links as u32,
         },
@@ -1336,9 +1362,9 @@ impl Handler for Fs {
             self.drain_log();
         }
         if bits & abi::NOTIFY_TIMER != 0
-            && let Some(d) = self.disk.as_mut()
+            && let Some(cache) = self.cache.as_ref()
         {
-            d.blocks_mut().timer_pending = true;
+            cache.borrow_mut().timer_pending = true;
         }
         self.after();
     }
@@ -1465,8 +1491,17 @@ fn raw(disk: &mut Disk, write: bool, lba: u64, len: usize, at: usize) -> Result<
     wait_disk(disk).0
 }
 
-/// The ext2 partition from the GPT: (first byte, length in bytes).
-fn find_partition(disk: &mut Disk) -> Result<Option<(u64, u64)>, disk::Error> {
+/// The partitions `fs` mounts, as (first byte, length in bytes).
+enum Layout {
+    /// One ext2/ext3 partition of the Linux type at `/` (disks made).
+    Single((u64, u64)),
+    /// ADR-62: the data partition at `/`, and the running system slot (after it on
+    /// the disk) for `/bin`, `/sbin` and `/usr`.
+    Slots { data: (u64, u64), sys: (u64, u64) },
+}
+
+/// The partitions from the GPT.
+fn find_partitions(disk: &mut Disk) -> Result<Option<Layout>, disk::Error> {
     let bs = disk.block_size as u64;
     let buf = nvme::RESERVED;
     raw(disk, false, 1, bs as usize, buf)?;
@@ -1490,10 +1525,19 @@ fn find_partition(disk: &mut Disk) -> Result<Option<(u64, u64)>, disk::Error> {
         buf,
     )?;
     let table = dma(buf, size * count);
-    Ok(table.chunks(size).find(|e| e[0..16] == LINUX_FS).map(|e| {
-        let (first, last) = (word(e, 32), word(e, 40));
-        (first * bs, (last + 1 - first) * bs)
-    }))
+    let find = |kind: &[u8; 16]| {
+        table.chunks(size).find(|e| e[0..16] == *kind).map(|e| {
+            let (first, last) = (word(e, 32), word(e, 40));
+            (first * bs, (last + 1 - first) * bs)
+        })
+    };
+    // shortcut: always slot A; the slots' state (`abi::disk::STATE`) chooses.
+    if let (Some(data), Some(sys)) = (find(&abi::disk::DATA), find(&abi::disk::SYS_A))
+        && sys.0 >= data.0 + data.1
+    {
+        return Ok(Some(Layout::Slots { data, sys }));
+    }
+    Ok(find(&LINUX_FS).map(Layout::Single))
 }
 
 /// NVMe self-test (`--selftest`): read speed (at least 50 MB/s) with many 64 KiB
@@ -1561,24 +1605,45 @@ fn main(args: libos::Args) -> i64 {
     {
         eprintln!("fs: NVME SELFTEST: FAIL ({e:?})");
     }
-    let part = find_partition(&mut disk).unwrap_or_else(|e| {
+    let layout = find_partitions(&mut disk).unwrap_or_else(|e| {
         eprintln!("fs: cannot read the partition table: {e:?}");
         None
     });
-    let disk = match part {
-        None => {
-            eprintln!("fs: no ext2 partition: only /tmp is available");
-            None
-        }
-        Some((start, len)) => {
-            let cache = Cache::new(disk, start, len, DEFAULT_CACHE_KIB * 1024 / cache::BLOCK);
-            ext2::Ext2::mount(cache)
-                .inspect_err(|e| eprintln!("fs: cannot mount the system partition: {e:?}"))
-                .ok()
-        }
-    };
+    let (disk, sys, cache) =
+        match layout {
+            None => {
+                eprintln!("fs: no ext2 partition: only /tmp is available");
+                (None, None, None)
+            }
+            Some(layout) => {
+                let ((start, len), sys) = match layout {
+                    Layout::Single(part) => (part, None),
+                    Layout::Slots { data, sys } => (data, Some(sys)),
+                };
+                // One cache for the disk from the data partition's start (its journal's numbering)
+                // through the system slot.
+                let span = sys.map_or(len, |(s, l)| s + l - start);
+                let cache: cache::Shared = alloc::rc::Rc::new(core::cell::RefCell::new(
+                    Cache::new(disk, start, span, DEFAULT_CACHE_KIB * 1024 / cache::BLOCK),
+                ));
+                let blocks = |bytes: u64| bytes / cache::BLOCK as u64;
+                let data = ext2::Ext2::mount(View::new(cache.clone(), 0, blocks(len), true))
+                    .inspect_err(|e| eprintln!("fs: cannot mount the data partition: {e:?}"))
+                    .ok();
+                let sys = sys.and_then(|(s, l)| {
+                    let view = View::new(cache.clone(), blocks(s - start), blocks(l), false);
+                    ext2::Ext2::mount(view)
+                        .inspect_err(|e| eprintln!("fs: cannot mount the system slot: {e:?}"))
+                        .ok()
+                        .map(vfs::ReadOnly)
+                });
+                (data, sys, Some(cache))
+            }
+        };
     let mut fs = Fs {
         disk,
+        sys,
+        cache,
         tmp: RamFs::new(TMP_LIMIT),
         opens: (0..MAX_OPEN).map(|_| None).collect(),
         orphans: Vec::new(),
@@ -1610,9 +1675,9 @@ fn main(args: libos::Args) -> i64 {
             .lines()
             .find_map(|l| l.trim().strip_prefix("cache_kib="))
             .and_then(|v| v.trim().parse::<usize>().ok())
-            && let Some(d) = fs.disk.as_mut()
+            && let Some(cache) = fs.cache.as_ref()
         {
-            d.blocks_mut().set_slots(kib * 1024 / cache::BLOCK);
+            cache.borrow_mut().set_slots(kib * 1024 / cache::BLOCK);
         }
         if let Some(kib) = text
             .lines()
@@ -1629,12 +1694,9 @@ fn main(args: libos::Args) -> i64 {
     send_shell(&mut fs);
     if let Some(d) = fs.disk.as_mut() {
         let (total, free) = Vfs::statfs(d);
-        let cache_kib = d.blocks_mut().slots() * cache::BLOCK / 1024;
-        let kind = if d.blocks_mut().journaled() {
-            "ext3"
-        } else {
-            "ext2"
-        };
+        let cache = d.blocks_mut().cache.borrow();
+        let cache_kib = cache.slots() * cache::BLOCK / 1024;
+        let kind = if cache.journaled() { "ext3" } else { "ext2" };
         println!(
             "fs: / is {kind} ({} MiB, {} MiB free), cache {cache_kib} KiB; /tmp in RAM ({} KiB)",
             total >> 20,
