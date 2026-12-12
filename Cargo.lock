@@ -362,6 +362,7 @@ dependencies = [
  "dns",
  "firewall",
  "libos",
+ "update",
 ]
 
 [[package]]
@@ -2471,6 +2472,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "update"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "usb"
 version = "0.1.0"
 dependencies = [
@@ -3055,6 +3064,7 @@ dependencies = [
  "ed25519-dalek",
  "sandbox",
  "sha2 0.11.1",
+ "update",
  "wasm-smith",
  "wasmtime",
 ]

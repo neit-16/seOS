@@ -46,7 +46,9 @@ tail	last lines: tail [-n N] [file]...
 touch	create empty files: touch <file>...
 traceroute	the routers on the way to a host: traceroute [-4] [-6] [-I] [-m hops] host
 true	do nothing, successfully
+uname	the running system's version, the kernel's and the machine
 uniq	drop repeated adjacent lines
+update	remote updates of the A/B disk (root): update verify <bundle> (a trusted signer, the signature, every part)
 uptime	time since boot
 usbdisk	USB sticks' raw blocks (root): usbdisk | usbdisk read <slot|-> <file> [first [count]] | usbdisk write <slot|-> <file> [first] (-: the only stick)
 wc	count lines, words, bytes: wc [-l] [-w] [-c] [file]...

@@ -370,6 +370,13 @@ fn main() {
             flag("--save"),
         ),
         Some("release") => make_release(),
+        Some("update-bundle") => update_bundle(
+            platform,
+            args.iter()
+                .skip_while(|a| *a != "--key")
+                .nth(1)
+                .map(String::as_str),
+        ),
         Some("soak") => soak(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60)),
         Some("chaos") => chaos(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(1)),
         Some("chaos-one") => {
@@ -811,6 +818,11 @@ fn cargo_app(subcommand: &str) -> Command {
     cmd.env("SEL4_PREFIX", kernel_install())
         // The release's version, for what programs show (System Info).
         .env("SEOS_VERSION", VERSION)
+        // ADR-63: the key `update` trusts.
+        .env(
+            "SEOS_UPDATE_KEY",
+            aotc::update_public_hex().unwrap_or_default(),
+        )
         .args([subcommand, "-Zunstable-options", "--target", APP_TARGET])
         .args([
             "-p",
@@ -4707,6 +4719,10 @@ fn demo_steps<'a>(
         Step::Expect("kill: no such process: 99999"),
         Step::Send("free\r"),
         Step::Expect(" KiB"),
+        // the running system's version (the slot's programs').
+        Step::Send("uname\r"),
+        Step::Expect("seOS "),
+        Step::Expect(" seL4 17.0.0 aarch64"),
         Step::Send("uptime\r"),
         Step::Expect("up 0h"),
         Step::Send("date\r"),
@@ -4946,6 +4962,14 @@ fn demo_steps<'a>(
         Step::Expect("dmatest: PASS"),
         Step::Expect("> "),
         Step::Send("SMMU_STEPS"),
+        // ADR-63: update bundles are checked before a byte is written.
+        Step::Send("update verify /usr/local/share/update-tests/good.upd\r"),
+        Step::Expect("seOS test-0.0.1, signed and whole"),
+        Step::Send("update verify /usr/local/share/update-tests/bad.upd\r"),
+        Step::Expect("refused: its contents are not what it signed"),
+        Step::Send("update verify /usr/local/share/update-tests/untrusted.upd\r"),
+        Step::Expect("refused: signed with a key this system does not trust"),
+        Step::Expect("> "),
         // dmaguard itself crashes: it starts again, every driver it guarded starts
         // again with a new window, and the network and the disk work (chaos found init waiting
         // on the new dmaguard while it called init).
@@ -6745,8 +6769,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         fs::create_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
     }
     let write = |p: &str, data: &[u8]| fs::write(tree.join(p), data).map_err(|e| e.to_string());
+    // ADR-62: in the system slot, which an update replaces (`/etc` stays).
+    fs::create_dir_all(tree.join("usr/lib")).map_err(|e| e.to_string())?;
     write(
-        "etc/os-release",
+        "usr/lib/os-release",
         format!("NAME=seOS\nID=seos\nVERSION_ID={VERSION}\nPRETTY_NAME=\"seOS {VERSION}\"\n")
             .as_bytes(),
     )?;
@@ -6805,6 +6831,28 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     )?;
     install_programs(&tree)?;
     // what only tests use (the WASI test suite, applications), not in release disks.
+    // ADR-63: test bundles for `update verify`: whole, altered, untrusted.
+    if !reproducible() {
+        let tests = tree.join("usr/local/share/update-tests");
+        fs::create_dir_all(&tests).map_err(|e| e.to_string())?;
+        let boot = b"seOS update test: a boot image\n".repeat(160);
+        let (records, _) = sys_records(
+            &[
+                vec![0u8; 4096],
+                vec![1u8; 4096],
+                vec![0u8; 8192],
+                vec![3u8; 4096],
+            ]
+            .concat(),
+        );
+        let good = bundle_bytes("test-0.0.1", &boot, &records, 8, &aotc::update_key()?);
+        let mut bad = good.clone();
+        bad[update::HEADER + 10] ^= 1;
+        let untrusted = bundle_bytes("test-0.0.1", &boot, &records, 8, &[9u8; 32]);
+        for (name, b) in [("good", &good), ("bad", &bad), ("untrusted", &untrusted)] {
+            fs::write(tests.join(format!("{name}.upd")), b).map_err(|e| e.to_string())?;
+        }
+    }
     if !reproducible() {
         wasi::install(&tree)?;
     }
@@ -7523,7 +7571,80 @@ fn vbox_mine(fresh: bool) -> Result {
     vbox(&["startvm", MINE])
 }
 
-fn make_release() -> Result {
+/// ADR-63: the system slot's image as update records: each non-zero 4 KiB block,
+/// its number first; and the slot's size in blocks.
+fn sys_records(image: &[u8]) -> (Vec<u8>, u64) {
+    let mut out = Vec::new();
+    for (n, block) in image.chunks(update::BLOCK).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            out.extend_from_slice(block);
+            out.resize(out.len() + update::BLOCK - block.len(), 0);
+        }
+    }
+    (out, image.len().div_ceil(update::BLOCK) as u64)
+}
+
+/// A whole bundle: the signed header, the boot image padded to a page, the system records.
+fn bundle_bytes(
+    version: &str,
+    boot: &[u8],
+    records: &[u8],
+    blocks: u64,
+    secret: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = update::sign(version, boot, records, blocks, secret).to_vec();
+    out.extend_from_slice(boot);
+    out.resize(out.len().next_multiple_of(update::BLOCK), 0);
+    out.extend_from_slice(records);
+    out
+}
+
+/// ADR-63: `cargo xtask update-bundle [--platform vbox|qemu-efi] [--key <file>]`:
+/// the release build's boot image and system slot as an update bundle, signed with the
+/// 32-byte Ed25519 secret in `<file>` (default: the development key). A bundle is for one
+/// machine: the boot image carries its device tree.
+fn update_bundle(platform: Platform, key: Option<&str>) -> Result {
+    if platform == Platform::Qemu {
+        return Err(
+            "update-bundle: --platform vbox or qemu-efi (machines that boot from the disk)".into(),
+        );
+    }
+    release_mode();
+    let disk = image(platform, true, false)?;
+    let dir = disk.parent().unwrap();
+    let boot = fs::read(dir.join("BOOTAA64.EFI")).map_err(|e| e.to_string())?;
+    let sys = fs::read(dir.join("sys.img")).map_err(|e| e.to_string())?;
+    let (records, blocks) = sys_records(&sys);
+    let secret: [u8; 32] = match key {
+        Some(path) => fs::read(path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .try_into()
+            .map_err(|_| format!("{path}: not 32 bytes"))?,
+        None => aotc::update_key()?,
+    };
+    let out = root().join(format!(
+        "target/dist/updates/seos-{VERSION}-{}.upd",
+        platform.name()
+    ));
+    fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;
+    let bytes = bundle_bytes(VERSION, &boot, &records, blocks, &secret);
+    fs::write(&out, &bytes).map_err(|e| e.to_string())?;
+    println!(
+        "{}: seOS {VERSION} for {} ({} KB: boot image {} KB, system {} of {} blocks)",
+        out.display(),
+        platform.name(),
+        bytes.len() / 1000,
+        boot.len() / 1000,
+        records.len() / update::RECORD,
+        blocks
+    );
+    Ok(())
+}
+
+/// What a release is built with: a 256 MiB disk, the same bytes from the same sources, no
+/// test files (`release`, and `update-bundle`, whose bundles carry a release).
+fn release_mode() {
     let _ = DISK_SIZE_MIB.set(256);
     let _ = REPRODUCIBLE.set(true);
     // SAFETY: xtask is single-threaded here; the tools started from now on inherit these.
@@ -7531,6 +7652,10 @@ fn make_release() -> Result {
         env::set_var("E2FSPROGS_FAKE_TIME", RELEASE_EPOCH.to_string());
         env::set_var("SOURCE_DATE_EPOCH", RELEASE_EPOCH.to_string());
     }
+}
+
+fn make_release() -> Result {
+    release_mode();
     let disk = image(Platform::Vbox, true, false)?;
     let name = format!("os-{VERSION}");
     let out = root().join("target/dist").join(&name);

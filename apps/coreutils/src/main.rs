@@ -14,6 +14,7 @@ mod net;
 mod sftp;
 mod sys;
 mod text;
+mod update;
 mod usbdisk;
 mod users;
 
@@ -71,6 +72,7 @@ fn main(args: libos::Args) -> i64 {
         "sftp-server" => sftp::run(rest),
         "edit" => edit::run(rest),
         "usbdisk" => usbdisk::run(rest),
+        "update" => update::run(rest),
         _ => sys::run(name, rest),
     }
 }

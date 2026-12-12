@@ -40,6 +40,15 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
             Some(s) => libos::sleep(Duration::from_secs(s)).map_or(1, |()| 0),
             None => usage("sleep <seconds>"),
         },
+        // the version of the running system slot (`/usr/lib/os-release` says the
+        // same), the kernel and the machine.
+        "uname" => {
+            println!(
+                "seOS {} seL4 17.0.0 aarch64",
+                option_env!("SEOS_VERSION").unwrap_or("dev")
+            );
+            0
+        }
         "uptime" => {
             let s = libos::now().as_secs();
             println!("up {}h {:02}m {:02}s", s / 3600, s / 60 % 60, s % 60);

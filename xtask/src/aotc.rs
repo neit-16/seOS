@@ -59,7 +59,29 @@ pub fn compile(wasm: &[u8]) -> Result<Vec<u8>> {
 
 /// The development key's secret, made on first use.
 pub fn dev_key() -> Result<[u8; 32]> {
-    let path = root().join("target/aot-dev.key");
+    key_file("target/aot-dev.key")
+}
+
+/// ADR-63: the development key of update bundles, made on first use.
+pub fn update_key() -> Result<[u8; 32]> {
+    key_file("target/update-dev.key")
+}
+
+/// The update bundles' trusted public key (hexadecimal), built into `update`: from
+/// `SEOS_UPDATE_KEY` when set (a release key, whose secret the maintainer keeps), else the development
+/// key's.
+pub fn update_public_hex() -> Result<String> {
+    if let Ok(k) = std::env::var("SEOS_UPDATE_KEY") {
+        return Ok(k);
+    }
+    Ok(aotfile::public_key(&update_key()?)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn key_file(rel: &str) -> Result<[u8; 32]> {
+    let path = root().join(rel);
     if let Ok(k) = fs::read(&path) {
         return k
             .try_into()

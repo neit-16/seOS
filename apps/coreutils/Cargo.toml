@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+update.workspace = true
 abi.workspace = true
 cmdline.workspace = true
 dns.workspace = true
