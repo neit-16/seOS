@@ -561,7 +561,9 @@ pub mod devices {
     /// period (high 32).
     /// ADR-60: `svcmgr` is alive and `init` answered it: the watchdogs are fed
     /// (system processes and root only); ADR-61: the software one on every machine.
-    /// `offset` 1, test builds: the software watchdog stops (`wdtest hw`).
+    /// `offset` 1, test builds: the software watchdog stops (`wdtest hw`). `offset` 2: 1 if it
+    /// was fed since `devices` started (`wdtest` waits for it: on an SD card `svcmgr` starts
+    /// after the login prompt).
     pub const WATCHDOG: u64 = 17;
     pub const TIMER_RESCUES: u64 = 16;
     /// Sources of the wall clock.
@@ -1112,6 +1114,10 @@ pub mod disk {
         0x01,
     ];
 }
+
+/// The programs' default `PATH`. ADR-62: `/bin` is the read-only system slot's;
+/// programs installed on the machine go to `/usr/local/bin`, on the data partition.
+pub const PATH: &str = "/usr/local/bin:/bin";
 
 /// Where `net` maps its `NetPage`.
 pub const NET_PAGE: usize = 0x40_0006_0000;

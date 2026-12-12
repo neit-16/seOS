@@ -73,7 +73,7 @@ Limits:
 
 ### Software that runs unchanged
 
-Built from the released sources, without changing them (`cargo xtask wasi-test` builds and checks them, on test disks in `/usr/share/wasm-tests/apps`):
+Built from the released sources, without changing them (`cargo xtask wasi-test` builds and checks them, on test disks in `/usr/local/share/wasm-tests/apps`):
 
 | Application | Built with | Checked |
 |---|---|---|
@@ -82,8 +82,8 @@ Built from the released sources, without changing them (`cargo xtask wasi-test` 
 | ripgrep 16.0.0 (`rg`) | `cargo install ripgrep --target wasm32-wasip1` | Searches in `/etc` given as `/etc` |
 
 ```
-/root> run --dir /root/db:/ /usr/share/wasm-tests/apps/sqlite3.wasm /notes.db "CREATE TABLE n(t); INSERT INTO n VALUES ('hi'); SELECT * FROM n;"
-/root> run --dir /etc:/etc /usr/share/wasm-tests/apps/rg.wasm --no-config daemon /etc
+/root> run --dir /root/db:/ /usr/local/share/wasm-tests/apps/sqlite3.wasm /notes.db "CREATE TABLE n(t); INSERT INTO n VALUES ('hi'); SELECT * FROM n;"
+/root> run --dir /etc:/etc /usr/local/share/wasm-tests/apps/rg.wasm --no-config daemon /etc
 ```
 
 CPython 3.14 for WASI loads (10,654 functions) but asks for 40 MiB of memory at start: on QEMU's 256 MB test machine a program may have about 56 MiB, too little with the interpreter around it; on a 1 GB machine it fits.

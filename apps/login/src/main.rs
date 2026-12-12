@@ -331,7 +331,7 @@ fn session(a: &Account) {
     let env: Vec<(String, String)> = [
         ("HOME", a.home.as_str()),
         ("USER", a.name.as_str()),
-        ("PATH", "/bin"),
+        ("PATH", abi::PATH),
     ]
     .iter()
     .map(|&(k, v)| (k.into(), v.into()))

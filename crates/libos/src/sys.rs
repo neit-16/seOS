@@ -128,6 +128,11 @@ pub fn feed_watchdog() -> Result<u64> {
     devices().control(abi::devices::WATCHDOG, 0)
 }
 
+/// Whether `svcmgr` fed the watchdogs since `devices` started.
+pub fn watchdog_fed() -> Result<bool> {
+    devices().control(abi::devices::WATCHDOG, 2).map(|v| v == 1)
+}
+
 /// Test builds (`wdtest hw`): stops the software watchdog, leaving the hardware one.
 pub fn stop_software_watchdog() -> Result<u64> {
     devices().control(abi::devices::WATCHDOG, 1)

@@ -272,7 +272,7 @@ impl Command {
         let path_var = env
             .iter()
             .find(|(k, _)| k == "PATH")
-            .map_or("/bin", |(_, v)| v.as_str());
+            .map_or(abi::PATH, |(_, v)| v.as_str());
         let path = which_in(&self.program, path_var)?;
         let image = load(&path)?;
         let mut tokens = Vec::new();
@@ -347,7 +347,7 @@ pub fn spawn(program: &str, args: &[&str]) -> Result<Pid> {
 
 /// The file `program` names: a path (with a `/`), or the first match in `PATH`.
 pub fn which(program: &str) -> Result<String> {
-    which_in(program, var("PATH").unwrap_or("/bin"))
+    which_in(program, var("PATH").unwrap_or(abi::PATH))
 }
 
 fn which_in(program: &str, path: &str) -> Result<String> {

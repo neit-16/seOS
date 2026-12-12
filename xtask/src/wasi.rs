@@ -5,7 +5,7 @@
 //!   `wasi-testsuite` clone (branch `prod/testsuite-base`) into `tests/wasi-testsuite`, without
 //!   their custom sections (debug information and names: 104 MB down to 4.4 MB; the code is
 //!   byte for byte the same).
-//! - Test images carry them in `/usr/share/wasm-tests` (not release images, and not counted in
+//! - Test images carry them in `/usr/local/share/wasm-tests` (not release images, and not counted in
 //!   `system_disk_bytes`): `suite` runs every test over SSH as the official runner does with
 //!   wasmtime (`--dir <root>::/`, `--env`, arguments; exit code and stdout compared).
 //! - `cargo xtask wasi-test`: boots the headless build and runs only these.
@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Where test images keep what only tests use.
-pub const GUEST_DIR: &str = "/usr/share/wasm-tests";
+pub const GUEST_DIR: &str = "/usr/local/share/wasm-tests";
 /// The suites (directories of `tests/wasi-testsuite`), as upstream names them.
 const SUITES: &[&str] = &["rust", "c", "assemblyscript"];
 /// The upstream commit vendored (branch `prod/testsuite-base`).
@@ -790,7 +790,7 @@ pub fn steps() -> Vec<Step<'static>> {
         Step::Expect("simd: ok"),
         Step::Expect("code=0"),
         Step::Expect("> "),
-        Step::Send("run /usr/share/wasm-tests/many.wasm; echo code=$?\r"),
+        Step::Send("run /usr/local/share/wasm-tests/many.wasm; echo code=$?\r"),
         Step::Expect("code=7"),
         Step::Expect("> "),
         // store lanes at offsets of 64 KiB and more (vendor/wasmi_ir), and the four
@@ -803,7 +803,7 @@ pub fn steps() -> Vec<Step<'static>> {
         Step::Expect("f4=134"),
         Step::Expect("> "),
         // Past what 1 MiB of memory allows (10,000 functions): refused, saying why.
-        Step::Send("run --memory 1 /usr/share/wasm-tests/many.wasm; echo code=$?\r"),
+        Step::Send("run --memory 1 /usr/local/share/wasm-tests/many.wasm; echo code=$?\r"),
         Step::Expect("60001 functions (at most 10000 here; more memory allows more"),
         Step::Expect("code=1"),
         Step::Expect("> "),
@@ -811,11 +811,11 @@ pub fn steps() -> Vec<Step<'static>> {
 }
 
 /// The regression modules on `/bin/wasm`; `aot_checks` runs them on `/bin/aot`.
-pub const REGRESS: &str = "run /usr/share/wasm-tests/regress/store-lane.wasm; echo store-lane=$?; \
-     run /usr/share/wasm-tests/regress/fuzz-100080.wasm > /tmp/rg; echo f1=$?; \
-     run /usr/share/wasm-tests/regress/fuzz-116081.wasm > /tmp/rg; echo f2=$?; \
-     run /usr/share/wasm-tests/regress/fuzz-119893.wasm > /tmp/rg; echo f3=$?; \
-     run /usr/share/wasm-tests/regress/fuzz-129782.wasm > /tmp/rg; echo f4=$?\r";
+pub const REGRESS: &str = "run /usr/local/share/wasm-tests/regress/store-lane.wasm; echo store-lane=$?; \
+     run /usr/local/share/wasm-tests/regress/fuzz-100080.wasm > /tmp/rg; echo f1=$?; \
+     run /usr/local/share/wasm-tests/regress/fuzz-116081.wasm > /tmp/rg; echo f2=$?; \
+     run /usr/local/share/wasm-tests/regress/fuzz-119893.wasm > /tmp/rg; echo f3=$?; \
+     run /usr/local/share/wasm-tests/regress/fuzz-129782.wasm > /tmp/rg; echo f4=$?\r";
 
 /// `cargo xtask wasi-test`: the headless build, the suite and the applications, nothing else.
 pub fn quick() -> Result {
@@ -1217,7 +1217,7 @@ mod tests {
         let cmd = command(&c);
         assert!(
             cmd.starts_with(
-                "run --memory 16 /usr/share/wasm-tests/wasi-testsuite/as/args.wasm 'it'\\''s' 'b c'"
+                "run --memory 16 /usr/local/share/wasm-tests/wasi-testsuite/as/args.wasm 'it'\\''s' 'b c'"
             ),
             "{cmd}"
         );

@@ -127,6 +127,14 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
         // ADR-60, test builds: init hangs for good; the watchdog must reset the
         // machine (within a minute of svcmgr's last feed).
         "wdtest" => {
+            // Fed once at least: the running limits apply, not the boot's (on an SD card
+            // `svcmgr` starts after the login prompt).
+            for _ in 0..300 {
+                if libos::sys::watchdog_fed() == Ok(true) {
+                    break;
+                }
+                let _ = libos::sleep(core::time::Duration::from_secs(1));
+            }
             // ADR-61: `hw`, the software watchdog stopped first: QEMU's hardware one.
             if args == ["hw"] {
                 if let Err(e) = libos::sys::stop_software_watchdog() {

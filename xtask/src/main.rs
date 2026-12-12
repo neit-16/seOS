@@ -148,7 +148,9 @@ const VBOX_SERIAL_PORT: &str = "6001";
 /// Default disk size (`--disk-mib` changes it): a 64 MiB EFI partition, the rest ext2.
 // 320 (was 160): test disks carry every test module compiled for /bin/aot too
 // (about 70 MB: compiled code is about six times its `.wasm`). Release disks set 256.
-const DISK_MIB: u64 = 320;
+/// ADR-62: two system slots, and the data partition with the test suites
+/// (`/usr/local/share/wasm-tests`, about 110 MB).
+const DISK_MIB: u64 = 448;
 const ESP_FIRST: u64 = 2048; // 1 MiB aligned
 const ESP_SECTORS: u64 = 64 << 11;
 
@@ -2183,7 +2185,7 @@ fn wasm_steps() -> Vec<Step<'static>> {
         Step::Send("mkdir /root/wbox; run --dir /root/wbox:/ /usr/share/wasm/files.wasm\r"),
         Step::Expect("files: all ok"),
         Step::Expect("> "),
-        Step::Send("run --dir /usr/share/wasm/box:/ /usr/share/wasm/escape.wasm\r"),
+        Step::Send("run --dir /usr/local/share/wasm/box:/ /usr/share/wasm/escape.wasm\r"),
         Step::Expect("inside: ok"),
         Step::Expect("escape: all blocked"),
         Step::Expect("> "),
@@ -2494,7 +2496,7 @@ fn aot_checks() -> Result {
             &["files: all ok"],
         ),
         (
-            format!("{run} --dir {w}/box:/ {w}/escape.wasm"),
+            format!("{run} --dir /usr/local/share/wasm/box:/ {w}/escape.wasm"),
             &["inside: ok", "escape: all blocked"],
         ),
         (
@@ -2565,7 +2567,7 @@ fn aot_checks() -> Result {
             &["files: all ok"],
         ),
         (
-            format!("run --dir {w}/box:/ {p}/escape2.wasm"),
+            format!("run --dir /usr/local/share/wasm/box:/ {p}/escape2.wasm"),
             &["inside: ok", "hard link in: ok", "escape2: all blocked"],
         ),
         // wasi:sockets: nothing without rules; TCP and UDP to itself with them, nothing more.
@@ -4817,7 +4819,9 @@ fn demo_steps<'a>(
         Step::Send("which ls; find /home -name \"*.txt\"\r"),
         Step::Expect("/bin/ls"),
         Step::Expect("/home/apps.txt"),
-        Step::Send("cp /home/sample /bin/hi && hi one\r"),
+        // ADR-62: `/bin` is the read-only system slot's; the machine's own programs
+        // go to `/usr/local/bin` (on the data partition, in `PATH`).
+        Step::Send("cp /home/sample /usr/local/bin/hi && hi one\r"),
         Step::Expect("Hello from hi"),
         Step::Expect("argument 1: one"),
         Step::Send("cd /home; ./sample; cd /\r"),
@@ -6590,20 +6594,35 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// A zeroed disk of `sectors` 512-byte sectors with a GPT holding one EFI system partition
 /// over sectors `first..=last` (protective MBR, primary and backup tables).
-fn gpt(sectors: u64, parts: &[(u64, u64)]) -> Vec<u8> {
-    // GUIDs in GPT byte order (first three fields little-endian). Fixed, so builds are reproducible.
-    const ESP_TYPE: [u8; 16] = [
-        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
-        0x3b,
-    ];
-    // "Linux file system data": `fs` mounts the first such partition at `/`.
-    const LINUX_TYPE: [u8; 16] = [
-        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
-        0xe4,
-    ];
+/// A partition of the GPT: type, name, first and last sector.
+type Part = ([u8; 16], &'static str, u64, u64);
+
+/// GPT partition types, in GPT byte order (the first three fields little-endian).
+const ESP_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+/// ADR-62: the A/B disk's own types; `abi::disk` and `boot/chooser` have the same.
+const DATA_TYPE: [u8; 16] = [
+    0x7a, 0xda, 0x05, 0x5e, 0x6e, 0x6d, 0x6b, 0x4c, 0x9a, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x01,
+];
+const SYS_A_TYPE: [u8; 16] = [
+    0x00, 0x5a, 0x05, 0x5e, 0x6e, 0x6d, 0x6b, 0x4c, 0x9a, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x01,
+];
+const SYS_B_TYPE: [u8; 16] = [
+    0x00, 0x5b, 0x05, 0x5e, 0x6e, 0x6d, 0x6b, 0x4c, 0x9a, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x01,
+];
+const STATE_TYPE: [u8; 16] = [
+    0xa7, 0x57, 0x05, 0x5e, 0x6e, 0x6d, 0x6b, 0x4c, 0x9a, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x05, 0x01,
+];
+const BOOT_A_TYPE: [u8; 16] = [
+    0x9e, 0x3e, 0x6c, 0x6f, 0x8a, 0x2b, 0x1d, 0x4b, 0x9c, 0x55, 0x5e, 0x05, 0xb0, 0x07, 0x0a, 0x01,
+];
+const BOOT_B_TYPE: [u8; 16] = [
+    0x9e, 0x3e, 0x6c, 0x6f, 0x8a, 0x2b, 0x1d, 0x4b, 0x9c, 0x55, 0x5e, 0x05, 0xb0, 0x07, 0x0b, 0x01,
+];
+
+fn gpt(sectors: u64, parts: &[Part]) -> Vec<u8> {
     const DISK_ID: [u8; 16] = *b"sel4-os-disk-id!";
-    const PART_IDS: [[u8; 16]; 2] = [*b"sel4-os-esp-id!!", *b"seos-system-id!!"];
-    const NAMES: [&str; 2] = ["EFI", "seOS"];
     let mut disk = vec![0u8; (sectors * 512) as usize];
 
     let mbr = &mut disk[446..512];
@@ -6613,13 +6632,17 @@ fn gpt(sectors: u64, parts: &[(u64, u64)]) -> Vec<u8> {
     mbr[64..66].copy_from_slice(&[0x55, 0xaa]);
 
     let mut entries = vec![0u8; 128 * 128];
-    for (k, &(first, last)) in parts.iter().enumerate().take(2) {
+    for (k, &(kind, name, first, last)) in parts.iter().enumerate() {
         let e = &mut entries[k * 128..(k + 1) * 128];
-        e[0..16].copy_from_slice(if k == 0 { &ESP_TYPE } else { &LINUX_TYPE });
-        e[16..32].copy_from_slice(&PART_IDS[k]);
+        e[0..16].copy_from_slice(&kind);
+        // A unique partition GUID, fixed so that builds are reproducible.
+        let mut id = *b"seos-part-......";
+        id[10..10 + name.len().min(6)].copy_from_slice(&name.as_bytes()[..name.len().min(6)]);
+        id[15] = b'0' + k as u8;
+        e[16..32].copy_from_slice(&id);
         e[32..40].copy_from_slice(&first.to_le_bytes());
         e[40..48].copy_from_slice(&last.to_le_bytes());
-        for (i, c) in NAMES[k].encode_utf16().enumerate() {
+        for (i, c) in name.encode_utf16().enumerate() {
             e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
         }
     }
@@ -6654,9 +6677,49 @@ fn gpt(sectors: u64, parts: &[(u64, u64)]) -> Vec<u8> {
     disk
 }
 
-/// The system partition (ext2): sectors `first..=last` of the disk.
-fn system_partition() -> (u64, u64) {
-    (ESP_FIRST + ESP_SECTORS, disk_sectors() - 34)
+/// ADR-62: the A/B disk, as (first, last) sectors, 1 MiB aligned.
+struct Layout {
+    esp: (u64, u64),
+    state: (u64, u64),
+    boot_a: (u64, u64),
+    boot_b: (u64, u64),
+    data: (u64, u64),
+    sys_a: (u64, u64),
+    sys_b: (u64, u64),
+}
+
+const STATE_SECTORS: u64 = 1 << 11;
+const BOOT_SECTORS: u64 = 8 << 11;
+
+/// A system slot: `/bin`, `/sbin` and `/usr` (about 20 MB; the test suites are on the data
+/// partition, in `/usr/local`).
+fn sys_slot_sectors() -> u64 {
+    48 << 11
+}
+
+/// ESP, slots' state, boot slots A and B, the data partition, system slots A and B (at the
+/// end, before the backup GPT).
+fn layout() -> Result<Layout> {
+    let sectors = disk_sectors();
+    let slot = sys_slot_sectors();
+    let esp = (ESP_FIRST, ESP_FIRST + ESP_SECTORS - 1);
+    let state = (esp.1 + 1, esp.1 + STATE_SECTORS);
+    let boot_a = (state.1 + 1, state.1 + BOOT_SECTORS);
+    let boot_b = (boot_a.1 + 1, boot_a.1 + BOOT_SECTORS);
+    let end = (sectors - 34) / 2048 * 2048;
+    let data_min = boot_b.1 + 1 + (32 << 11);
+    if end < data_min + 2 * slot {
+        return Err(format!("a {} MiB disk is too small", sectors >> 11));
+    }
+    Ok(Layout {
+        esp,
+        state,
+        boot_a,
+        boot_b,
+        data: (boot_b.1 + 1, end - 2 * slot - 1),
+        sys_a: (end - 2 * slot, end - slot - 1),
+        sys_b: (end - slot, end - 1),
+    })
 }
 
 /// A disk image (ADR-21): GPT with an EFI system partition (FAT32, holding
@@ -6672,11 +6735,7 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         }
     }
     let sectors = disk_sectors();
-    let (sys_first, sys_last) = system_partition();
-    if sys_last <= sys_first + 2048 {
-        return Err(format!("--disk-mib {} is too small", sectors >> 11));
-    }
-    let esp_last = sys_first - 1;
+    let l = layout()?;
     let dir = path.parent().unwrap().to_path_buf();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // The system partition: mke2fs into its own file, then copied into place.
@@ -6753,9 +6812,59 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     if reproducible() {
         set_times(&tree)?;
     }
+    // ADR-62: `/bin`, `/sbin` and `/usr` go to system slot A (ext2, read-only at
+    // run time); the rest, with those three empty, to the data partition (ext3). They are moved
+    // out of the tree for `mke2fs`, then back (`budget` measures the whole tree).
+    let systree = dir.join("systree");
+    let _ = fs::remove_dir_all(&systree);
+    fs::create_dir_all(&systree).map_err(|e| e.to_string())?;
+    // `/usr/local`: the machine's own programs (`/usr/local/bin`) and, on test disks, the test
+    // suites, on the data partition; the slot has it empty (which `ls /usr` shows).
+    let local = dir.join("local");
+    let _ = fs::remove_dir_all(&local);
+    fs::create_dir_all(tree.join("usr/local/bin")).map_err(|e| e.to_string())?;
+    let mv = |a: &Path, b: &Path| fs::rename(a, b).map_err(|e| format!("{}: {e}", a.display()));
+    mv(&tree.join("usr/local"), &local)?;
+    for d in ["bin", "sbin", "usr"] {
+        mv(&tree.join(d), &systree.join(d))?;
+        fs::create_dir(tree.join(d)).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir(systree.join("usr/local")).map_err(|e| e.to_string())?;
+    mv(&local, &tree.join("usr/local"))?;
+    let sys = dir.join("sys.img");
+    let _ = fs::remove_file(&sys);
+    let made = sh(tool("mke2fs")
+        .args([
+            "-q",
+            "-t",
+            "ext2",
+            "-b",
+            "4096",
+            "-O",
+            "^dir_index",
+            "-L",
+            "seos-sys",
+            "-F",
+        ])
+        .args(if reproducible() {
+            vec![
+                "-U",
+                "5e05e050-0000-4000-8000-000000000003",
+                "-E",
+                "hash_seed=5e05e050-0000-4000-8000-000000000004",
+            ]
+        } else {
+            vec![]
+        })
+        .arg("-d")
+        .arg(&systree)
+        .arg(&sys)
+        .arg(format!("{}k", (l.sys_a.1 + 1 - l.sys_a.0) / 2)))
+    .and_then(|()| set_owners(&systree, &sys));
+    made?;
     let part = dir.join("system.img");
     let _ = fs::remove_file(&part);
-    let kib = (sys_last + 1 - sys_first) / 2; // 512-byte sectors
+    let kib = (l.data.1 + 1 - l.data.0) / 2; // 512-byte sectors
     sh(tool("mke2fs")
         .args([
             "-q",
@@ -6787,14 +6896,49 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         .arg(&part)
         .arg(format!("{kib}k")))?;
     set_owners(&tree, &part)?;
-    let mut disk = gpt(sectors, &[(ESP_FIRST, esp_last), (sys_first, sys_last)]);
-    let system = fs::read(&part).map_err(|e| e.to_string())?;
-    let at = (sys_first * 512) as usize;
-    disk[at..at + system.len()].copy_from_slice(&system);
+    // The tree whole again (the data partition is made).
+    mv(&tree.join("usr/local"), &local)?;
+    for d in ["bin", "sbin", "usr"] {
+        fs::remove_dir_all(tree.join(d)).map_err(|e| e.to_string())?;
+        mv(&systree.join(d), &tree.join(d))?;
+    }
+    fs::remove_dir(tree.join("usr/local")).map_err(|e| e.to_string())?;
+    mv(&local, &tree.join("usr/local"))?;
+    let mut disk = gpt(
+        sectors,
+        &[
+            (ESP_TYPE, "EFI", l.esp.0, l.esp.1),
+            (STATE_TYPE, "seos-state", l.state.0, l.state.1),
+            (BOOT_A_TYPE, "seos-boot-a", l.boot_a.0, l.boot_a.1),
+            (BOOT_B_TYPE, "seos-boot-b", l.boot_b.0, l.boot_b.1),
+            (DATA_TYPE, "seos-data", l.data.0, l.data.1),
+            (SYS_A_TYPE, "seos-sys-a", l.sys_a.0, l.sys_a.1),
+            (SYS_B_TYPE, "seos-sys-b", l.sys_b.0, l.sys_b.1),
+        ],
+    );
+    let mut put = |first: u64, bytes: &[u8]| {
+        let at = (first * 512) as usize;
+        disk[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put(l.data.0, &fs::read(&part).map_err(|e| e.to_string())?);
+    put(l.sys_a.0, &fs::read(&sys).map_err(|e| e.to_string())?);
+    // The UEFI boot (VirtualBox, `qemu-efi`): the elfloader's image in boot slot A, which the
+    // chooser on the ESP starts.
+    if let Some(efi) = efi {
+        let image = fs::read(efi).map_err(|e| e.to_string())?;
+        if image.len() as u64 > BOOT_SECTORS * 512 {
+            return Err(format!(
+                "{}: {} bytes, over a boot slot",
+                efi.display(),
+                image.len()
+            ));
+        }
+        put(l.boot_a.0, &image);
+    }
     fs::write(path, disk).map_err(|e| e.to_string())?;
     let esp = format!("{}@@{}", path.display(), ESP_FIRST * 512);
     let mtools = |t: &str, args: &[&str]| sh(Command::new(t).arg("-i").arg(&esp).args(args));
-    let size = (esp_last - ESP_FIRST + 1).to_string();
+    let size = (l.esp.1 - l.esp.0 + 1).to_string();
     let hidden = ESP_FIRST.to_string();
     mtools(
         "mformat",
@@ -6803,14 +6947,23 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
             "63", "::",
         ],
     )?;
-    if let Some(efi) = efi {
+    if efi.is_some() {
+        let chooser = chooser()?;
         mtools("mmd", &["::/EFI", "::/EFI/BOOT"])?;
         mtools(
             "mcopy",
-            &[&efi.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
+            &[&chooser.display().to_string(), "::/EFI/BOOT/BOOTAA64.EFI"],
         )?;
     }
     Ok(())
+}
+
+/// ADR-62: `boot/chooser`, the UEFI application that starts a boot slot (its own
+/// workspace and target, `aarch64-unknown-uefi`).
+fn chooser() -> Result<PathBuf> {
+    let dir = root().join("boot/chooser");
+    sh(cargo().current_dir(&dir).args(["build", "-q", "--release"]))?;
+    Ok(dir.join("target/aarch64-unknown-uefi/release/chooser.efi"))
 }
 
 /// Demo commands installed as `#!/bin/demo` stubs (the others are self-test programs).
@@ -6932,7 +7085,8 @@ fn install_programs(tree: &Path) -> Result {
         "# What beat.wasm is given.\ndirs = [\"/var/lib/beat:/\"]\nmemory_mib = 2\n",
     )
     .map_err(|e| e.to_string())?;
-    let boxed = modules.join("box");
+    // ADR-62: the escape tests make links in it: on the data partition.
+    let boxed = tree.join("usr/local/share/wasm/box");
     fs::create_dir_all(&boxed).map_err(|e| e.to_string())?;
     fs::write(boxed.join("inside.txt"), "inside the box\n").map_err(|e| e.to_string())?;
     let _ = fs::remove_file(boxed.join("out"));
@@ -7237,7 +7391,9 @@ fn power_cut_during_writes(
 /// Checks the system partition of a raw disk image with the host's e2fsprogs: `e2fsck` replays
 /// its journal and finds no error, and `debugfs` reads `path` from it. Returns that file's contents.
 fn host_check(disk: &Path, path: &str) -> Result<String> {
-    let (first, last) = system_partition();
+    // ADR-62: the data partition; the system slot is checked too, below.
+    let l = layout()?;
+    let (first, last) = l.data;
     let raw = fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
     let part = disk.with_extension("check.img");
     fs::write(
@@ -7276,7 +7432,26 @@ fn host_check(disk: &Path, path: &str) -> Result<String> {
         .arg(&part)
         .output()
         .map_err(|e| e.to_string())?;
+    // System slot A: read-only at run time, so as it was made.
+    let (first, last) = l.sys_a;
+    fs::write(
+        &part,
+        &raw[(first * 512) as usize..((last + 1) * 512) as usize],
+    )
+    .map_err(|e| e.to_string())?;
+    let sys = tool("e2fsck")
+        .arg("-fn")
+        .arg(&part)
+        .output()
+        .map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&part);
+    if !sys.status.success() {
+        return Err(format!(
+            "e2fsck found errors on system slot A of {}:\n{}",
+            disk.display(),
+            String::from_utf8_lossy(&sys.stdout)
+        ));
+    }
     Ok(String::from_utf8_lossy(&cat.stdout).into_owned())
 }
 
@@ -8264,7 +8439,13 @@ mod tests {
     #[test]
     fn gpt_headers_are_consistent() {
         let sectors = 4096;
-        let disk = gpt(sectors, &[(2048, 3000), (3001, sectors - 34)]);
+        let disk = gpt(
+            sectors,
+            &[
+                (ESP_TYPE, "EFI", 2048, 3000),
+                (DATA_TYPE, "seos-data", 3001, sectors - 34),
+            ],
+        );
         assert_eq!(&disk[510..512], &[0x55, 0xaa]);
         for (lba, table) in [(1, 2), (sectors - 1, sectors - 33)] {
             let at = (lba * 512) as usize;

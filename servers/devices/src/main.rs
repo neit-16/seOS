@@ -34,6 +34,8 @@ struct Devices {
     watchdog: Option<watchdog::Watchdog>,
     /// Test builds (`selftest`): `WATCHDOG` 1 stops the software watchdog (`wdtest hw`).
     test: bool,
+    /// `svcmgr` fed the watchdogs at least once (`WATCHDOG` 2).
+    fed: bool,
     hz: u64,
     /// A slew in progress (`ADJUST_WALL_CLOCK`): its total (µs) and when it started (ticks).
     slew: Option<(i64, u64)>,
@@ -438,8 +440,12 @@ impl Handler for Devices {
                 watchdog::stop_soft();
                 Reply::Now(Response::ok(0))
             }
+            (Op::Control, abi::devices::WATCHDOG) if req.offset == 2 => {
+                Reply::Now(Response::ok(self.fed as u64))
+            }
             (Op::Control, abi::devices::WATCHDOG) => {
                 // ADR-61: the software watchdog on every machine, the hardware one too.
+                self.fed = true;
                 watchdog::feed_soft(self.hz);
                 if let Some(w) = self.watchdog.as_mut() {
                     w.feed();
@@ -586,6 +592,7 @@ fn main(args: libos::Args) -> i64 {
         random: random::Random::new(wall),
         watchdog: None,
         test: args.iter().any(|a| a == "selftest"),
+        fed: false,
         hz,
         slew: None,
         sleepers: [None; SLEEPERS],

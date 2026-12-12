@@ -52,7 +52,8 @@ enum Mount {
     Sys,
 }
 
-/// ADR-62: the directories a system slot holds; the data partition has them empty.
+/// ADR-62: the directories a system slot holds; the data partition has them empty,
+/// but for `/usr/local`, the machine's own programs (`abi::PATH`), which stays there.
 const SYSTEM_DIRS: [&str; 3] = ["bin", "sbin", "usr"];
 
 #[derive(Clone)]
@@ -318,6 +319,7 @@ impl Fs {
             && parts
                 .first()
                 .is_some_and(|p| SYSTEM_DIRS.contains(&p.as_str()))
+            && !(parts[0] == "usr" && parts.get(1).is_some_and(|p| p == "local"))
         {
             (Mount::Sys, parts)
         } else {
@@ -1702,6 +1704,14 @@ fn main(args: libos::Args) -> i64 {
             total >> 20,
             free >> 20,
             fs.tmp.limit() >> 10
+        );
+    }
+    if let Some(sys) = fs.sys.as_ref() {
+        let (total, free) = Vfs::statfs(sys);
+        println!(
+            "fs: /bin, /sbin, /usr from system slot A (ext2, read-only, {} MiB, {} MiB free)",
+            total >> 20,
+            free >> 20
         );
     }
     server::run_passive(&mut fs)

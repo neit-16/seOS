@@ -7,7 +7,7 @@
 //!   and calls burn a fuel global (`ensure_termination`), so every module ends. NaNs are
 //!   canonical. Proposals: those both engines support (no threads, exceptions, GC, memory64,
 //!   multiple memories, relaxed SIMD).
-//! - A batch of modules goes onto a test disk (`/usr/share/wasm-tests/fuzz`, each with its
+//! - A batch of modules goes onto a test disk (`/usr/local/share/wasm-tests/fuzz`, each with its
 //!   `.aot`); the machine boots and runs each on both engines over SSH; the outputs are
 //!   compared on the machine (`cmp`), in `/root` (`/tmp` is 2 MiB of RAM: one large output
 //!   could leave the other engine's run without room).
@@ -27,7 +27,7 @@ use super::{
 /// The batch the next test disk carries: names and modules.
 pub static BATCH: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 /// Where the batch is on the machine.
-pub const DIR: &str = "/usr/share/wasm-tests/fuzz";
+pub const DIR: &str = "/usr/local/share/wasm-tests/fuzz";
 /// Modules per boot.
 const PER_BOOT: usize = 300;
 /// Modules per SSH command.

@@ -674,7 +674,7 @@ fn start(user: Option<&Account>, command: Option<&str>) -> libos::Result<(Pty, l
         "/"
     };
     let env: Vec<(String, String)> = [
-        ("PATH", "/bin"),
+        ("PATH", abi::PATH),
         ("HOME", home),
         ("USER", u.name.as_str()),
         ("TERM", "xterm"),

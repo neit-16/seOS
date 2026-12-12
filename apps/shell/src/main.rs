@@ -79,7 +79,7 @@ fn main(args: libos::Args) -> i64 {
     let mut env: Vec<(String, String)> = libos::vars()
         .map(|(k, v)| (String::from(k), String::from(v)))
         .collect();
-    for (k, v) in [("PATH", "/bin"), ("HOME", "/home")] {
+    for (k, v) in [("PATH", abi::PATH), ("HOME", "/home")] {
         if !env.iter().any(|(n, _)| n == k) {
             env.push((k.into(), v.into()));
         }
