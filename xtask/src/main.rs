@@ -5019,9 +5019,10 @@ fn demo_steps<'a>(
         .position(|s| matches!(s, Step::Send("USB_STEPS")))
         .unwrap();
     steps.splice(at..=at, usb);
-    // ADR-59, `--iommu`: dmaguard lets blk's bad command through on purpose; the
-    // SMMU must stop the disk controller, the page stay as it was, and blk start again.
-    let smmu = if IOMMU.load(Ordering::Relaxed) {
+    // ADR-59, `--iommu`: dmaguard lets blk's bad NVMe command through on purpose;
+    // the SMMU must stop the disk controller, the page stay as it was, and blk start again.
+    // NVMe only: the SD driver's bad request starts no transfer for the SMMU to stop.
+    let smmu = if IOMMU.load(Ordering::Relaxed) && !sd() {
         vec![
             Step::Send("dmatest smmu\r"),
             Step::Expect("the SMMU blocked it"),
