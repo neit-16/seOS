@@ -9,6 +9,8 @@ use std::sync::{OnceLock, mpsc};
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
 /// QEMU's disk is an SD card behind an SD host controller, not NVMe.
 static SD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--iommu`: QEMU's `virt` with an SMMUv3 in front of the PCIe devices.
+static IOMMU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// QEMU takes only SD cards whose size is a power of two.
 const SD_DISK_MIB: u64 = 512;
 
@@ -304,6 +306,7 @@ fn main() {
     }
     let release = flag("--release");
     HEADLESS.store(flag("--headless"), Ordering::Relaxed);
+    IOMMU.store(flag("--iommu"), Ordering::Relaxed);
     if flag("--sd") {
         SD.store(true, Ordering::Relaxed);
         let _ = DISK_SIZE_MIB.set(SD_DISK_MIB);
@@ -1054,7 +1057,12 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
     let mut cmd = Command::new("qemu-system-aarch64");
     // Assured (ADR-53): the kernel at EL2, as every verified aarch64 configuration.
     let el2 = if assured() { ",virtualization=on" } else { "" };
-    cmd.args(["-machine", &format!("virt,gic-version=3{el2}{machine}")])
+    let iommu = if IOMMU.load(Ordering::Relaxed) {
+        ",iommu=smmuv3"
+    } else {
+        ""
+    };
+    cmd.args(["-machine", &format!("virt,gic-version=3{el2}{iommu}{machine}")])
         .args(["-m", &format!("{}M", QEMU_MIB.load(Ordering::Relaxed))])
         // the screen, as on VirtualBox (QemuRamFB). No window unless `window` adds
         // one; tests read the screen with `screendump`.
