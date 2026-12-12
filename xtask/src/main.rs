@@ -1058,6 +1058,8 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
     // Assured (ADR-53): the kernel at EL2, as every verified aarch64 configuration.
     let el2 = if assured() { ",virtualization=on" } else { "" };
     let iommu = if IOMMU.load(Ordering::Relaxed) {
+        // Stage 2 (ADR-59): dmaguard gives each device its zones, no context descriptors.
+        cmd.args(["-global", "arm-smmuv3.stage=2"]);
         ",iommu=smmuv3"
     } else {
         ""
@@ -4899,6 +4901,7 @@ fn demo_steps<'a>(
         Step::Expect("usb started again"),
         Step::Expect("dmatest: PASS"),
         Step::Expect("> "),
+        Step::Send("SMMU_STEPS"),
         // dmaguard itself crashes: it starts again, every driver it guarded starts
         // again with a new window, and the network and the disk work (chaos found init waiting
         // on the new dmaguard while it called init).
@@ -5002,6 +5005,24 @@ fn demo_steps<'a>(
         .position(|s| matches!(s, Step::Send("USB_STEPS")))
         .unwrap();
     steps.splice(at..=at, usb);
+    // ADR-59, `--iommu`: dmaguard lets blk's bad command through on purpose; the
+    // SMMU must stop the disk controller, the page stay as it was, and blk start again.
+    let smmu = if IOMMU.load(Ordering::Relaxed) {
+        vec![
+            Step::Send("dmatest smmu\r"),
+            Step::Expect("the SMMU blocked it"),
+            Step::Expect("blk started again"),
+            Step::Expect("dmatest: PASS"),
+            Step::Expect("> "),
+        ]
+    } else {
+        Vec::new()
+    };
+    let at = steps
+        .iter()
+        .position(|s| matches!(s, Step::Send("SMMU_STEPS")))
+        .unwrap();
+    steps.splice(at..=at, smmu);
     let at = steps
         .iter()
         .position(|s| matches!(s, Step::Send("HTTPS_STEPS")))

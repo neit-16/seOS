@@ -20,6 +20,8 @@ pub enum Denied {
     Kind,
     /// A field outside its allowed values.
     Field,
+    /// ADR-59: the device itself reached outside its zones; the SMMU blocked it.
+    Iommu,
 }
 
 pub type Result<T = ()> = core::result::Result<T, Denied>;
@@ -500,6 +502,156 @@ pub mod sdhci {
             n => n as u64,
         };
         z.buffer(le32(d, 4) as u64 & !3, len)
+    }
+}
+
+/// ADR-59: an SMMUv3's stage-2 tables for one device: an identity map (device
+/// address = physical address) of exactly the pages of its zones, nothing else. 4 KiB granule,
+/// 39-bit input addresses, starting at level 1 (one 512-entry root table); 2 MiB blocks where a
+/// zone covers one whole, 4 KiB pages elsewhere.
+pub mod smmu {
+    use super::{PAGE, Range};
+
+    pub const ENTRIES: usize = 512;
+    /// Input address bits (`VTCR.T0SZ` = 64 - 39, `SL0` = level 1).
+    pub const IPA_BITS: u32 = 39;
+    const BLOCK: u64 = 2 << 20;
+    const VALID: u64 = 1;
+    /// Table (levels 1, 2) and page (level 3) descriptors; a level-2 block has bit 1 clear.
+    const TABLE: u64 = 0b11;
+    const ADDR: u64 = 0x0000_ffff_ffff_f000;
+    /// Normal write-back memory (`MemAttr` 0b1111), read-write (`S2AP` 0b11), inner shareable,
+    /// access flag set.
+    const ATTRS: u64 = 0b1111 << 2 | 0b11 << 6 | 0b11 << 8 | 1 << 10;
+
+    pub type Tables = [[u64; ENTRIES]];
+
+    /// Fills `tables` (table `k` at physical `base + k * PAGE`; table 0 is the root) with the
+    /// map of `zones`, whose starts must be page aligned (a length is rounded up to a page).
+    /// Returns the number of tables used; `None` if a zone is unaligned, beyond the input range,
+    /// or needs more tables than given.
+    pub fn build(zones: &[Range], tables: &mut Tables, base: u64) -> Option<usize> {
+        if tables.is_empty() {
+            return None;
+        }
+        for t in tables.iter_mut() {
+            *t = [0; ENTRIES];
+        }
+        let mut used = 1;
+        for z in zones.iter().filter(|z| z.len != 0) {
+            let end = z.start.checked_add(z.len)?.next_multiple_of(PAGE);
+            if z.start % PAGE != 0 || end > 1 << IPA_BITS {
+                return None;
+            }
+            let mut at = z.start;
+            while at < end {
+                let l1 = (at >> 30) as usize % ENTRIES;
+                let l2t = next(tables, 0, l1, base, &mut used)?;
+                let l2 = (at >> 21) as usize % ENTRIES;
+                if at % BLOCK == 0 && end - at >= BLOCK && tables[l2t][l2] == 0 {
+                    tables[l2t][l2] = at | ATTRS | VALID;
+                    at += BLOCK;
+                    continue;
+                }
+                if tables[l2t][l2] & TABLE == VALID {
+                    // Inside a block already mapped (zones that touch): nothing to add.
+                    at = (at | (BLOCK - 1)) + 1;
+                    continue;
+                }
+                let l3t = next(tables, l2t, l2, base, &mut used)?;
+                tables[l3t][(at >> 12) as usize % ENTRIES] = at | ATTRS | TABLE;
+                at += PAGE;
+            }
+        }
+        Some(used)
+    }
+
+    /// The table entry `i` of table `t` points to, made (zeroed) when there is none yet.
+    fn next(tables: &mut Tables, t: usize, i: usize, base: u64, used: &mut usize) -> Option<usize> {
+        let e = tables[t][i];
+        if e != 0 {
+            return Some(((e & ADDR) - base) as usize / PAGE as usize);
+        }
+        let k = *used;
+        if k >= tables.len() {
+            return None;
+        }
+        *used += 1;
+        tables[t][i] = (base + k as u64 * PAGE) | TABLE;
+        Some(k)
+    }
+
+    /// Where the device's address `ipa` goes, as the SMMU walks the tables (`None`: a fault).
+    pub fn translate(tables: &Tables, base: u64, ipa: u64) -> Option<u64> {
+        if ipa >> IPA_BITS != 0 {
+            return None;
+        }
+        let at = |e: u64| (e & ADDR).checked_sub(base).map(|o| (o / PAGE) as usize);
+        let e1 = tables[0][(ipa >> 30) as usize % ENTRIES];
+        if e1 & TABLE != TABLE {
+            return None;
+        }
+        let e2 = tables.get(at(e1)?)?[(ipa >> 21) as usize % ENTRIES];
+        match e2 & TABLE {
+            VALID => return Some((e2 & ADDR & !(BLOCK - 1)) | ipa & (BLOCK - 1)),
+            TABLE => {}
+            _ => return None,
+        }
+        let e3 = tables.get(at(e2)?)?[(ipa >> 12) as usize % ENTRIES];
+        (e3 & TABLE == TABLE).then_some((e3 & ADDR) | ipa & (PAGE - 1))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        extern crate std;
+        use std::vec;
+
+        const BASE: u64 = 0x4f00_0000;
+
+        fn zone(start: u64, len: u64) -> Range {
+            Range { start, len }
+        }
+
+        #[test]
+        fn maps_exactly_the_zones() {
+            let zones = [
+                zone(0x4800_0000, 0x4_0000),  // a control zone: pages
+                zone(0x4a00_0000, 0x60_0000), // 3 whole 2 MiB blocks
+                zone(0x4b01_0000, 0x21_0000), // unaligned: pages across a block boundary
+                zone(0x4c00_0000, 0x1_0001),  // a length rounded up to the next page
+                zone(0x4d1f_f000, 0x20_2000), // a page, a block, a page
+            ];
+            let mut tables = vec![[0u64; ENTRIES]; 16];
+            let used = build(&zones, &mut tables, BASE).unwrap();
+            assert!(used <= tables.len());
+            let mapped = |pa: u64| {
+                zones
+                    .iter()
+                    .any(|z| pa >= z.start && pa < (z.start + z.len).next_multiple_of(PAGE))
+            };
+            // Every page of 256 MiB of RAM, and a few out of the input range.
+            for pa in (0x4000_0000..0x5000_0000).step_by(PAGE as usize) {
+                let t = translate(&tables, BASE, pa + 8);
+                assert_eq!(t, mapped(pa).then_some(pa + 8), "{pa:#x}");
+            }
+            assert_eq!(translate(&tables, BASE, 1 << IPA_BITS), None);
+            assert_eq!(translate(&tables, BASE, 0), None);
+        }
+
+        #[test]
+        fn refuses_what_it_cannot_map() {
+            let mut tables = vec![[0u64; ENTRIES]; 2];
+            // Root, a level-2 table, then a level-3 table that does not fit.
+            assert!(build(&[zone(0x4800_0000, 0x1000)], &mut tables, BASE).is_none());
+            let mut tables = vec![[0u64; ENTRIES]; 8];
+            assert!(build(&[zone(0x4800_0800, 0x1000)], &mut tables, BASE).is_none());
+            assert!(build(&[zone(1 << IPA_BITS, 0x1000)], &mut tables, BASE).is_none());
+            assert!(build(&[zone(u64::MAX - 0xfff, 0x2000)], &mut tables, BASE).is_none());
+            // Nothing to map: only the root, and every address faults.
+            assert_eq!(build(&[zone(0x4800_0000, 0)], &mut tables, BASE), Some(1));
+            assert_eq!(translate(&tables, BASE, 0x4800_0000), None);
+        }
     }
 }
 

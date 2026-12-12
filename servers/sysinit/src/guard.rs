@@ -6,6 +6,7 @@ use core::sync::atomic::Ordering;
 
 use abi::PAGE;
 use abi::dmaguard as d;
+use alloc::vec::Vec;
 use caps::{Alloc, Rights, abs, cap, map, map_copy};
 use ipc::{Op, Request};
 use resource::Slot;
@@ -17,11 +18,18 @@ use crate::{Built, Kind, NTFN, SpawnError, Sys, kernel, my_vspace, owner_of, say
 
 /// The current `dmaguard`, `sysinit`'s cap to it (badge handle 1: `DROP`), and the table and
 /// reports pages (made once, kept).
+/// The SMMU's table memory and its register frames.
+pub type SmmuFrames = (Vec<Slot>, Vec<Slot>);
+
 #[derive(Default)]
 pub struct GuardState {
     pub guard: Option<usize>,
     pub call: Option<Slot>,
     pub pages: Option<(Slot, Slot)>,
+    /// ADR-59: the SMMU's table memory and register frames, made once and kept;
+    /// and the SMMU state last logged (`Reports::smmu`).
+    pub smmu: Option<SmmuFrames>,
+    pub smmu_said: u32,
 }
 
 /// A window of the current `dmaguard`, for a driver being built.
@@ -98,6 +106,7 @@ pub fn open_window(r: &mut Remote, p: &Built, g: GuardSide, class: u64) -> Resul
         .store(d::control_size(class) as u64, Ordering::Relaxed);
     w.data_len.store(0, Ordering::Relaxed);
     w.config.store(0, Ordering::Relaxed);
+    w.stream.store(0, Ordering::Relaxed);
     for b in 0..d::BARS {
         w.bar_len[b].store(0, Ordering::Relaxed);
     }
@@ -123,11 +132,40 @@ impl Sys {
         Ok(pages)
     }
 
+    /// ADR-59: the SMMU's registers and the memory for its tables, made once and
+    /// kept: a new `dmaguard` sets the SMMU up again from scratch. `None`: no SMMU.
+    fn smmu_pages(&mut self) -> Result<Option<SmmuFrames>, SpawnError> {
+        let Some(regs_pa) = self.hw.smmu else {
+            return Ok(None);
+        };
+        if self.guard.smmu.is_none() {
+            let (mem, pa, regs) = res::with(|r| -> Result<_, SpawnError> {
+                let (mem, pa) = r.piece(ROOT, d::SMMU_PAGES, false)?;
+                let regs = (0..d::SMMU_REGS_LEN / PAGE)
+                    .map(|k| r.alloc_device(ROOT, regs_pa + (k * PAGE) as u64))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((mem, pa, regs))
+            })?;
+            let t = guard_table();
+            t.smmu_pa.store(pa, Ordering::Relaxed);
+            t.smmu_pages.store(d::SMMU_PAGES as u64, Ordering::Release);
+            self.guard.smmu = Some((mem, regs));
+        }
+        Ok(self.guard.smmu.clone())
+    }
+
     /// Starts `dmaguard`: the table read-only, the reports page, a send cap to `sysinit`'s
     /// notification. A new one knows no window: `guard_ended` ends the drivers of the last.
     pub fn start_dmaguard(&mut self) -> Result<(), SpawnError> {
         let (table, reports) = self.guard_pages()?;
-        let guard = self.create(Kind::Dmaguard, &["dmaguard"], None, |r, p, _| {
+        let smmu = self.smmu_pages()?;
+        // Test builds: it honours `Table::bypass` (`dmatest smmu`).
+        let args: &[&str] = if self.hw.selftest {
+            &["dmaguard", "selftest"]
+        } else {
+            &["dmaguard"]
+        };
+        let guard = self.create(Kind::Dmaguard, args, None, |r, p, _| {
             let owner = owner_of(p.index);
             let copy = r.alloc_copy(owner)?;
             abs(copy)
@@ -135,6 +173,19 @@ impl Sys {
                 .map_err(kernel)?;
             map(r, owner, p.vspace, copy, d::TABLE_AT, Rights::R)?;
             caps::map_copies(r, owner, p.vspace, &[reports], d::REPORTS_AT)?;
+            if let Some((mem, regs)) = &smmu {
+                for (k, &frame) in regs.iter().enumerate() {
+                    map_copy(
+                        r,
+                        owner,
+                        p.vspace,
+                        frame,
+                        d::SMMU_REGS_AT + k * PAGE,
+                        Rights::Device,
+                    )?;
+                }
+                caps::map_copies(r, owner, p.vspace, mem, d::SMMU_MEM_AT)?;
+            }
             // Its own VSpace: it cleans the control objects it writes (ADR-58).
             p.copy(abi::CAP_VSPACE_SELF, p.vspace.bits() as Slot)?;
             send_only(p.slot(d::CAP_REPORT), NTFN, d::NOTIFY_REPORT)
@@ -241,6 +292,7 @@ impl Sys {
             t.bar_len[b].store(0, Ordering::Relaxed);
         }
         t.config.store(0, Ordering::Relaxed);
+        t.stream.store(0, Ordering::Relaxed);
         t.data_len.store(0, Ordering::Relaxed);
         res::with(|r| {
             for s in core::mem::take(&mut r.windows[w]) {
@@ -252,13 +304,24 @@ impl Sys {
     /// `dmaguard` refused a driver's request (`NOTIFY_REPORT`): the driver ends, and starts
     /// again as after a crash.
     pub fn guard_reports(&mut self) {
-        const WHAT: [&str; 4] = [
+        const WHAT: [&str; 5] = [
             "a buffer outside its zone",
             "not one of its control objects",
             "a kind not allowed",
             "a field out of range",
+            "its device reached outside its zones (SMMU)",
         ];
         let rp = reports();
+        let smmu = rp.smmu.load(Ordering::Acquire);
+        if smmu != self.guard.smmu_said {
+            self.guard.smmu_said = smmu;
+            match smmu {
+                d::SMMU_ON => {
+                    say!("dmaguard: SMMU on: each PCI device reaches only its driver's zones")
+                }
+                _ => say!("dmaguard: the SMMU did not start; PCI devices cannot reach memory"),
+            }
+        }
         loop {
             let tail = rp.tail.load(Ordering::Relaxed);
             if tail == rp.head.load(Ordering::Acquire) {
@@ -274,12 +337,20 @@ impl Sys {
             let Some(p) = self.procs.iter().flatten().find(|p| p.window == Some(w)) else {
                 continue;
             };
-            say!(
-                "dmaguard: pid {} ({}): DMA request refused ({}, {value:#x}); killed",
-                p.pid,
-                p.name(),
-                WHAT.get(what).copied().unwrap_or("?")
-            );
+            if what == 4 {
+                say!(
+                    "dmaguard: pid {} ({}): its device reached {value:#x}, outside its zones; the SMMU blocked it; killed",
+                    p.pid,
+                    p.name()
+                );
+            } else {
+                say!(
+                    "dmaguard: pid {} ({}): DMA request refused ({}, {value:#x}); killed",
+                    p.pid,
+                    p.name(),
+                    WHAT.get(what).copied().unwrap_or("?")
+                );
+            }
             let _ = libos::sys::kill(p.pid);
         }
     }
@@ -303,11 +374,19 @@ impl Sys {
             let card = (0..self.nics.len()).find(|&i| self.nics[i].is_some());
             let driver = match target {
                 0 => card.and_then(|i| self.nics[i]),
-                1 => self.blk,
+                // 3 (ADR-59): blk, with dmaguard's check skipped: only the SMMU.
+                1 | 3 => self.blk,
                 2 => self.usb,
                 _ => None,
             }
             .ok_or(SpawnError::NoSuchProgram)?;
+            if target == 3 {
+                let w = self.procs[driver].as_ref().and_then(|p| p.window);
+                let w = w
+                    .filter(|_| self.hw.smmu.is_some())
+                    .ok_or(SpawnError::NoSuchProgram)?;
+                guard_table().bypass.store(w as u64 + 1, Ordering::Release);
+            }
             let ntfn = self.procs[driver]
                 .as_ref()
                 .ok_or(SpawnError::NoSuchProgram)?
@@ -332,7 +411,7 @@ impl Sys {
                         .attack
                         .store(pa, Ordering::Release)
                 })?,
-                (1, _) => blk_page().attack.store(pa, Ordering::Release),
+                (1 | 3, _) => blk_page().attack.store(pa, Ordering::Release),
                 _ => Sys::on_page(abi::sysinit::CAP_HID_PAGE as Slot, false, |va| {
                     // SAFETY: init's HidPage; all atomics.
                     unsafe { &*(va as *const abi::HidPage) }
@@ -359,6 +438,7 @@ impl Sys {
 
     /// Test builds (`init::DMA_CHECK`): whether the victim page is as `dma_test` left it.
     pub fn dma_check(&mut self) {
+        guard_table().bypass.store(0, Ordering::Release);
         let Some((victim, sum)) = self.dma_victim.take() else {
             crate::page()
                 .dma

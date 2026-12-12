@@ -23,6 +23,8 @@ pub struct Hw {
     /// VirtualBox) and `init` did not ask for the operations anyway (`dma-ops`, the test
     /// suites' build): drivers skip the cache operations around DMA (ADR-58).
     pub dma_skip: bool,
+    /// ADR-59: an SMMUv3's registers (QEMU's `iommu=smmuv3`), for `dmaguard`.
+    pub smmu: Option<u64>,
 }
 
 impl Hw {
@@ -59,6 +61,7 @@ impl Hw {
             (hw.gpio, hw.power) = (Some((g.paddr, spi)), Some(pin));
         }
         hw.pcie = pcie(&dtb);
+        hw.smmu = device(&dtb, "arm,smmu-v3").map(|d| d.paddr);
         hw.dma_skip = !dma_ops && has_property(&dtb, "pci-host-ecam-generic", "dma-coherent");
         hw.fw_cfg = device(&dtb, "qemu,fw-cfg-mmio").map(|d| d.paddr);
         hw.mmio_nics = all(&dtb, "virtio,mmio")

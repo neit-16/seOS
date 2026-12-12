@@ -18,6 +18,7 @@ mod e1000;
 mod nvme;
 mod ramfb;
 mod sdhci;
+mod smmu;
 mod virtio;
 mod xhci;
 
@@ -172,6 +173,8 @@ impl From<Denied> for Refused {
 
 pub struct Guard {
     slots: Vec<Slot>,
+    /// ADR-59: the SMMU, where there is one and it started.
+    smmu: Option<smmu::Smmu>,
 }
 
 impl Guard {
@@ -337,6 +340,30 @@ fn config(i: usize, off: u64, value: u64) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Test builds (`selftest`): `Table::bypass` is honoured.
+static TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Test builds (`dmatest smmu`, ADR-59): window `i`'s refused NVMe I/O commands go through, as
+/// if this process had a bug; the SMMU must stop the device.
+pub fn bypass(i: usize) -> bool {
+    TEST.load(Relaxed) && table().bypass.load(Acquire) == i as u64 + 1
+}
+
+/// the SMMU's state, for `sysinit` to log (`Reports::smmu`).
+fn smmu_state(state: u32) {
+    reports().smmu.store(state, Release);
+    ipc().seL4_Signal(g::CAP_REPORT as seL4_Word);
+}
+
+impl Guard {
+    /// What the SMMU blocked since the last request: each ends the driver of that device.
+    fn smmu_faults(&mut self) {
+        if let Some(s) = self.smmu.as_mut() {
+            s.faults(|i, addr| report(i, &Refused(Denied::Iommu, addr)));
+        }
+    }
+}
+
 /// Tells `init` (`Reports`, `NOTIFY_REPORT`), which kills the driver.
 fn report(i: usize, r: &Refused) {
     let p = reports();
@@ -361,6 +388,10 @@ impl Handler for Guard {
         if ipc::badge_handle(badge) == 1 {
             if req.handle == g::DROP && (req.offset as usize) < g::DRIVERS {
                 let i = req.offset as usize;
+                if let Some(s) = self.smmu.as_mut() {
+                    s.remove(i);
+                }
+                self.smmu_faults();
                 let w = &table().windows[i];
                 if self.slots[i].generation == w.generation.load(Acquire) {
                     match w.class.load(Relaxed) {
@@ -378,20 +409,30 @@ impl Handler for Guard {
         let Some(i) = self.window_of(ipc::badge_client(badge)) else {
             return Reply::Now(Response::err(Status::NotPermitted));
         };
-        Reply::Now(match self.handle(i, &req) {
+        // The device's SMMU entry first: nothing below can make it reach memory before.
+        let generation = self.slots[i].generation;
+        let installed = match self.smmu.as_mut() {
+            Some(s) => s.install(i, generation),
+            None => Ok(()),
+        };
+        let reply = match installed.and_then(|()| self.handle(i, &req)) {
             Ok(v) => Response::ok(v),
             Err(r) => {
                 report(i, &r);
                 Response::err(Status::NotPermitted)
             }
-        })
+        };
+        self.smmu_faults();
+        Reply::Now(reply)
     }
 }
 
 fn main(args: libos::Args) -> i64 {
     libos::dma::configure(&args);
+    TEST.store(args.iter().any(|a| a == "selftest"), Relaxed);
     let mut guard = Guard {
         slots: (0..g::DRIVERS).map(|_| Slot::default()).collect(),
+        smmu: smmu::Smmu::start(),
     };
     server::run_passive(&mut guard)
 }

@@ -72,6 +72,13 @@ impl Sys {
         // back on when it takes its line (`PCI_IRQ`).
         if !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
             self.procs[index].as_mut().unwrap().pci.push(bdf);
+            // Its device's SMMU entry (ADR-59), made by dmaguard at the driver's next request,
+            // before any doorbell.
+            if let Some(g) = side {
+                guard_table().windows[g.window]
+                    .stream
+                    .store(bdf as u64 + 1, Ordering::Release);
+            }
             self.pci_command(bdf, BUS_MASTER, 0)?;
         }
         let p = self.procs[index].as_ref().unwrap();

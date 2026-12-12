@@ -1015,11 +1015,21 @@ pub mod dmaguard {
         pub bar_len: [AtomicU64; BARS],
         /// The PCI configuration page is mapped at `W_CONFIG`.
         pub config: AtomicU64,
+        /// ADR-59: its PCI function's SMMU StreamID + 1 (bus 0: the requester ID,
+        /// `bdf`); 0: none.
+        pub stream: AtomicU64,
     }
 
     #[repr(C)]
     pub struct Table {
         pub windows: [Window; DRIVERS],
+        /// ADR-59: the memory `sysinit` gave for the SMMU's tables and queues, at
+        /// `SMMU_MEM_AT` (`smmu_pages` pages, 0: no SMMU), and its registers at `SMMU_REGS_AT`.
+        pub smmu_pa: AtomicU64,
+        pub smmu_pages: AtomicU64,
+        /// Test builds (`dmatest smmu`, ADR-59): window + 1 whose refused NVMe I/O commands
+        /// `dmaguard` lets through, as if it had a bug, so that only the SMMU stops the device.
+        pub bypass: AtomicU64,
     }
 
     /// A refused request: window, `dmacheck::Denied` as a number, and the value refused.
@@ -1038,7 +1048,22 @@ pub mod dmaguard {
         pub head: AtomicU32,
         pub tail: AtomicU32,
         pub records: [Report; REPORTS],
+        /// the SMMU as `dmaguard` left it (`SMMU_*`).
+        pub smmu: AtomicU32,
     }
+
+    /// `Reports::smmu`: no SMMU, translating, or it would not start (DMA then stays blocked).
+    pub const SMMU_NONE: u32 = 0;
+    pub const SMMU_ON: u32 = 1;
+    pub const SMMU_FAILED: u32 = 2;
+    /// `dmaguard`: the SMMUv3's registers (its two 64 KiB pages) and the memory for its tables.
+    pub const SMMU_REGS_AT: usize = 0x68_0000_0000;
+    pub const SMMU_REGS_LEN: usize = 0x2_0000;
+    pub const SMMU_MEM_AT: usize = 0x69_0000_0000;
+    /// The stream table (bus 0: 256 entries, 16 KiB, and as much again to align it), the command
+    /// and event queues, and `SMMU_TABLES` stage-2 tables for each window.
+    pub const SMMU_TABLES: usize = 8;
+    pub const SMMU_PAGES: usize = 8 + 2 + DRIVERS * SMMU_TABLES;
 
     const _: () = assert!(core::mem::size_of::<Table>() <= super::PAGE);
     const _: () = assert!(core::mem::size_of::<Reports>() <= super::PAGE);

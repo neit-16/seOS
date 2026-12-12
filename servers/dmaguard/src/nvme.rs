@@ -210,8 +210,12 @@ pub fn sync(guard: &mut Guard, i: usize, obj: u64, tail: u64) -> Result<u64, Ref
                     *entry = unsafe { core::ptr::read_volatile((at + 8 * k) as *const u64) };
                 }
             }
-            let used =
-                n::io(&cmd, &list, &lists, lbads, &z).map_err(|d| Refused(d, cmd[0] as u64))?;
+            let used = match n::io(&cmd, &list, &lists, lbads, &z) {
+                Ok(used) => used,
+                // Test builds only (`dmatest smmu`): the command reaches the device unchecked.
+                Err(_) if crate::bypass(i) => 0,
+                Err(d) => return Err(Refused(d, cmd[0] as u64)),
+            };
             if used > 0 {
                 let at = window(i)
                     + abi::dmaguard::W_CONTROL

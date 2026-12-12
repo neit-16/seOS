@@ -95,8 +95,10 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
                 [] | ["nic"] => ("nic0", 0),
                 ["blk"] => ("blk", 1),
                 ["usb"] => ("usb", 2),
+                // ADR-59: blk's request let through by dmaguard; the SMMU must stop it.
+                ["smmu"] => ("blk", 3),
                 _ => {
-                    eprintln!("usage: dmatest [nic|blk|usb]");
+                    eprintln!("usage: dmatest [nic|blk|usb|smmu]");
                     return 2;
                 }
             };
@@ -328,8 +330,8 @@ fn lspci() -> i64 {
             .collect();
         print!("{line}{}\n", bars.concat());
     }
-    // ADR-51: how devices' DMA is confined. No IOMMU seL4 can drive on
-    // these machines (ADR-45), so always dmaguard.
-    println!("DMA: confined by dmaguard (no IOMMU)");
+    // ADR-51: how devices' DMA is confined. ADR-59: where the
+    // machine has an SMMU (QEMU's `iommu=smmuv3`) it confines them too; the boot log says so.
+    println!("DMA: confined by dmaguard, and by the SMMU where the boot log says \"SMMU on\"");
     0
 }
