@@ -1,0 +1,16 @@
+[package]
+name = "chooser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+
+[profile.dev]
+panic = "abort"
+
+# Its own workspace: built for aarch64-unknown-uefi by xtask, not with the system.
+[workspace]
