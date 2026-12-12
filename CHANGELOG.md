@@ -1,5 +1,12 @@
 # Changelog
 
+## an IOMMU on QEMU
+
+- **The SMMU, from user space** (ADR-59): with `cargo xtask <command> --iommu`, QEMU's `virt` has an SMMUv3, and `dmaguard` gives each PCI device a stage-2 map of exactly its driver's zones; every other device, and all DMA while the SMMU is off, is aborted. The kernel is unchanged. `dmaguard`'s own checks stay (VirtualBox has no IOMMU).
+- virtio devices accept `VIRTIO_F_ACCESS_PLATFORM`; with `--iommu` QEMU's virtio-net and virtio-rng are modern devices behind the SMMU.
+- `dmatest smmu` (test builds): `dmaguard` lets `blk`'s bad command through on purpose and the SMMU must stop the disk controller.
+- The whole suite passes with the SMMU on virtio, both Intel cards and the SD card, and without it.
+
 ## caches around DMA, 0.5.0
 
 - **The caches around DMA** (ADR-58): `libos::dma` cleans, or cleans and invalidates, the CPU's caches around every DMA in `dmaguard` and the real-chip drivers (NVMe, SDHCI, e1000e, igb, xHCI), through seL4 on each process's own VSpace. Skipped when the PCIe bridge is `dma-coherent` (QEMU, VirtualBox), except in the test suites' build.
