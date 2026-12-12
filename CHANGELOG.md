@@ -1,7 +1,8 @@
 # Changelog
 
-## a hardware watchdog
+## a hardware watchdog, 0.6.0
 
+- **0.6.0** gathers the changes since 0.4.0–44 (0.5.0 was prepared, never published): release notes for it; `cargo xtask release` builds `os-0.6.0`.
 - **The watchdog** (ADR-60): on QEMU, `devices` arms an Intel 6300ESB at start and `svcmgr` feeds it each time `init` answered it. If the kernel, `init`, `devices` or `svcmgr` stops, the machine resets within a minute (five during the boot) and boots again. Armed once, it is locked. VirtualBox has none.
 - Test (`wdtest`, test builds): `init` hangs for good; the machine resets and is at the login prompt again 70 s later.
 - Fixed: after a reset, `init`'s RTC self-test could wait forever. QEMU's PL031 keeps its state across a reset, so its interrupt could come before anyone listened, and the kernel masked it. The test now acknowledges it first, as `devices` already did.
