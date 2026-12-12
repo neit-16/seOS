@@ -124,6 +124,15 @@ pub fn run(cmd: &str, args: &[&str]) -> i64 {
                 1
             }
         }
+        // ADR-60, test builds: init hangs for good; the watchdog must reset the
+        // machine (within a minute of svcmgr's last feed).
+        "wdtest" => {
+            println!("wdtest: init hangs now; the watchdog must reset the machine");
+            let init = libos::Handle::from_slot(abi::CAP_INIT);
+            let r = init.control(abi::init::HANG, 0);
+            eprintln!("wdtest: init answered ({r:?}): not a test build");
+            1
+        }
         "kill" => match args {
             [arg] => {
                 // A PID, or a program's name: every process of that name.

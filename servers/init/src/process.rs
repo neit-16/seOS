@@ -2184,6 +2184,11 @@ impl Processes {
             }
             #[cfg(feature = "selftest")]
             abi::init::DMA_CHECK if p.uid == 0 => Response::ok(self.dma_check()),
+            // ADR-60, test builds: init hangs; the watchdog must reset the machine.
+            #[cfg(feature = "selftest")]
+            abi::init::HANG if p.uid == 0 => loop {
+                core::hint::spin_loop();
+            },
             abi::init::GROW => match self.grow(index, req.offset as usize) {
                 0 => Response::err(Status::NoMemory),
                 start => Response::ok(start as u64),

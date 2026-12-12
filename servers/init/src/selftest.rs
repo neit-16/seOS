@@ -250,6 +250,18 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     let write = |off: usize, v: u32| unsafe { ptr::write_volatile((RTC + off) as *mut u32, v) };
     let read = |off: usize| unsafe { ptr::read_volatile((RTC + off) as *const u32) };
     write(CR, 1);
+    // QEMU's PL031 keeps its state across a machine reset (it has no reset). After a
+    // watchdog reset its line may have been up before this handler existed, and the kernel then
+    // masked the IRQ: drop the line (either IMSC value, as `devices` does), then acknowledge
+    // once so that the IRQ is unmasked.
+    write(IMSC, 0);
+    write(ICR, 1);
+    if read(MIS) != 0 {
+        write(IMSC, 1);
+    }
+    if read(MIS) == 0 {
+        handler.irq_handler_ack().expect("ack IRQ");
+    }
     // VirtualBox's PL031 inverts IMSC (1 masks) and ignores RTCICR, so its interrupt stays
     // latched after the first match. Wait for the match, then pick the IMSC value that makes the
     // line active: each round is still one full deliver/mask/ack/unmask cycle in the kernel.

@@ -55,6 +55,11 @@ pub struct PciState {
     pub ecam: Vec<Slot>,
 }
 
+/// ADR-60: PCI functions that cannot master the bus, as vendor | device << 16:
+/// QEMU's Intel 6300ESB watchdog. Their driver maps their registers read-write without a
+/// `dmaguard` window; they never get bus mastering from `sysinit` or an SMMU entry.
+const NO_DMA: [u32; 1] = [0x25ab_8086];
+
 impl Sys {
     /// `MAP_PCI`: reads the BAR from the function's configuration page, then maps its registers
     /// into the caller at its next free place (read-only with a `dmaguard` window, which maps
@@ -62,7 +67,13 @@ impl Sys {
     pub fn map_pci(&mut self, index: usize, arg: u64) -> Result<usize, SpawnError> {
         let (bdf, bar) = ((arg & 0xff) as usize, (arg >> 8) as usize);
         let page = *self.pci.ecam.get(bdf).ok_or(SpawnError::NoSuchProgram)?;
-        let side = self.guard_side(index);
+        // SAFETY: `at` maps the function's configuration page; vendor and device are its first word.
+        let id = Sys::on_page(page, true, |at| unsafe {
+            (at as *const u32).read_volatile()
+        })?;
+        // A function that cannot DMA (ADR-60) needs no window: mapped read-write, no SMMU entry.
+        let no_dma = NO_DMA.contains(&id);
+        let side = self.guard_side(index).filter(|_| !no_dma);
         let rights = if side.is_some() {
             Rights::DeviceRO
         } else {
@@ -70,7 +81,7 @@ impl Sys {
         };
         // Its driver: DMA allowed again (stopped when a previous driver ended); INTx comes
         // back on when it takes its line (`PCI_IRQ`).
-        if !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
+        if !no_dma && !self.procs[index].as_ref().unwrap().pci.contains(&bdf) {
             self.procs[index].as_mut().unwrap().pci.push(bdf);
             // Its device's SMMU entry (ADR-59), made by dmaguard at the driver's next request,
             // before any doorbell.

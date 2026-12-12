@@ -454,6 +454,9 @@ pub mod init {
     pub const OBJ_PT: u64 = 49;
     /// From `sysinit` only: server `offset` (from `SERVER_NEW`, not yet running) could not be
     /// filled in; `init` frees it, which is not a crash (nothing restarts it).
+    /// Test builds (`wdtest`, root): `init` hangs for good, so that the watchdog
+    /// must reset the machine.
+    pub const HANG: u64 = 51;
     pub const SERVER_DROP: u64 = 50;
     pub const DMA_CHECK: u64 = 39;
     /// Reply: `abi::ids(uid, gid, real uid)` of the caller.
@@ -552,6 +555,9 @@ pub mod devices {
     /// Reply: how often the PL031's alarm found the timer more than a second late and woke it
     /// (low 32 bits), and how often the timer thread, woken before its target, yielded another
     /// period (high 32).
+    /// ADR-60: `svcmgr` is alive and `init` answered it: the hardware watchdog is
+    /// fed (system processes and root only). `NotFound`: the machine has none.
+    pub const WATCHDOG: u64 = 17;
     pub const TIMER_RESCUES: u64 = 16;
     /// Sources of the wall clock.
     pub mod clock {

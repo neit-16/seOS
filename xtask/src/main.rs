@@ -9,6 +9,9 @@ use std::sync::{OnceLock, mpsc};
 static DISK_SIZE_MIB: OnceLock<u64> = OnceLock::new();
 /// QEMU's disk is an SD card behind an SD host controller, not NVMe.
 static SD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// ADR-60: what QEMU does when the watchdog runs out: reset (the default), or
+/// pause for the long runs, whose hang capture needs the machine as it stopped.
+static WATCHDOG_PAUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--iommu`: QEMU's `virt` with an SMMUv3 in front of the PCIe devices.
 static IOMMU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// QEMU takes only SD cards whose size is a power of two.
@@ -1130,6 +1133,16 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
                 "virtio-rng-pci,addr=0x4,disable-legacy=on,iommu_platform=on"
             } else {
                 "virtio-rng-pci,addr=0x4"
+            },
+        ])
+        // ADR-60: a hardware watchdog (Intel 6300ESB), fed by svcmgr.
+        .args(["-device", "i6300esb,addr=0x8"])
+        .args([
+            "-watchdog-action",
+            if WATCHDOG_PAUSE.load(Ordering::Relaxed) {
+                "pause"
+            } else {
+                "reset"
             },
         ])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
@@ -5461,6 +5474,29 @@ fn test(verbose: bool) -> Result {
         &|path| host_check(&qemu_disk(), path),
     )?;
 
+    // ADR-60: init hangs (test builds), so svcmgr's next call to it never returns
+    // and nobody feeds the watchdog: within its minute it resets the machine, which boots again.
+    let hung = Instant::now();
+    boot(
+        "watchdog",
+        &loader,
+        &[
+            Step::Expect("login: "),
+            Step::Send("root\r"),
+            Step::Expect("Password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("/root> "),
+            Step::Send("wdtest\r"),
+            Step::Expect("init hangs now"),
+            Step::Expect("ELF-loader started"),
+            Step::Expect("login: "),
+        ],
+    )?;
+    println!(
+        "watchdog test: PASS (init hung; the machine was reset and at the login prompt again after {:.0}s)",
+        hung.elapsed().as_secs_f64()
+    );
+
     // A panic must report its location and message, then stop.
     let dir = root().join("target/panic-test");
     sh(cargo_sel4("build")
@@ -8468,6 +8504,7 @@ fn vbox_idle_cpu() -> Result {
 /// with a random service, driver or WebAssembly module killed every 5 minutes (`soak … chaos`).
 /// Passes on `SOAK: PASS`: no data error, every service back each time, memory given back.
 fn chaos(hours: u64) -> Result {
+    WATCHDOG_PAUSE.store(true, Ordering::Relaxed);
     let secs = hours * 3600;
     let out = long_run("chaos", secs, &format!("soak {secs} 38 chaos"), "SOAK: ")?;
     // The crashes, and soak's summary at the end.
@@ -8495,6 +8532,7 @@ fn chaos(hours: u64) -> Result {
 /// `chaos-one <service> <minutes> <every s>`: soak killing that one service every
 /// few seconds, to reproduce in minutes what `chaos` met once in hours.
 fn chaos_one(service: &str, minutes: u64, every: u64) -> Result {
+    WATCHDOG_PAUSE.store(true, Ordering::Relaxed);
     // svcmgr stops a service that ended 5 times in a minute (by design): a test that kills
     // more often only meets that.
     if every < 13 {
@@ -8524,6 +8562,7 @@ fn chaos_one(service: &str, minutes: u64, every: u64) -> Result {
 /// every sleep's lateness, and how often `devices`' PL031 backup had to wake its timer (a
 /// missed timer interrupt). Run on HVF and on TCG, it says which layer misses them.
 fn timers(minutes: u64, tcg: bool) -> Result {
+    WATCHDOG_PAUSE.store(true, Ordering::Relaxed);
     TCG.store(tcg, Ordering::Relaxed);
     let secs = minutes * 60;
     let out = long_run("timers", secs, &format!("timers {secs}"), "TIMERS: ");
@@ -8588,6 +8627,7 @@ fn long_run(log: &str, secs: u64, cmd: &str, done: &'static str) -> Result<Strin
 }
 
 fn soak(minutes: u64) -> Result {
+    WATCHDOG_PAUSE.store(true, Ordering::Relaxed);
     host_server()?;
     // The release disk on the dev VM; `vbox_session` starts it again with the console attached.
     vbox_run(true, Some("headless"), false)?;

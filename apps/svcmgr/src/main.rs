@@ -38,6 +38,8 @@ libos::entry!(main);
 
 const BACKOFF_MS: [u64; 5] = [0, 100, 400, 1600, 3200];
 const WINDOW: Duration = Duration::from_secs(60);
+/// how often the watchdog is fed (its timeout is a minute).
+const FEED: Duration = Duration::from_secs(5);
 /// The daemons running, for the next `svcmgr` if this one ends (`/tmp`: gone at a reboot).
 const STATE: &str = "/tmp/svcmgr.state";
 
@@ -389,7 +391,13 @@ fn main(_args: libos::Args) -> i64 {
     started.iter().for_each(|&i| announce(&daemons[i]));
     // Restarts waiting for their backoff, while `WAIT` goes on for the others.
     let mut due: Vec<(Duration, Due)> = Vec::new();
+    // ADR-60: the watchdog is fed each time round, after `init` answered; the wait
+    // below never lasts longer than `FEED`.
+    let mut watchdog = true;
     loop {
+        if watchdog {
+            watchdog = libos::sys::feed_watchdog() != Err(libos::Error::NotFound);
+        }
         let now = libos::now();
         let (ready, later): (Vec<_>, Vec<_>) = due.into_iter().partition(|&(t, _)| t <= now);
         due = later;
@@ -412,6 +420,7 @@ fn main(_args: libos::Args) -> i64 {
             }
         }
         let next = due.iter().map(|&(t, _)| t.saturating_sub(now)).min();
+        let next = watchdog.then_some(FEED).into_iter().chain(next).min();
         let pid = match next.map_or_else(libos::wait_any, libos::wait_any_for) {
             Ok(pid) => pid,
             Err(libos::Error::TimedOut) => continue,

@@ -9,7 +9,7 @@ cp	copy a file: cp <from> <to>
 date	current date and time (UTC)
 df	disk size and free space
 dig	ask a DNS server: dig [@server] name [A|AAAA|CNAME|MX|TXT|NS|SOA|PTR|SRV|ANY]
-dmatest	test builds, root: a driver asks its device for memory outside its zone; dmaguard must refuse: dmatest [nic|blk|usb]
+dmatest	test builds, root: a driver asks its device for memory outside its zone; dmaguard must refuse (smmu: dmaguard lets it through, the SMMU must stop the device): dmatest [nic|blk|usb|smmu]
 echo	print its arguments
 edit	edit a text file: edit <file>
 env	print the environment
@@ -50,5 +50,6 @@ uniq	drop repeated adjacent lines
 uptime	time since boot
 usbdisk	USB sticks' raw blocks (root): usbdisk | usbdisk read <slot|-> <file> [first [count]] | usbdisk write <slot|-> <file> [first] (-: the only stick)
 wc	count lines, words, bytes: wc [-l] [-w] [-c] [file]...
+wdtest	test builds, root: init hangs for good; the watchdog must reset the machine within a minute
 which	where a command is: which <name>...
 whoami	your user name

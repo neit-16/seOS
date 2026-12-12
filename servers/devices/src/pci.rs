@@ -25,6 +25,19 @@ fn write(bdf: u16, reg: usize, v: u32) {
     unsafe { core::ptr::write_volatile(cfg(bdf, reg), v) }
 }
 
+/// 16- and 8-bit registers a device decodes by width (the watchdog's).
+pub fn write16(bdf: u16, reg: usize, v: u16) {
+    let at = cfg(bdf, reg) as usize + (reg & 2);
+    // SAFETY: as above; inside the function's configuration page.
+    unsafe { core::ptr::write_volatile(at as *mut u16, v) }
+}
+
+pub fn write8(bdf: u16, reg: usize, v: u8) {
+    let at = cfg(bdf, reg) as usize + (reg & 3);
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(at as *mut u8, v) }
+}
+
 /// Scans bus 0. `irq_base`: the GIC interrupt of INTA on device 0 (the DTB's interrupt-map);
 /// the others follow the standard swizzle.
 pub fn scan(mmio: u64, mmio_len: u64, irq_base: u16) -> Pci {

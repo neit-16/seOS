@@ -8,6 +8,7 @@
 mod pci;
 mod random;
 mod rng;
+mod watchdog;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,6 +30,8 @@ struct Devices {
     /// PCI functions on bus 0, if the DTB has a PCIe host bridge.
     pci: Option<pci::Pci>,
     random: random::Random,
+    /// ADR-60: the hardware watchdog, if the machine has one.
+    watchdog: Option<watchdog::Watchdog>,
     hz: u64,
     /// A slew in progress (`ADJUST_WALL_CLOCK`): its total (µs) and when it started (ticks).
     slew: Option<(i64, u64)>,
@@ -323,6 +326,7 @@ impl Handler for Devices {
                 | abi::devices::ADD_ENTROPY
                 | abi::devices::SET_WALL_CLOCK
                 | abi::devices::ADJUST_WALL_CLOCK
+                | abi::devices::WATCHDOG
         );
         if req.op == Op::Control && privileged && ipc::badge_uid(badge) != 0 {
             return Reply::Now(Response::err(Status::NotPermitted));
@@ -428,6 +432,13 @@ impl Handler for Devices {
                 Reply::Now(Response::err(Status::NotPermitted))
             }
             (Op::Control, abi::devices::RANDOM) => Reply::Now(Response::ok(self.random.next())),
+            (Op::Control, abi::devices::WATCHDOG) => Reply::Now(match self.watchdog.as_mut() {
+                Some(w) => {
+                    w.feed();
+                    Response::ok(0)
+                }
+                None => Response::err(Status::NotFound),
+            }),
             (Op::Control, abi::devices::ADD_ENTROPY) => {
                 self.random.add(req.offset);
                 Reply::Now(Response::ok(0))
@@ -566,6 +577,7 @@ fn main(args: libos::Args) -> i64 {
         power_pin,
         pci,
         random: random::Random::new(wall),
+        watchdog: None,
         hz,
         slew: None,
         sleepers: [None; SLEEPERS],
@@ -602,6 +614,15 @@ fn main(args: libos::Args) -> i64 {
     });
     for (slot, card) in dev_page().nics.iter().zip(cards) {
         slot.store(card.bdf as u32 + 1, Ordering::Release);
+    }
+    // ADR-60: the watchdog, armed for the boot.
+    match watchdog::Watchdog::start(list) {
+        Ok(w) => {
+            devices.watchdog = Some(w);
+            libos::println!("devices: watchdog armed (i6300esb)");
+        }
+        Err("none") => {}
+        Err(e) => libos::println!("devices: watchdog not used: {e}"),
     }
     // virtio-rng, when there is one.
     match rng::read(list) {
