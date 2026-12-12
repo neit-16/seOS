@@ -1,5 +1,19 @@
 # Changelog
 
+## the A/B disk, signed update bundles
+
+- **The A/B disk** (ADR-62):
+  - The ESP holds `boot/chooser`, a UEFI application with no dependency that starts boot slot A from a raw partition. The two boot slots hold the elfloader's image; the slots' state partition follows.
+  - The data partition (ext3) is `/`, with `/etc`, `/home` and `/usr/local`.
+  - Two system slots (ext2, read-only at run time) hold `/bin`, `/sbin` and `/usr`.
+  - `fs` mounts both through one shared block cache. A disk with one partition still mounts.
+- **Programs installed on a machine go to `/usr/local/bin`**, first in the default `PATH`; `/bin` is read-only. On test disks the test suites moved to `/usr/local/share/wasm-tests`.
+- **Signed update bundles** (ADR-63):
+  - `cargo xtask update-bundle` makes one (9.9 MB for VirtualBox);
+  - `update verify <bundle>` checks a bundle's signer, signature and every part before anything is written.
+- `uname`; `/usr/lib/os-release` (moved from `/etc`, which an update keeps).
+- Fixed: `wdtest` waits for the watchdog's first feed: on an SD card `svcmgr` starts after the login prompt.
+
 ## a software watchdog on every machine
 
 - **A software watchdog** (ADR-61): a thread of `devices`, at `init`'s priority with 200 µs of CPU each second (MCS), resets the machine 45 s after `svcmgr`'s last feed, on every machine. VirtualBox, which has no watchdog device, now recovers from a hung `init`, `svcmgr` or service (51 s in the test). On QEMU the hardware watchdog stays as the last resort, for a hung kernel; `wdtest hw` tests it alone.

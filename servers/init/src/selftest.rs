@@ -234,17 +234,23 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
 
     let rtc = dtb::device(dtb, "arm,pl031").expect("no PL031 in DTB");
     let vspace = sel4::init_thread::slot::VSPACE.cap();
-    let ntfn = res::with(|r| -> Result<Slot, Error> {
+    // The interrupt signals badge 1, so that a poll tells it from nothing.
+    let (ntfn, badged) = res::with(|r| -> Result<(Slot, Slot), Error> {
         let frame = r.alloc_device(TEST, FrameObjectType::GRANULE.blueprint(), rtc.paddr)?;
         vspace::map(r, TEST, vspace, frame, RTC, Rights::Device)?;
-        r.alloc(TEST, ObjectBlueprint::Notification)
+        let ntfn = r.alloc(TEST, ObjectBlueprint::Notification)?;
+        let badged = r.alloc_copy(TEST)?;
+        caps::abs(badged)
+            .mint(&caps::abs(ntfn), sel4::CapRights::all(), 1)
+            .expect("badged RTC notification");
+        Ok((ntfn, badged))
     })
     .expect("RTC mapping and notification");
     let ntfn = cap::<sel4::cap_type::Notification>(ntfn);
     let irq = res::irq(rtc.irq.expect("PL031 without interrupt"), false).expect("RTC IRQ");
     let handler = cap::<sel4::cap_type::IrqHandler>(irq);
     handler
-        .irq_handler_set_notification(ntfn)
+        .irq_handler_set_notification(cap(badged))
         .expect("bind IRQ");
     // SAFETY: RTC maps the PL031's registers (uncached); nothing else uses them.
     let write = |off: usize, v: u32| unsafe { ptr::write_volatile((RTC + off) as *mut u32, v) };
@@ -266,7 +272,8 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     // latched after the first match. Wait for the match, then pick the IMSC value that makes the
     // line active: each round is still one full deliver/mask/ack/unmask cycle in the kernel.
     let mut enable = 1;
-    for _ in 0..3 {
+    let mut missed = None;
+    for round in 0..3 {
         write(IMSC, enable ^ 1);
         write(ICR, 1);
         // The match is missed if the second ticks between reading DR and writing MR: then arm
@@ -286,7 +293,19 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
             enable ^= 1;
             write(IMSC, enable);
         }
-        ntfn.wait();
+        // at most 5 s, then what the PL031 shows, rather than a boot that hangs
+        // (once in a few boots through the update chooser on VirtualBox).
+        let deadline = crate::counter() + 5 * crate::counter_hz();
+        while ntfn.poll().1 == 0 {
+            if crate::counter() > deadline {
+                missed = Some((round, read(RIS), read(MIS), read(IMSC), read(DR), read(MR)));
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if missed.is_some() {
+            break;
+        }
         write(IMSC, enable ^ 1); // drop the line before the kernel unmasks the IRQ on ack
         handler.irq_handler_ack().expect("ack IRQ");
     }
@@ -296,7 +315,12 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     } else {
         ""
     };
-    log::info!("irq: 3 RTC interrupts delivered to init and acked{quirk}");
+    match missed {
+        None => log::info!("irq: 3 RTC interrupts delivered to init and acked{quirk}"),
+        Some((round, ris, mis, imsc, dr, mr)) => log::error!(
+            "irq: RTC interrupt {round} did not come within 5 s (RIS={ris} MIS={mis} IMSC={imsc} DR={dr} MR={mr} enable={enable}): FAIL"
+        ),
+    }
 
     let me = sel4::init_thread::slot::TCB.cap();
     for (i, stack) in (STACKS..).step_by(1 << 20).take(2).enumerate() {
