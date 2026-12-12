@@ -27,7 +27,8 @@
 
 - **The watchdog test** (part of `test`):
   - `wdtest` (test builds, root) has `init` hang for good (`abi::init::HANG`).
-  - `svcmgr`'s next call to `init` never returns, nobody feeds the watchdog, the machine resets and boots again to the login prompt.
+  - `svcmgr`'s next call to `init` never returns, nobody feeds the watchdog, the machine resets and boots again to the login prompt: 70 s after the step began.
+  - Found by it: QEMU's PL031 keeps its state across a reset, and `init`'s RTC self-test now acknowledges its IRQ first (release builds were not affected: `devices` already did).
 - **The rest of the suite** runs for minutes with the watchdog at one minute: feeding works.
 
 ## Rejected alternatives

@@ -1,5 +1,11 @@
 # Changelog
 
+## a hardware watchdog
+
+- **The watchdog** (ADR-60): on QEMU, `devices` arms an Intel 6300ESB at start and `svcmgr` feeds it each time `init` answered it. If the kernel, `init`, `devices` or `svcmgr` stops, the machine resets within a minute (five during the boot) and boots again. Armed once, it is locked. VirtualBox has none.
+- Test (`wdtest`, test builds): `init` hangs for good; the machine resets and is at the login prompt again 70 s later.
+- Fixed: after a reset, `init`'s RTC self-test could wait forever. QEMU's PL031 keeps its state across a reset, so its interrupt could come before anyone listened, and the kernel masked it. The test now acknowledges it first, as `devices` already did.
+
 ## an IOMMU on QEMU
 
 - **The SMMU, from user space** (ADR-59): with `cargo xtask <command> --iommu`, QEMU's `virt` has an SMMUv3, and `dmaguard` gives each PCI device a stage-2 map of exactly its driver's zones; every other device, and all DMA while the SMMU is off, is aborted. The kernel is unchanged. `dmaguard`'s own checks stay (VirtualBox has no IOMMU).
