@@ -288,9 +288,11 @@ enum Step<'a> {
     /// key takes longer than the limit (µs) to come back. Prints `METRIC key_echo_us=` (the
     /// slowest, timed on the host: the serial line and QEMU or VirtualBox included).
     Echo(&'a str, u64),
-    /// after `ping`, its `round trip min/avg/max` line: fails if the max is over
-    /// the limit (µs).
-    PingMax(u64),
+    /// after `ping`, its replies up to the `round trip` line: fails if their median
+    /// is over the limit (µs). the median, not the slowest, which a busy Mac's own
+    /// delays decide (diagnosis: QEMU's user network and waking the vCPU, with or
+    /// without the load). A broken CPU limit makes most replies slow, and so the median.
+    PingMedian(u64),
     /// sends the command until its output has the text (`.1`), every 250 ms for
     /// up to 5 s: a line typed into a Terminal whose shell is still starting runs late.
     Poll(&'a str, &'a str),
@@ -3026,8 +3028,8 @@ fn diag_steps() -> Vec<Step<'static>> {
         Step::Echo("echo spinning", 16_000),
         Step::Send("\r"),
         Step::Expect("\nspinning"),
-        Step::Send("ping -c 5 10.0.2.2\r"),
-        Step::PingMax(1_000),
+        Step::Send("ping -c 20 10.0.2.2\r"),
+        Step::PingMedian(1_000),
         Step::Send("kill spin\r"),
         Step::Expect("> "),
         Step::Online("dig example.com\r", "status: NOERROR"),
@@ -4303,18 +4305,12 @@ fn drive(
                     break 'steps;
                 }
             }
-            Step::PingMax(limit) => {
+            Step::PingMedian(limit) => {
                 const LINE: &str = "round trip min/avg/max = ";
-                let max = loop {
+                let start = cursor;
+                let end = loop {
                     if let Some(pos) = out[cursor..].find(LINE) {
-                        let rest = &out[cursor + pos + LINE.len()..];
-                        if let Some(end) = rest.find(" ms") {
-                            let max = rest[..end].rsplit('/').next().unwrap_or("");
-                            let (ms, frac) = max.split_once('.').unwrap_or((max, "0"));
-                            cursor += pos + LINE.len() + end;
-                            break ms.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000)
-                                + frac.parse::<u64>().unwrap_or(0);
-                        }
+                        break cursor + pos;
                     }
                     match rx.recv_timeout(Duration::from_secs(30)) {
                         Ok(chunk) => take(&mut out, chunk),
@@ -4324,10 +4320,22 @@ fn drive(
                         }
                     }
                 };
+                cursor = end + LINE.len();
+                let mut times = ping_times(&out[start..end]);
+                times.sort_unstable();
+                let (Some(&median), Some(&slowest)) = (times.get(times.len() / 2), times.last())
+                else {
+                    result = Err("ping: no reply".into());
+                    break 'steps;
+                };
+                println!(
+                    "[xtask] METRIC ping_busy_median_us={median} (slowest {slowest} µs of {} replies)",
+                    times.len()
+                );
                 let limit = limit * tcg_factor();
-                if max > limit {
+                if median > limit {
                     result = Err(format!(
-                        "ping's slowest reply took {max} µs (limit {limit})"
+                        "ping's median reply took {median} µs (limit {limit}; slowest {slowest} µs)"
                     ));
                     break 'steps;
                 }
@@ -8115,9 +8123,30 @@ fn nic_trace(on: bool) -> Result {
     vbox(&args)
 }
 
+/// The reply times in `ping`'s output (`time=0.080 ms`), in µs from its three decimals.
+fn ping_times(text: &str) -> Vec<u64> {
+    let us = |t: &str| {
+        let (ms, frac) = t.split_once('.').unwrap_or((t, "0"));
+        ms.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000)
+            + frac.parse::<u64>().unwrap_or(0)
+    };
+    text.split("time=")
+        .skip(1)
+        .filter_map(|r| r.split_once(" ms").map(|(t, _)| us(t)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_times_reads_every_reply() {
+        let out = "PING 10.0.2.2 (10.0.2.2)\r\nreply from 10.0.2.2: seq=1 time=0.080 ms\r\n\
+                   reply from 10.0.2.2: seq=2 time=7.887 ms\r\nreply from 10.0.2.2: seq=3 time=12.000 ms\r\n";
+        assert_eq!(ping_times(out), [80, 7887, 12000]);
+        assert!(ping_times("no reply").is_empty());
+    }
 
     #[test]
     fn fetch_metrics_keeps_the_fastest_handshake() {

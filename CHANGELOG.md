@@ -1,5 +1,9 @@
 # Changelog
 
+## After 0.6.0
+
+- The test suite's "ping while a program spins" check judges the median of 20 replies against its 1 ms budget, not the slowest of 5. The slowest depends on the Mac: a packet capture showed delays in QEMU's user-mode network and in waking the vCPU, larger without the spinning program than with it. A broken CPU limit would make most replies slow, and so the median. `METRIC ping_busy_median_us` also prints the slowest.
+
 ## a hardware watchdog, 0.6.0
 
 - **0.6.0** gathers the changes since 0.4.0–44 (0.5.0 was prepared, never published): release notes for it; `cargo xtask release` builds `os-0.6.0`.
