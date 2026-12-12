@@ -29,6 +29,10 @@
   - Drivers are unchanged.
 - **Faults:** `dmaguard` reads the event queue after each request. A stage-2 fault of a window's device is reported to `sysinit` (`Denied::Iommu`, once per window and pass), which ends the driver, as for a refused request.
 - **`dmaguard`'s checks stay.** Two layers on QEMU, and the only one on VirtualBox.
+- **virtio:**
+  - A virtio device bypasses QEMU's SMMU unless it is created with `iommu_platform=on` (modern devices only, `disable-legacy=on`), and then the driver must accept `VIRTIO_F_ACCESS_PLATFORM`.
+  - seOS's virtio transport adds that bit whenever the device offers it; `virtio-drivers` does not ask for it.
+  - With `--iommu`, virtio-net and virtio-rng are created that way. `devices` and `nic` already know the modern device IDs.
 - **`cargo xtask <command> --iommu`** gives QEMU the SMMU (stage 2). The kernel's device tree is dumped with the same options.
 
 ## Rejected alternatives
@@ -51,7 +55,8 @@
 
 ## Not covered
 
-- **virtio devices** bypass QEMU's SMMU unless created with `iommu_platform=on`, and then the driver must accept `VIRTIO_F_ACCESS_PLATFORM`. Task 43.4.
+- **virtio devices created without `iommu_platform=on`** (QEMU's default, and every machine run without `--iommu`) bypass the SMMU.
+- **virtio-mmio cards** sit on the system bus, not behind the SMMU.
 - **fw-cfg and ramfb** sit on the system bus, not behind the SMMU (QEMU only).
 - **VirtualBox ARM** has no IOMMU; there `dmaguard` alone confines DMA.
 - **Bus 0 only;** seOS puts every device there.

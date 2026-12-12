@@ -499,6 +499,11 @@ impl T for Bus {
         lo | (self.read(Reg::DeviceFeature) as u64) << 32
     }
     fn write_driver_features(&mut self, features: u64) {
+        // ADR-59: a device behind an IOMMU (QEMU's `iommu_platform=on`) offers
+        // ACCESS_PLATFORM and requires it: its DMA goes through the SMMU, which maps the
+        // physical addresses seOS gives it one to one. `virtio-drivers` does not ask for it.
+        const ACCESS_PLATFORM: u64 = 1 << 33;
+        let features = features | self.read_device_features() & ACCESS_PLATFORM;
         self.write(Reg::DriverFeatureSelect, 0);
         self.write(Reg::DriverFeature, features & 0xffff_ffff);
         self.write(Reg::DriverFeatureSelect, 1);

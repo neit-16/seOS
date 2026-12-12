@@ -46,7 +46,7 @@ last question: which parts of seOS are proven, which are checked by a tool, and 
 
 | Process | Lines | Device access | DMA |
 |---|---|---|---|
-| `dmaguard` | 1,078 (+ `dmacheck` 546) | the guarded devices' registers, read-write; their control zones | it writes what aims DMA, after checking it |
+| `dmaguard` | 1,078 (+ `dmacheck` 546) | the guarded devices' registers, read-write; their control zones; the SMMU's registers and tables (ADR-59) | it writes what aims DMA, after checking it; on QEMU it also maps each device's zones in the SMMU |
 | `blk` + `drivers/nvme` | 205 + 353 | NVMe registers, read-only | through `dmaguard`, into the disk region |
 | `nic` + `drivers/virtio-net` | 298 + 470 | virtio registers, read-only | through `dmaguard`, into its region |
 | `usb` + `drivers/xhci`, `usb-hid` | 595 + 1,147 + 329 | xHCI registers, read-only | through `dmaguard` |

@@ -318,6 +318,13 @@ fn main() {
     } else {
         "virtio-net-pci,netdev=n0,addr=0x6"
     };
+    // ADR-59: a virtio device bypasses QEMU's SMMU unless told otherwise (modern
+    // devices only: no legacy interface).
+    let card = if IOMMU.load(Ordering::Relaxed) && card.starts_with("virtio") {
+        Box::leak(format!("{card},disable-legacy=on,iommu_platform=on").into_boxed_str())
+    } else {
+        card
+    };
     let _ = NIC0.set(card);
     if flag("--assured") {
         ASSURED.store(true, Ordering::Relaxed);
@@ -1117,7 +1124,14 @@ fn qemu_machine(disk: &Path, machine: &str) -> Command {
         // dmaguard checks.
         .args(["-global", "virtio-mmio.force-legacy=false"])
         // the host's random generator (`devices` mixes 64 bytes in at start).
-        .args(["-device", "virtio-rng-pci,addr=0x4"])
+        .args([
+            "-device",
+            if IOMMU.load(Ordering::Relaxed) {
+                "virtio-rng-pci,addr=0x4,disable-legacy=on,iommu_platform=on"
+            } else {
+                "virtio-rng-pci,addr=0x4"
+            },
+        ])
         // USB keyboard and tablet on an xHCI controller (slot 3: a line of its own).
         .args([
             "-device",
