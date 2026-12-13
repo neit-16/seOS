@@ -1,5 +1,28 @@
 # Changelog
 
+## applying updates, going back on its own
+
+- **Remote updates, end to end** (ADR-64):
+  - `update apply <bundle>`: checks the bundle, writes it to the slot not running, reads it back, puts that slot on trial and restarts;
+  - `update fetch <url>`: downloads a bundle, then applies it;
+  - `update rollback`, `update status`.
+- **The slots' state** (`crates/slots`): two copies on the raw `seos-state` partition, each with a sequence number and a CRC-32, so a power cut while writing one leaves the other.
+- **The chooser** gives a new system 2 tries and starts the old one once they are spent; an image the firmware refuses ends its trial at once.
+- **`svcmgr`:**
+  - confirms a new system after a minute with no crash;
+  - restarts the machine if it is not confirmed 5 minutes after boot.
+- **`fs`:**
+  - mounts the system slot the chooser started;
+  - only root may write, only the slot not running, and only after the data partition is synced.
+- **Tests on QEMU (UEFI) and VirtualBox:**
+  - A to B, then B to A;
+  - a refused boot image;
+  - a power cut while writing.
+  - `e2fsck` runs on the host after each.
+- **Speed:** writing and reading back a 20 MB bundle takes 0.3 s on QEMU.
+- **Fixed before release:** a slot write right after a file change could leave the data partition's free-block count one off after a power cut (`e2fsck`). `fs` now syncs the file system before any raw slot I/O.
+- User guide: `docs/user-guide/updates.md`.
+
 ## the A/B disk, signed update bundles
 
 - **The A/B disk** (ADR-62):
