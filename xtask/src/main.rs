@@ -47,6 +47,7 @@ mod aotc;
 mod fuzzeng;
 mod spec;
 mod wasi;
+mod workloads;
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -435,6 +436,7 @@ fn main() {
         },
         Some("wasi-test") => wasi::quick(),
         Some("spec") => spec::quick(),
+        Some("workloads") => workloads::quick(),
         // ADR-42: a module compiled for /bin/aot and signed.
         Some("aot") => aotc::command(&args),
         // random modules on both engines, compared.
@@ -6982,6 +6984,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     // the WebAssembly specification tests (`cargo xtask spec` only).
     if spec::wanted() {
         spec::install(&tree)?;
+    }
+    // real WebAssembly software (`cargo xtask workloads` only).
+    if workloads::wanted() {
+        workloads::install(&tree)?;
     }
     install_accounts(&tree)?;
     if reproducible() {

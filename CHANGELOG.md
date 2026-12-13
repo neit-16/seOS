@@ -1,5 +1,18 @@
 # Changelog
 
+## real WebAssembly software, compared byte for byte
+
+- **`cargo xtask workloads`** (ADR-66): ten programs built from their released sources run on seOS, on both engines:
+  - zstd, brotli, xz;
+  - Lua, CPython 3.15;
+  - Rust's `image` with SIMD, tract with an ONNX model, RustCrypto;
+  - nlohmann/json with C++ exceptions;
+  - Go through TinyGo.
+- **Every output is compared, byte for byte, with Wasmtime's on the Mac**, and timed against a native build.
+- **Every program that loads gives the same bytes.** `/bin/aot` runs all ten. `wasmi` refuses four when they load, saying why: exceptions (Lua, C++), and its module limits (brotli's data segments, TinyGo's parameters).
+- **CPython 3.15** (the official WASI build) runs on both engines, with `--memory 96` on a 1 GB machine.
+- **Tools** for the build machine, pinned: wasi-sdk 34 (C++ exceptions, `setjmp`/`longjmp`) and Wasmtime 51's command line.
+
 ## WebAssembly's specification tests on both engines
 
 - **`cargo xtask spec`** (ADR-65): WebAssembly/testsuite (WebAssembly 3.0 and the proposals outside it, 287 files) on seOS, on `wasmi` and on Wasmtime, with a table by proposal.

@@ -924,7 +924,7 @@ fn brew_prefix(formula: &str) -> Result<String> {
 }
 
 /// Downloads `url` into `dir` once, and checks its SHA-256.
-fn fetch(url: &str, sha256: &str, dir: &Path) -> Result<PathBuf> {
+pub fn fetch(url: &str, sha256: &str, dir: &Path) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let file = dir.join(url.rsplit('/').next().unwrap());
     if !file.exists() {

@@ -8,5 +8,6 @@
 /examples/wasm/target
 /graphify-out
 /examples/wasm-http/target
+/examples/wasm-workloads/target
 /tests/wasi-testsuite-p2/target
 /examples/wasm-netfilter/target

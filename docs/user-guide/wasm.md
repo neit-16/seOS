@@ -90,7 +90,21 @@ Built from the released sources, without changing them (`cargo xtask wasi-test` 
 /root> run --dir /etc:/etc /usr/local/share/wasm-tests/apps/rg.wasm --no-config daemon /etc
 ```
 
-CPython 3.14 for WASI loads (10,654 functions) but asks for 40 MiB of memory at start: on QEMU's 256 MB test machine a program may have about 56 MiB, too little with the interpreter around it; on a 1 GB machine it fits.
+### More real software
+
+`cargo xtask workloads` (ADR-66) builds ten programs from their released sources and runs each on both engines. Every output is compared, byte for byte, with Wasmtime's on the build machine:
+- zstd, brotli and xz (liblzma);
+- Lua and CPython 3.15 (the official WASI build);
+- Rust's `image` with SIMD, tract with an ONNX model, RustCrypto;
+- nlohmann/json with C++ exceptions;
+- Go's standard library through TinyGo.
+
+All give the same bytes on `/bin/aot`, and so do those `wasmi` takes. `wasmi` refuses four of them when they load, saying why:
+- Lua and the C++ program need exceptions;
+- brotli has 5,076 data segments (at most 1,000 here);
+- TinyGo's output has functions with 51 parameters (at most 32 here).
+
+CPython needs a bigger machine than QEMU's 256 MB one: run it as `run --memory 96 --dir <its directory>:/ --env PYTHONHOME=/ python.wasm`, on a machine with 1 GB.
 
 ## Building a module
 
