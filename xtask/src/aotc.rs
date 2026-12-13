@@ -82,7 +82,19 @@ pub fn update_key() -> Result<[u8; 32]> {
 /// key's.
 pub fn update_public_hex() -> Result<String> {
     if let Ok(k) = std::env::var("SEOS_UPDATE_KEY") {
-        return Ok(k);
+        if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "SEOS_UPDATE_KEY: {k:?} is not an Ed25519 public key (64 hexadecimal digits)"
+            ));
+        }
+        return Ok(k.to_ascii_lowercase());
+    }
+    // a release never trusts the build machine's own key,
+    // which anyone with a copy of `target/` could sign with.
+    if super::reproducible() {
+        return Err(String::from(
+            "a release needs its update key: SEOS_UPDATE_KEY=<the release key's public key, hex> (ADR-63); the development key is for test builds",
+        ));
     }
     Ok(aotfile::public_key(&update_key()?)
         .iter()

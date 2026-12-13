@@ -58,7 +58,8 @@ fn trusted() -> [[u8; 32]; 1] {
 pub fn run(args: &[&str]) -> i64 {
     match args {
         ["status"] => status(),
-        ["apply", path] => apply(path),
+        ["apply", path] => apply(path, false),
+        ["apply", "--downgrade", path] => apply(path, true),
         ["rollback"] => rollback(),
         ["fetch", url] => {
             let code = libos::Command::new("/bin/fetch")
@@ -66,7 +67,7 @@ pub fn run(args: &[&str]) -> i64 {
                 .spawn()
                 .and_then(libos::wait);
             match code {
-                Ok(0) => apply(FETCHED),
+                Ok(0) => apply(FETCHED, false),
                 Ok(c) => {
                     eprintln!("update: fetch {url} failed ({c})");
                     1
@@ -91,7 +92,9 @@ pub fn run(args: &[&str]) -> i64 {
             }
             Err(e) => fail("update", path, e),
         },
-        _ => usage("update status | verify <bundle> | apply <bundle> | fetch <url> | rollback"),
+        _ => usage(
+            "update status | verify <bundle> | apply [--downgrade] <bundle> | fetch <url> | rollback",
+        ),
     }
 }
 
@@ -180,7 +183,8 @@ fn rollback() -> i64 {
     restart(other)
 }
 
-fn apply(path: &str) -> i64 {
+/// `downgrade`: an older bundle (or one whose version cannot be compared) is installed too.
+fn apply(path: &str, downgrade: bool) -> i64 {
     let h = match verify(path) {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
@@ -189,6 +193,25 @@ fn apply(path: &str) -> i64 {
         }
         Err(e) => return fail("update", path, e),
     };
+    // never back to an older release unless asked (`update rollback` goes back to
+    // the other slot without this).
+    let (new, running) = (h.version(), running_version());
+    match update::not_older(new, running) {
+        Some(true) => {}
+        _ if downgrade => {}
+        Some(false) => {
+            println!(
+                "update: {path}: refused: seOS {new} is older than the running {running} (`update apply --downgrade` installs it anyway)"
+            );
+            return 1;
+        }
+        None => {
+            println!(
+                "update: {path}: refused: its version {new} cannot be compared with the running {running} (`update apply --downgrade` installs it anyway)"
+            );
+            return 1;
+        }
+    }
     let mut st = match state() {
         Ok(s) => s,
         Err(code) => return code,

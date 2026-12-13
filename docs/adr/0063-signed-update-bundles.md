@@ -55,3 +55,8 @@ A bundle is for one machine: its boot image carries the machine's device tree.
 - **Size:** a release bundle for VirtualBox is 9.9 MB (boot image 1.1 MB, 2,128 of 12,288 system blocks).
 - **Release key:** until the maintainer provides one (`SEOS_UPDATE_KEY` at build time), releases trust the development key on the build machine. Known limits.
 - **`/usr/lib/os-release`** (moved from `/etc`, which an update keeps) and `uname` give the running slot's version.
+
+## Amended (the open-source review)
+
+- **No downgrade unless asked.** `update apply` refuses a bundle whose version is older than the running one (`update::not_older`: `major.minor.patch`, a pre-release below its release), or that is not such a version. A network or a server in the middle could otherwise serve an older signed release with known holes. `update apply --downgrade` installs it when the operator means it; `update rollback` is unchanged.
+- **No release with the development key.** `cargo xtask release` and `update-bundle` stop unless `SEOS_UPDATE_KEY` names the release key (64 hexadecimal digits). Test builds keep the development key.

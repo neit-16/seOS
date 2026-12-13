@@ -1,5 +1,10 @@
 # Draft: private report to Wasmi (GitHub advisory form)
 
+> **Status: done.** Wasmi published the advisory ("store{8,16}_lane
+> decodes incorrectly without the memory64 feature") and fixed it in wasmi and wasmi_ir 2.0.3
+> (#2126). seOS keeps its copy in `vendor/wasmi_ir` until it moves to wasmi 2.0.3 or later;
+> its builds have `memory64` on, which the bug needs off.
+
 Post it yourself: https://github.com/wasmi-labs/wasmi/security/advisories/new. Tick "I used AI assistance".
 
 **Title**

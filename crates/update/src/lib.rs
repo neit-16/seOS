@@ -25,6 +25,44 @@ use sha2::{Digest, Sha256};
 pub const MAGIC: [u8; 8] = *b"seOSupd1";
 pub const HEADER: usize = 4096;
 pub const BLOCK: usize = 4096;
+/// whether a bundle of version `new` may replace the running
+/// version without being asked to: `Some(true)` when it is the same or newer, `Some(false)` when
+/// older, `None` when either is not a version (`major.minor.patch`, a `-pre-release` ranked
+/// below its release, `+build` ignored). Refusing older bundles stops a downgrade to a signed
+/// release with known holes (a server or a network in the middle serving an old bundle).
+pub fn not_older(new: &str, running: &str) -> Option<bool> {
+    let ((a, a_pre), (b, b_pre)) = (semver(new)?, semver(running)?);
+    Some(match a.cmp(&b) {
+        core::cmp::Ordering::Greater => true,
+        core::cmp::Ordering::Less => false,
+        core::cmp::Ordering::Equal => match (a_pre, b_pre) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            // shortcut: pre-releases compare as text ("rc.10" before "rc.9"), until releases
+            // number theirs past 9.
+            (Some(x), Some(y)) => x >= y,
+        },
+    })
+}
+
+/// `major.minor.patch` and the pre-release, if `v` is such a version.
+fn semver(v: &str) -> Option<([u64; 3], Option<&str>)> {
+    let v = v.split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut n = [0u64; 3];
+    let mut parts = core.split('.');
+    for x in n.iter_mut() {
+        *x = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((n, pre))
+}
+
 /// A system record: the block's number, then the block.
 pub const RECORD: usize = 4 + BLOCK;
 const KEY: core::ops::Range<usize> = 8..40;
@@ -249,5 +287,21 @@ mod tests {
         let mut r = records[..RECORD].to_vec();
         r[..4].copy_from_slice(&9u32.to_le_bytes());
         assert_eq!(record_block(&r, &h), Err(Error::Contents));
+    }
+
+    #[test]
+    fn older_versions_are_told_apart() {
+        assert_eq!(not_older("0.7.0", "0.6.0"), Some(true));
+        assert_eq!(not_older("0.6.0", "0.6.0"), Some(true));
+        assert_eq!(not_older("0.6.0", "0.7.0"), Some(false));
+        assert_eq!(not_older("0.6.10", "0.6.9"), Some(true));
+        assert_eq!(not_older("1.0.0", "0.99.99"), Some(true));
+        assert_eq!(not_older("0.7.0-rc.1", "0.7.0"), Some(false));
+        assert_eq!(not_older("0.7.0", "0.7.0-rc.1"), Some(true));
+        assert_eq!(not_older("0.7.0+test", "0.7.0"), Some(true));
+        assert_eq!(not_older("test-0.0.1", "0.6.0"), None);
+        assert_eq!(not_older("0.7", "0.6.0"), None);
+        assert_eq!(not_older("0.7.0.1", "0.6.0"), None);
+        assert_eq!(not_older("0.7.0", "dev"), None);
     }
 }

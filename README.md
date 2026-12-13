@@ -8,9 +8,13 @@ seOS is a small, fortified operating system for ARM64 edge devices. It runs on t
 What it does today:
 
 - boots to a shell in about 10 ms of the VM's time;
-- runs headless in about 8 MB of RAM, managed over SSH (with SFTP);
+- runs headless in about 13 MB of RAM (`cargo xtask budget` measures it), managed over SSH (with SFTP);
 - has TCP/IP (IPv4, IPv6), TLS, DNS and a firewall;
-- runs WebAssembly modules (all of WASI Preview 1, checked by the official `wasi-testsuite`, plus sockets) with per-module permissions, also as daemons; software such as SQLite, QuickJS and ripgrep runs as released;
+- runs WebAssembly modules on two engines (`wasmi`, an interpreter, and Wasmtime with modules compiled ahead of time and signed), with per-module permissions, also as daemons:
+  - all of WASI Preview 1, checked by the official `wasi-testsuite`, plus sockets;
+  - WASI 0.2 components;
+  - WebAssembly's own specification tests (`cargo xtask spec`);
+  - real software as released: SQLite, QuickJS, ripgrep, CPython, Lua, zstd, xz, brotli, C++ with exceptions, TinyGo (`cargo xtask workloads`);
 - has a desktop, kept as an option (frozen).
 
 It runs on QEMU and on VirtualBox (Apple silicon). Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/`](docs/user-guide/).

@@ -889,6 +889,8 @@ fn app_elf(name: &str) -> PathBuf {
 }
 
 fn build_apps() -> Result {
+    // Before `cargo_app` uses it: a release without its update key stops here.
+    aotc::update_public_hex()?;
     sh(&mut cargo_app("build"))
 }
 
@@ -4968,9 +4970,12 @@ fn demo_steps<'a>(
         Step::Send("SMMU_STEPS"),
         // ADR-63: update bundles are checked before a byte is written.
         Step::Send("update verify /usr/local/share/update-tests/good.upd\r"),
-        Step::Expect("seOS test-0.0.1, signed and whole"),
+        Step::Expect("seOS 999.0.1-test, signed and whole"),
         Step::Send("update verify /usr/local/share/update-tests/bad.upd\r"),
         Step::Expect("refused: its contents are not what it signed"),
+        // a signed bundle of an older release is refused, nothing written.
+        Step::Send("update apply /usr/local/share/update-tests/old.upd\r"),
+        Step::Expect("refused: seOS 0.0.1 is older than the running"),
         Step::Send("update verify /usr/local/share/update-tests/untrusted.upd\r"),
         Step::Expect("refused: signed with a key this system does not trust"),
         Step::Expect("> "),
@@ -5578,8 +5583,9 @@ fn uefi_test() -> Result {
     )
 }
 
-/// The version `real.upd`, a test disk's own system as a bundle, says it holds.
-const UPDATE_TEST_VERSION: &str = "0.0.0-update-test";
+/// The version `real.upd`, a test disk's own system as a bundle, says it holds: above any
+/// release, as `update apply` refuses older ones.
+const UPDATE_TEST_VERSION: &str = "999.0.0+update-test";
 
 /// ADR-64: remote updates on a disk booted through the chooser, one session per
 /// boot sequence (`session` cuts the power when its steps end):
@@ -5659,7 +5665,7 @@ fn update_tests(
     steps.extend(login.iter().copied());
     steps.extend([
         Step::Send("update status\r"),
-        Step::Expect("slot B: seOS test-0.0.1 (its trial failed)"),
+        Step::Expect("slot B: seOS 999.0.1-test (its trial failed)"),
         Step::Expect("/root> "),
     ]);
     checked("update-refused", &steps)?;
@@ -6970,11 +6976,17 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
             ]
             .concat(),
         );
-        let good = bundle_bytes("test-0.0.1", &boot, &records, 8, &aotc::update_key()?);
+        let good = bundle_bytes("999.0.1-test", &boot, &records, 8, &aotc::update_key()?);
+        let old = bundle_bytes("0.0.1", &boot, &records, 8, &aotc::update_key()?);
         let mut bad = good.clone();
         bad[update::HEADER + 10] ^= 1;
-        let untrusted = bundle_bytes("test-0.0.1", &boot, &records, 8, &[9u8; 32]);
-        for (name, b) in [("good", &good), ("bad", &bad), ("untrusted", &untrusted)] {
+        let untrusted = bundle_bytes("999.0.1-test", &boot, &records, 8, &[9u8; 32]);
+        for (name, b) in [
+            ("good", &good),
+            ("bad", &bad),
+            ("untrusted", &untrusted),
+            ("old", &old),
+        ] {
             fs::write(tests.join(format!("{name}.upd")), b).map_err(|e| e.to_string())?;
         }
     }
