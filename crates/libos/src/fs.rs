@@ -429,6 +429,48 @@ pub fn sync() -> Result<()> {
     server().control(api::SYNC, 0).map(drop)
 }
 
+/// ADR-64, root only: reads `buf` (whole 4 KiB blocks, at most 64 KiB) from
+/// `which` (`abi::fs::SLOT_*`: the slots' state, or the slot not running) at byte `at`.
+pub fn slot_read(which: u64, at: u64, buf: &mut [u8]) -> Result<()> {
+    server().call(
+        ipc::Op::Control,
+        api::SLOT_READ,
+        which << 56 | at,
+        buf.len() as u64,
+    )?;
+    buf.copy_from_slice(&shm()[..buf.len()]);
+    Ok(())
+}
+
+/// Writes `data` (as `slot_read`). The running slot is never written.
+pub fn slot_write(which: u64, at: u64, data: &[u8]) -> Result<()> {
+    shm()
+        .get_mut(..data.len())
+        .ok_or(Error::TooLarge)?
+        .copy_from_slice(data);
+    server()
+        .call(
+            ipc::Op::Control,
+            api::SLOT_WRITE,
+            which << 56 | at,
+            data.len() as u64,
+        )
+        .map(drop)
+}
+
+/// The slots' state (`slots`), root only.
+pub fn slot_state() -> Result<slots::State> {
+    let mut both = alloc::vec![0u8; 2 * slots::COPY];
+    slot_read(api::SLOT_STATE, 0, &mut both)?;
+    Ok(slots::State::load(&both))
+}
+
+/// Writes `st` as the slots' state (its next copy: a power cut leaves the last one).
+pub fn store_slot_state(st: &mut slots::State) -> Result<()> {
+    let (at, copy) = st.store();
+    slot_write(api::SLOT_STATE, at as u64, &copy)
+}
+
 /// Size and free space of the disk's file system, in bytes.
 pub fn statfs() -> Result<abi::FsStat> {
     server().control(api::STATFS, 0)?;

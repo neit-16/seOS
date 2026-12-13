@@ -5553,9 +5553,130 @@ fn uefi_test() -> Result {
             Step::Expect("UEFI firmware"),
             Step::Expect("ELF-loader started"),
             Step::Expect("seOS login: "),
+            // root's first login (a new disk), for `update_tests`' sessions.
+            Step::Send("root\r"),
+            Step::Expect("Password: "),
+            Step::Send("root\r"),
+            Step::Expect("New password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("Retype new password: "),
+            Step::Send("root-pw\r"),
+            Step::Expect("Password changed."),
+            Step::Expect("/root> "),
+            Step::Send("sync\r"),
+            Step::Expect("/root> "),
         ],
     )?;
     println!("UEFI boot test: PASS");
+    update_tests(
+        &|name, steps| boot_with(&format!("uefi-{name}"), qemu_efi(&disk), steps).map(drop),
+        &|path| host_check(&disk, path),
+    )
+}
+
+/// The version `real.upd`, a test disk's own system as a bundle, says it holds.
+const UPDATE_TEST_VERSION: &str = "0.0.0-update-test";
+
+/// ADR-64: remote updates on a disk booted through the chooser, one session per
+/// boot sequence (`session` cuts the power when its steps end):
+/// 1. `update apply` writes slot B and restarts; the chooser tries B, `fs` mounts its system,
+///    `svcmgr` confirms it a minute later;
+/// 2. the same from B back to A;
+/// 3. a bundle whose boot image the firmware refuses: the chooser goes back to A, `update
+///    status` says the trial failed;
+/// 4. the power cut while `update apply` writes slot B: the next boot starts A, and B is
+///    shown as not whole; the host's `e2fsck` passes (`check`).
+fn update_tests(
+    session: &dyn Fn(&str, &[Step]) -> Result,
+    check: &dyn Fn(&str) -> Result<String>,
+) -> Result {
+    SESSION_SECS.fetch_max(400, Ordering::Relaxed);
+    let login = [
+        Step::Expect("login: "),
+        Step::Send("root\r"),
+        Step::Expect("Password: "),
+        Step::Send("root-pw\r"),
+        Step::Expect("/root> "),
+    ];
+    let apply = "update apply /usr/local/share/update-tests/real.upd\r";
+    // Each session ends with a power cut; the host checks the disk after each.
+    let checked = |name: &str, steps: &[Step]| -> Result {
+        session(name, steps)?;
+        check("/etc/fs").map_err(|e| format!("after {name}: {e}"))?;
+        Ok(())
+    };
+    for (name, from, to) in [("update-a-to-b", "A", "B"), ("update-b-to-a", "B", "A")] {
+        let leak = |t: String| -> &'static str { Box::leak(t.into_boxed_str()) };
+        let mut steps = vec![Step::Expect(leak(format!(
+            "seOS chooser: starting slot {from}\r"
+        )))];
+        steps.extend(login.iter().copied());
+        steps.extend([
+            Step::Send("update status\r"),
+            Step::Expect(leak(format!("slot {from}: seOS "))),
+            Step::Expect("/root> "),
+            Step::Send(apply),
+            Step::Expect(leak(format!(
+                "seOS {UPDATE_TEST_VERSION} is signed and whole; writing it to slot {to}"
+            ))),
+            Step::Expect(leak(format!(
+                "slot {to} holds seOS {UPDATE_TEST_VERSION} (written and read back in"
+            ))),
+            Step::Expect(leak(format!("seOS chooser: starting slot {to} (on trial)"))),
+            Step::Expect(leak(format!("fs: /bin, /sbin, /usr from system slot {to}"))),
+        ]);
+        steps.extend(login.iter().copied());
+        steps.extend([
+            Step::Expect(leak(format!(
+                "svcmgr: slot {to} confirmed: seOS {UPDATE_TEST_VERSION}"
+            ))),
+            Step::Send("update status\r"),
+            Step::Expect(leak(format!(
+                "slot {to}: seOS {UPDATE_TEST_VERSION} (running, starts by default)"
+            ))),
+            Step::Expect("/root> "),
+        ]);
+        let started = Instant::now();
+        checked(name, &steps)?;
+        println!(
+            "update test, slot {from} to {to}: PASS ({:.0} s: written, read back, tried, confirmed)",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let mut steps = vec![Step::Expect("seOS chooser: starting slot A\r")];
+    steps.extend(login.iter().copied());
+    steps.extend([
+        Step::Send("update apply /usr/local/share/update-tests/good.upd\r"),
+        Step::Expect("seOS chooser: starting slot B (on trial)"),
+        Step::Expect("seOS chooser: slot B did not start"),
+        Step::Expect("seOS chooser: starting slot A\r"),
+        Step::Expect("fs: /bin, /sbin, /usr from system slot A"),
+    ]);
+    steps.extend(login.iter().copied());
+    steps.extend([
+        Step::Send("update status\r"),
+        Step::Expect("slot B: seOS test-0.0.1 (its trial failed)"),
+        Step::Expect("/root> "),
+    ]);
+    checked("update-refused", &steps)?;
+    println!("update test, a boot image the firmware refuses: PASS (back on slot A)");
+    // The power goes as soon as `update` says it writes: the slot is marked not whole by
+    // then, and the writing takes a second or two on QEMU (a later cut finds it done).
+    let mut steps = vec![Step::Expect("seOS chooser: starting slot A\r")];
+    steps.extend(login.iter().copied());
+    steps.extend([Step::Send(apply), Step::Expect("writing it to slot B")]);
+    checked("update-power-cut", &steps)?;
+    let mut steps = vec![Step::Expect("seOS chooser: starting slot A\r")];
+    steps.extend(login.iter().copied());
+    steps.extend([
+        Step::Send("update status\r"),
+        Step::Expect("slot B: empty or partly written"),
+        Step::Expect("/root> "),
+    ]);
+    checked("update-after-cut", &steps)?;
+    println!(
+        "update test, a power cut while writing slot B: PASS (slot A starts, B not whole, e2fsck clean)"
+    );
     Ok(())
 }
 
@@ -6910,6 +7031,21 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         .arg(format!("{}k", (l.sys_a.1 + 1 - l.sys_a.0) / 2)))
     .and_then(|()| set_owners(&systree, &sys));
     made?;
+    // ADR-64: on test disks that boot through the chooser, this very system as a
+    // bundle (`update_tests`: A to B and back).
+    if let Some(efi) = efi.filter(|_| !reproducible()) {
+        let boot = fs::read(efi).map_err(|e| e.to_string())?;
+        let (records, blocks) = sys_records(&fs::read(&sys).map_err(|e| e.to_string())?);
+        let bundle = bundle_bytes(
+            UPDATE_TEST_VERSION,
+            &boot,
+            &records,
+            blocks,
+            &aotc::update_key()?,
+        );
+        fs::write(tree.join("usr/local/share/update-tests/real.upd"), bundle)
+            .map_err(|e| e.to_string())?;
+    }
     let part = dir.join("system.img");
     let _ = fs::remove_file(&part);
     let kib = (l.data.1 + 1 - l.data.0) / 2; // 512-byte sectors
@@ -8121,7 +8257,10 @@ fn vbox_test() -> Result {
         &|name, steps| vbox_session(&format!("vbox-{name}"), None, steps).map(drop),
         false,
     )?;
-    Ok(())
+    update_tests(
+        &|name, steps| vbox_session(&format!("vbox-{name}"), None, steps).map(drop),
+        &vbox_host_check,
+    )
 }
 
 /// ADR-60, 45 (ADR-61): `init` hangs (test builds), so `svcmgr`'s next call to it

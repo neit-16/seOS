@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 abi.workspace = true
 libos.workspace = true
+slots.workspace = true

@@ -122,7 +122,6 @@ pub fn shutdown() -> Error {
         .unwrap_or(Error::NotPermitted)
 }
 
-/// Resets the machine. Returns only if that failed.
 /// ADR-60: feeds the machine's watchdog (`svcmgr`; system processes and root).
 pub fn feed_watchdog() -> Result<u64> {
     devices().control(abi::devices::WATCHDOG, 0)
@@ -138,6 +137,7 @@ pub fn stop_software_watchdog() -> Result<u64> {
     devices().control(abi::devices::WATCHDOG, 1)
 }
 
+/// Resets the machine. Returns only if that failed.
 pub fn reboot() -> Error {
     let _ = fs::sync();
     devices()

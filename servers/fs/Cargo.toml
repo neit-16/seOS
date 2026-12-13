@@ -10,4 +10,5 @@ libos.workspace = true
 nvme.workspace = true
 server.workspace = true
 ext2.workspace = true
+slots.workspace = true
 cmdline.workspace = true

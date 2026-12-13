@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 update.workspace = true
+slots.workspace = true
 abi.workspace = true
 cmdline.workspace = true
 dns.workspace = true

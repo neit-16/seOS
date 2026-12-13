@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[dependencies]
+slots = { path = "../../crates/slots" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

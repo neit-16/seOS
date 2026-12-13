@@ -160,6 +160,53 @@ impl Cache {
         self.map.clear();
     }
 
+    /// ADR-64: reads or writes `buf` (whole cache blocks, at most the cache's
+    /// slots) at disk byte `at`, outside the cached file systems (a slot not running, the
+    /// slots' state). The caller syncs the file system first (its counts); what is still dirty
+    /// is written back here. The cache's slots carry the data, so it starts empty again. A write with `barrier` is on the medium, after everything before it.
+    pub fn raw(
+        &mut self,
+        write: bool,
+        at: u64,
+        buf: &mut [u8],
+        barrier: bool,
+    ) -> Result<(), nvme::Error> {
+        let n = buf.len() / BLOCK;
+        if !buf.len().is_multiple_of(BLOCK) || n > self.slots() {
+            return Err(nvme::Error::BadRequest);
+        }
+        self.flush()?;
+        if write && barrier {
+            self.barrier()?;
+        }
+        self.map.clear();
+        self.tag.fill(u64::MAX);
+        if write {
+            for (i, b) in buf.chunks(BLOCK).enumerate() {
+                dma(slot_at(i), BLOCK).copy_from_slice(b);
+            }
+        }
+        let bs = self.disk.block_size as u64;
+        let all: Vec<usize> = (0..n).map(slot_at).collect();
+        for (k, pages) in all.chunks(PER_IO).enumerate() {
+            if self.disk.in_flight().count_ones() as usize >= nvme::QUEUE - 1 {
+                self.wait_all()?;
+            }
+            let lba = (at + (k * PER_IO * BLOCK) as u64) / bs;
+            self.disk.submit(write, lba, pages.len() * BLOCK, pages)?;
+        }
+        self.wait_all()?;
+        if write && barrier {
+            self.barrier()?;
+        }
+        if !write {
+            for (i, b) in buf.chunks_mut(BLOCK).enumerate() {
+                b.copy_from_slice(dma(slot_at(i), BLOCK));
+            }
+        }
+        Ok(())
+    }
+
     /// Queues one command, first waiting for room in the queue.
     fn submit(&mut self, write: bool, block: u64, pages: &[usize]) -> Result<(), nvme::Error> {
         if self.disk.in_flight().count_ones() as usize >= nvme::QUEUE - 1 {

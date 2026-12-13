@@ -362,6 +362,7 @@ dependencies = [
  "dns",
  "firewall",
  "libos",
+ "slots",
  "update",
 ]
 
@@ -934,6 +935,7 @@ dependencies = [
  "libos",
  "nvme",
  "server",
+ "slots",
 ]
 
 [[package]]
@@ -1264,6 +1266,7 @@ dependencies = [
  "font",
  "ipc",
  "sel4-sys",
+ "slots",
 ]
 
 [[package]]
@@ -2153,6 +2156,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slots"
+version = "0.1.0"
+
+[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2322,6 +2329,7 @@ version = "0.2.0"
 dependencies = [
  "abi",
  "libos",
+ "slots",
 ]
 
 [[package]]

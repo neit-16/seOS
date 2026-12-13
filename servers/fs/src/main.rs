@@ -194,6 +194,8 @@ struct Fs {
     /// ADR-62: the running system slot, and the cache both share with the disk.
     sys: Option<vfs::ReadOnly>,
     cache: Option<cache::Shared>,
+    /// ADR-64: the A/B disk's raw partitions and the slot running.
+    slots: Option<Slots>,
     tmp: RamFs,
     opens: Vec<Option<Open>>,
     /// Files removed while open: freed when their last handle closes.
@@ -989,6 +991,41 @@ impl Fs {
                 Ok(0)
             }
             api::SYNC => self.sync().map(|()| 0).map_err(to_status),
+            api::SLOT_READ | api::SLOT_WRITE => {
+                let s = self.slots.as_ref().ok_or(Status::NotFound)?;
+                if c.uid != 0 {
+                    return Err(Status::NotPermitted);
+                }
+                // Never the running slot: only the other one, and the state.
+                let other = 1 - s.running as usize;
+                let which = req.offset >> 56;
+                let part = match which {
+                    api::SLOT_STATE => s.state,
+                    api::SLOT_BOOT => s.boot[other],
+                    api::SLOT_SYS => s.sys[other],
+                    _ => None,
+                }
+                .ok_or(Status::NotFound)?;
+                let at = req.offset & ((1 << 56) - 1);
+                let r = region(0, len)?;
+                let block = cache::BLOCK as u64;
+                if !at.is_multiple_of(block) || !(len as u64).is_multiple_of(block) {
+                    return Err(Status::BadRequest);
+                }
+                if at + len as u64 > part.1 {
+                    return Err(Status::TooLarge);
+                }
+                // The data partition whole on the disk first, its counts included (`Ext2::sync`;
+                // `raw` alone would write the cache's blocks without them).
+                self.sync().map_err(to_status)?;
+                let cache = self.cache.as_ref().ok_or(Status::NotFound)?;
+                let write = req.handle == api::SLOT_WRITE;
+                cache
+                    .borrow_mut()
+                    .raw(write, part.0 + at, &mut shm[r], which == api::SLOT_STATE)
+                    .map_err(|_| Status::BadRequest)?;
+                Ok(len as u64)
+            }
             api::CRASH if self.selftest => panic!("crash requested (test build)"),
             api::BLK_CRASH if self.selftest => {
                 disk::page().crash.store(1, Ordering::Relaxed);
@@ -1493,13 +1530,25 @@ fn raw(disk: &mut Disk, write: bool, lba: u64, len: usize, at: usize) -> Result<
     wait_disk(disk).0
 }
 
-/// The partitions `fs` mounts, as (first byte, length in bytes).
+/// A partition: (first byte, length in bytes).
+type Part = (u64, u64);
+
+/// The partitions `fs` mounts.
 enum Layout {
     /// One ext2/ext3 partition of the Linux type at `/` (disks made).
-    Single((u64, u64)),
+    Single(Part),
     /// ADR-62: the data partition at `/`, and the running system slot (after it on
     /// the disk) for `/bin`, `/sbin` and `/usr`.
-    Slots { data: (u64, u64), sys: (u64, u64) },
+    Slots { data: Part, slots: Slots },
+}
+
+/// ADR-64: the A/B disk's other partitions, and the slot running (the slots'
+/// state says which: `slots::State::running`).
+struct Slots {
+    state: Option<Part>,
+    boot: [Option<Part>; 2],
+    sys: [Option<Part>; 2],
+    running: u8,
 }
 
 /// The partitions from the GPT.
@@ -1533,13 +1582,40 @@ fn find_partitions(disk: &mut Disk) -> Result<Option<Layout>, disk::Error> {
             (first * bs, (last + 1 - first) * bs)
         })
     };
-    // shortcut: always slot A; the slots' state (`abi::disk::STATE`) chooses.
-    if let (Some(data), Some(sys)) = (find(&abi::disk::DATA), find(&abi::disk::SYS_A))
-        && sys.0 >= data.0 + data.1
-    {
-        return Ok(Some(Layout::Slots { data, sys }));
+    let sys = [find(&abi::disk::SYS_A), find(&abi::disk::SYS_B)];
+    let (boot, state) = (
+        [find(&abi::disk::BOOT_A), find(&abi::disk::BOOT_B)],
+        find(&abi::disk::STATE),
+    );
+    let single = find(&LINUX_FS).map(Layout::Single);
+    let Some(data) = find(&abi::disk::DATA) else {
+        return Ok(single);
+    };
+    if sys[0].is_none() || sys.iter().flatten().any(|s| s.0 < data.0 + data.1) {
+        return Ok(single);
     }
-    Ok(find(&LINUX_FS).map(Layout::Single))
+    let mut running = 0;
+    if let Some((first, len)) = state
+        && len >= 2 * slots::COPY as u64
+    {
+        raw(disk, false, first / bs, 2 * slots::COPY, buf)?;
+        let st = slots::State::load(dma(buf, 2 * slots::COPY));
+        running = st.running();
+        if sys[running as usize].is_none() {
+            eprintln!(
+                "fs: the slots' state says slot {}, which has no system partition",
+                slots::name(running)
+            );
+            running = 0;
+        }
+    }
+    let slots = Slots {
+        state,
+        boot,
+        sys,
+        running,
+    };
+    Ok(Some(Layout::Slots { data, slots }))
 }
 
 /// NVMe self-test (`--selftest`): read speed (at least 50 MB/s) with many 64 KiB
@@ -1611,20 +1687,24 @@ fn main(args: libos::Args) -> i64 {
         eprintln!("fs: cannot read the partition table: {e:?}");
         None
     });
-    let (disk, sys, cache) =
+    let (disk, sys, cache, slots) =
         match layout {
             None => {
                 eprintln!("fs: no ext2 partition: only /tmp is available");
-                (None, None, None)
+                (None, None, None, None)
             }
             Some(layout) => {
-                let ((start, len), sys) = match layout {
+                let ((start, len), slots) = match layout {
                     Layout::Single(part) => (part, None),
-                    Layout::Slots { data, sys } => (data, Some(sys)),
+                    Layout::Slots { data, slots } => (data, Some(slots)),
                 };
+                let sys = slots.as_ref().and_then(|s| s.sys[s.running as usize]);
                 // One cache for the disk from the data partition's start (its journal's numbering)
-                // through the system slot.
-                let span = sys.map_or(len, |(s, l)| s + l - start);
+                // through the system slots.
+                let span = slots
+                    .as_ref()
+                    .and_then(|s| s.sys.iter().flatten().map(|(s, l)| s + l).max())
+                    .map_or(len, |end| end - start);
                 let cache: cache::Shared = alloc::rc::Rc::new(core::cell::RefCell::new(
                     Cache::new(disk, start, span, DEFAULT_CACHE_KIB * 1024 / cache::BLOCK),
                 ));
@@ -1639,13 +1719,14 @@ fn main(args: libos::Args) -> i64 {
                         .ok()
                         .map(vfs::ReadOnly)
                 });
-                (data, sys, Some(cache))
+                (data, sys, Some(cache), slots)
             }
         };
     let mut fs = Fs {
         disk,
         sys,
         cache,
+        slots,
         tmp: RamFs::new(TMP_LIMIT),
         opens: (0..MAX_OPEN).map(|_| None).collect(),
         orphans: Vec::new(),
@@ -1706,10 +1787,11 @@ fn main(args: libos::Args) -> i64 {
             fs.tmp.limit() >> 10
         );
     }
-    if let Some(sys) = fs.sys.as_ref() {
+    if let (Some(sys), Some(slots)) = (fs.sys.as_ref(), fs.slots.as_ref()) {
         let (total, free) = Vfs::statfs(sys);
         println!(
-            "fs: /bin, /sbin, /usr from system slot A (ext2, read-only, {} MiB, {} MiB free)",
+            "fs: /bin, /sbin, /usr from system slot {} (ext2, read-only, {} MiB, {} MiB free)",
+            slots::name(slots.running),
             total >> 20,
             free >> 20
         );

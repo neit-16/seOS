@@ -672,6 +672,17 @@ pub mod fs {
     /// ADR-41: path at (`offset`, `len`): the target of that symbolic link at session offset
     /// 0; reply = its length. `BadRequest` if the path is not one.
     pub const READLINK: u64 = 20;
+    /// ADR-64, root only, on an A/B disk: raw reads and writes of the slots'
+    /// state and of the slot not running (`update`, `svcmgr`). `offset` = `SLOT_*` << 56 | the
+    /// byte in that partition, `len` = bytes, both multiples of 4096, at most the session
+    /// region, which holds the data (from offset 0). The running slot is never written.
+    pub const SLOT_READ: u64 = 21;
+    pub const SLOT_WRITE: u64 = 22;
+    /// The partitions `SLOT_READ` and `SLOT_WRITE` reach: the slots' state (`slots` crate),
+    /// the other slot's boot image, its system.
+    pub const SLOT_STATE: u64 = 0;
+    pub const SLOT_BOOT: u64 = 1;
+    pub const SLOT_SYS: u64 = 2;
 }
 
 /// `stat`/`STAT_PATH`'s answer.

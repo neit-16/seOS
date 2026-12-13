@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "chooser"
 version = "0.1.0"
+dependencies = [
+ "slots",
+]
+
+[[package]]
+name = "slots"
+version = "0.1.0"

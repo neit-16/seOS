@@ -18,6 +18,10 @@
 //! A daemon's output goes to `/var/log/<name>.log`. A crash is followed by a start again after
 //! 0, 0.1, 0.4, 1.6, 3.2 s for its crashes in the last minute; the fifth stops it.
 //!
+//! ADR-64: after an update the running slot is on trial. A minute after `svcmgr`
+//! starts with no crash in the last minute, it confirms the slot (the slots' state); not
+//! confirmed 5 minutes after boot, the machine restarts, and the chooser counts the try.
+//!
 //! A new `svcmgr` takes over what the last one left: `init` makes it the parent of the services
 //! and of the daemons still running, which it finds in `STATE`; services that ended meanwhile
 //! are started again.
@@ -40,6 +44,10 @@ const BACKOFF_MS: [u64; 5] = [0, 100, 400, 1600, 3200];
 const WINDOW: Duration = Duration::from_secs(60);
 /// how often the watchdog is fed (its timeout is a minute).
 const FEED: Duration = Duration::from_secs(5);
+/// ADR-64: a slot on trial is confirmed after `svcmgr` ran this long, with no crash
+/// in the last minute; not confirmed by `TRIAL_LIMIT` (since boot), the machine restarts.
+const CONFIRM: Duration = Duration::from_secs(60);
+const TRIAL_LIMIT: Duration = Duration::from_secs(300);
 /// The daemons running, for the next `svcmgr` if this one ends (`/tmp`: gone at a reboot).
 const STATE: &str = "/tmp/svcmgr.state";
 
@@ -352,6 +360,46 @@ fn ended(s: &mut System, code: i64) -> Option<Duration> {
     }
 }
 
+/// ADR-64: the running slot is on trial since `svcmgr` started at `since`. Whether
+/// it still is, after confirming it or restarting the machine when it is time.
+fn trial(since: Duration, services: &[System], daemons: &[Daemon]) -> bool {
+    let now = libos::now();
+    let recent = |c: &[Duration]| c.iter().any(|&t| now.saturating_sub(t) < WINDOW);
+    let calm =
+        !services.iter().any(|s| recent(&s.crashes)) && !daemons.iter().any(|d| recent(&d.crashes));
+    if now.saturating_sub(since) >= CONFIRM && calm {
+        let Ok(mut st) = fs::slot_state() else {
+            return true;
+        };
+        if !st.confirm() {
+            return false;
+        }
+        return match fs::store_slot_state(&mut st) {
+            Ok(()) => {
+                println!(
+                    "svcmgr: slot {} confirmed: seOS {} starts from now on",
+                    slots::name(st.active),
+                    st.version(st.active)
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("svcmgr: cannot confirm the slot: {e:?}");
+                true
+            }
+        };
+    }
+    if now >= TRIAL_LIMIT {
+        println!(
+            "svcmgr: the new system is not confirmed 5 minutes after boot; restarting (the chooser goes back once its tries are spent)"
+        );
+        let e = libos::sys::reboot();
+        eprintln!("svcmgr: reboot failed: {e:?}");
+        return false;
+    }
+    true
+}
+
 /// The services' new processes (and pids), after one started.
 fn refresh(services: &mut [System], policy: &[(String, bool)]) {
     let fresh = systems(policy);
@@ -394,9 +442,17 @@ fn main(_args: libos::Args) -> i64 {
     // ADR-60: the watchdog is fed each time round, after `init` answered; the wait
     // below never lasts longer than `FEED`.
     let mut watchdog = true;
+    let since = libos::now();
+    let mut on_trial = fs::slot_state().is_ok_and(|s| s.on_trial());
+    if on_trial {
+        println!("svcmgr: this system is on trial; confirmed after a minute without a crash");
+    }
     loop {
         if watchdog {
             watchdog = libos::sys::feed_watchdog() != Err(libos::Error::NotFound);
+        }
+        if on_trial {
+            on_trial = trial(since, &services, &daemons);
         }
         let now = libos::now();
         let (ready, later): (Vec<_>, Vec<_>) = due.into_iter().partition(|&(t, _)| t <= now);
@@ -420,7 +476,11 @@ fn main(_args: libos::Args) -> i64 {
             }
         }
         let next = due.iter().map(|&(t, _)| t.saturating_sub(now)).min();
-        let next = watchdog.then_some(FEED).into_iter().chain(next).min();
+        let next = (watchdog || on_trial)
+            .then_some(FEED)
+            .into_iter()
+            .chain(next)
+            .min();
         let pid = match next.map_or_else(libos::wait_any, libos::wait_any_for) {
             Ok(pid) => pid,
             Err(libos::Error::TimedOut) => continue,
