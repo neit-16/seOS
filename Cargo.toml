@@ -89,6 +89,12 @@ slots = { path = "crates/slots" }
 [profile.dev]
 panic = "abort"
 
+# dependencies optimized in test builds too. Unoptimized, `init`
+# hashed a 54 MB `.aot` ten times slower than a release (4.7 s against 0.47 s), so the tests'
+# numbers did not show what a release does. seOS's own crates stay unoptimized (debuggable).
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = true

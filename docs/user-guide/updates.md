@@ -77,5 +77,5 @@ slot B: seOS 0.7.0 (running, on trial, not confirmed yet)
 ## Limits
 
 - `/bin`, `/sbin` and `/usr` are read-only, because they belong to the running slot. Install your own programs in `/usr/local/bin`.
-- A bundle is for one kind of machine (`vbox` or `qemu-efi`), because its boot image carries that machine's device tree.
+- A bundle is for one kind of machine (`vbox` or `qemu-efi`), because its boot image carries that machine's device tree. `update apply` refuses another machine's bundle (`update verify` shows which machine a bundle is for).
 - A release is built with its update key (`SEOS_UPDATE_KEY`); `cargo xtask release` refuses to build one without it. Test builds trust the build machine's development key.

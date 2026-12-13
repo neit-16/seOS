@@ -4970,12 +4970,15 @@ fn demo_steps<'a>(
         Step::Send("SMMU_STEPS"),
         // ADR-63: update bundles are checked before a byte is written.
         Step::Send("update verify /usr/local/share/update-tests/good.upd\r"),
-        Step::Expect("seOS 999.0.1-test, signed and whole"),
+        Step::Expect("seOS 999.0.1-test for qemu, signed and whole"),
         Step::Send("update verify /usr/local/share/update-tests/bad.upd\r"),
         Step::Expect("refused: its contents are not what it signed"),
         // a signed bundle of an older release is refused, nothing written.
         Step::Send("update apply /usr/local/share/update-tests/old.upd\r"),
         Step::Expect("refused: seOS 0.0.1 is older than the running"),
+        // a bundle for another kind of machine, even if asked to downgrade.
+        Step::Send("update apply --downgrade /usr/local/share/update-tests/foreign.upd\r"),
+        Step::Expect("refused: a bundle for vbox; this machine is qemu"),
         Step::Send("update verify /usr/local/share/update-tests/untrusted.upd\r"),
         Step::Expect("refused: signed with a key this system does not trust"),
         Step::Expect("> "),
@@ -6880,7 +6883,12 @@ fn layout() -> Result<Layout> {
 /// A disk image (ADR-21): GPT with an EFI system partition (FAT32, holding
 /// \EFI\BOOT\BOOTAA64.EFI when `efi` is given) and the system partition (ext2 made by mke2fs
 /// from a small tree: /etc/fs, /home, /tmp).
-fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
+/// `efi`: the EFI image and the machine it is for (`vbox`, `qemu-efi`); none for QEMU's
+/// `-kernel` disks.
+fn disk_image(path: &Path, efi: Option<(&Path, Platform)>) -> Result {
+    // the kind of machine, in the slot's os-release (`update` compares bundles').
+    let variant = efi.map_or(Platform::Qemu.name(), |(_, p)| p.name());
+    let efi = efi.map(|(e, _)| e);
     for (t, hint) in [
         ("mformat", "brew install mtools"),
         ("mke2fs", "brew install e2fsprogs"),
@@ -6904,8 +6912,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     fs::create_dir_all(tree.join("usr/lib")).map_err(|e| e.to_string())?;
     write(
         "usr/lib/os-release",
-        format!("NAME=seOS\nID=seos\nVERSION_ID={VERSION}\nPRETTY_NAME=\"seOS {VERSION}\"\n")
-            .as_bytes(),
+        format!(
+            "NAME=seOS\nID=seos\nVERSION_ID={VERSION}\nVARIANT_ID={variant}\nPRETTY_NAME=\"seOS {VERSION}\"\n"
+        )
+        .as_bytes(),
     )?;
     write(
         "etc/fs",
@@ -6976,16 +6986,24 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
             ]
             .concat(),
         );
-        let good = bundle_bytes("999.0.1-test", &boot, &records, 8, &aotc::update_key()?);
-        let old = bundle_bytes("0.0.1", &boot, &records, 8, &aotc::update_key()?);
+        let key = aotc::update_key()?;
+        let good = bundle_bytes("999.0.1-test", variant, &boot, &records, 8, &key);
+        let old = bundle_bytes("0.0.1", variant, &boot, &records, 8, &key);
+        let other = if variant == "vbox" {
+            "qemu-efi"
+        } else {
+            "vbox"
+        };
+        let foreign = bundle_bytes("999.0.1-test", other, &boot, &records, 8, &key);
         let mut bad = good.clone();
         bad[update::HEADER + 10] ^= 1;
-        let untrusted = bundle_bytes("999.0.1-test", &boot, &records, 8, &[9u8; 32]);
+        let untrusted = bundle_bytes("999.0.1-test", variant, &boot, &records, 8, &[9u8; 32]);
         for (name, b) in [
             ("good", &good),
             ("bad", &bad),
             ("untrusted", &untrusted),
             ("old", &old),
+            ("foreign", &foreign),
         ] {
             fs::write(tests.join(format!("{name}.upd")), b).map_err(|e| e.to_string())?;
         }
@@ -7062,6 +7080,7 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
         let (records, blocks) = sys_records(&fs::read(&sys).map_err(|e| e.to_string())?);
         let bundle = bundle_bytes(
             UPDATE_TEST_VERSION,
+            variant,
             &boot,
             &records,
             blocks,
@@ -7748,12 +7767,13 @@ fn sys_records(image: &[u8]) -> (Vec<u8>, u64) {
 /// A whole bundle: the signed header, the boot image padded to a page, the system records.
 fn bundle_bytes(
     version: &str,
+    platform: &str,
     boot: &[u8],
     records: &[u8],
     blocks: u64,
     secret: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = update::sign(version, boot, records, blocks, secret).to_vec();
+    let mut out = update::sign(version, platform, boot, records, blocks, secret).to_vec();
     out.extend_from_slice(boot);
     out.resize(out.len().next_multiple_of(update::BLOCK), 0);
     out.extend_from_slice(records);
@@ -7788,7 +7808,7 @@ fn update_bundle(platform: Platform, key: Option<&str>) -> Result {
         platform.name()
     ));
     fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;
-    let bytes = bundle_bytes(VERSION, &boot, &records, blocks, &secret);
+    let bytes = bundle_bytes(VERSION, platform.name(), &boot, &records, blocks, &secret);
     fs::write(&out, &bytes).map_err(|e| e.to_string())?;
     println!(
         "{}: seOS {VERSION} for {} ({} KB: boot image {} KB, system {} of {} blocks)",
@@ -8083,7 +8103,7 @@ fn image(platform: Platform, release: bool, selftest: bool) -> Result<PathBuf> {
         .arg(&loader)
         .arg(&efi))?;
     let disk = dir.join("disk.img");
-    disk_image(&disk, Some(&efi))?;
+    disk_image(&disk, Some((&efi, platform)))?;
     Ok(disk)
 }
 

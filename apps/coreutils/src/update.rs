@@ -33,6 +33,18 @@ fn running_version() -> &'static str {
     option_env!("SEOS_VERSION").unwrap_or("dev")
 }
 
+/// the kind of machine (`VARIANT_ID` in the running slot's os-release).
+fn machine() -> String {
+    libos::fs::read("/usr/lib/os-release")
+        .ok()
+        .and_then(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .find_map(|l| l.strip_prefix("VARIANT_ID=").map(String::from))
+        })
+        .unwrap_or_else(|| String::from("unknown"))
+}
+
 fn why(e: &Error) -> &'static str {
     match e {
         Error::Format => "not an update bundle",
@@ -78,8 +90,9 @@ pub fn run(args: &[&str]) -> i64 {
         ["verify", path] => match verify(path) {
             Ok(Ok(h)) => {
                 println!(
-                    "update: {path}: seOS {}, signed and whole (boot image {} bytes, system {} blocks of {})",
+                    "update: {path}: seOS {} for {}, signed and whole (boot image {} bytes, system {} blocks of {})",
                     h.version(),
+                    h.platform(),
                     h.boot_len,
                     h.sys_len / RECORD as u64,
                     h.sys_blocks
@@ -193,6 +206,16 @@ fn apply(path: &str, downgrade: bool) -> i64 {
         }
         Err(e) => return fail("update", path, e),
     };
+    // never a boot image for another kind of machine (its device tree is that
+    // machine's: two failed tries, then back to this slot).
+    let here = machine();
+    if h.platform() != here {
+        println!(
+            "update: {path}: refused: a bundle for {}; this machine is {here}",
+            h.platform()
+        );
+        return 1;
+    }
     // never back to an older release unless asked (`update rollback` goes back to
     // the other slot without this).
     let (new, running) = (h.version(), running_version());
