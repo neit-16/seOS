@@ -114,9 +114,14 @@ fn run(path: &str, state: Wasi, mib: u32) -> Result<i64, String> {
     if !bytes.starts_with(b"\0asm") {
         return Err(String::from("not a WebAssembly module"));
     }
-    limits::check(bytes, max_functions)?;
-    let module = Module::new(&engine, bytes)
-        .map_err(|e| alloc::format!("bad module: {}", alloc::format!("{e}").replace('\n', " ")))?;
+    limits::check(bytes, max_functions).map_err(|e| alloc::format!("{}{e}", wasi::CANNOT_TAKE))?;
+    let module = Module::new(&engine, bytes).map_err(|e| {
+        alloc::format!(
+            "{}bad module: {}",
+            wasi::CANNOT_TAKE,
+            alloc::format!("{e}").replace('\n', " ")
+        )
+    })?;
     let fuel = state.fuel;
     // the module's memory takes what it asked for at once (vendor/wasmi_core).
     wasmi_core::GROWTH_RESERVATION.store(state.reserve, core::sync::atomic::Ordering::Relaxed);

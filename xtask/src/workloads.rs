@@ -85,8 +85,9 @@ struct Run {
 struct Prog {
     name: &'static str,
     what: &'static str,
-    /// What `wasmi` must refuse it for when it loads (words of its message), if it must.
-    wasmi_refuses: Option<&'static str>,
+    /// Why `wasmi` cannot take it (words of the message), if it cannot: `run` must hand it to
+    /// `/bin/aot` (ADR-67), which gives the same bytes.
+    wasmi_hands_over: Option<&'static str>,
     memory_mib: u32,
     /// Whether the native build must write the same bytes: not CPython (the Mac's is another
     /// version), nor floating point through libm or SIMD kernels (`image`, `tract`), where the
@@ -99,7 +100,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "zstd",
         what: "zstd 1.6.0 (C, BSD): its command line",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: true,
         runs: &[
@@ -116,8 +117,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "brotli",
         what: "brotli 1.2.1 (C, MIT): its command line",
-        // wasmi's strict limits (sandbox): at most 1,000 data segments; brotli's dictionary has 5,076.
-        wasmi_refuses: Some("data segments"),
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: true,
         runs: &[
@@ -134,7 +134,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "xzpipe",
         what: "liblzma of xz 5.8.5 (C, 0BSD), with a small driver (xz's command line needs signals)",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 128,
         same_native: true,
         runs: &[
@@ -151,7 +151,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "lua",
         what: "Lua 5.4.8 (C, MIT): errors through setjmp/longjmp, WebAssembly exceptions",
-        wasmi_refuses: Some("exception"),
+        wasmi_hands_over: Some("exception"),
         memory_mib: 64,
         same_native: true,
         runs: &[Run {
@@ -162,7 +162,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "python",
         what: "CPython 3.15.2, the official WASI build (C, PSF)",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 96,
         same_native: false,
         runs: &[Run {
@@ -173,7 +173,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "imgproc",
         what: "Rust's `image` crate, built with SIMD: resize, blur, sharpen, PNG",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: false,
         runs: &[Run {
@@ -184,7 +184,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "infer",
         what: "tract 0.21 (Rust): MNIST's ONNX model, 300 inferences",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: false,
         runs: &[Run {
@@ -195,7 +195,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "crypto",
         what: "RustCrypto: SHA-2, SHA-3, BLAKE2, AES-GCM, ChaCha20-Poly1305, Ed25519",
-        wasmi_refuses: None,
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: true,
         runs: &[Run {
@@ -206,7 +206,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "jsonrt",
         what: "nlohmann/json 3.12.0 (C++, MIT) with C++ exceptions (wasi-sdk 34)",
-        wasmi_refuses: Some("exception"),
+        wasmi_hands_over: Some("exception"),
         memory_mib: 64,
         same_native: true,
         runs: &[Run {
@@ -217,8 +217,7 @@ const PROGS: &[Prog] = &[
     Prog {
         name: "gowork",
         what: "Go's standard library with TinyGo: regexp, sort, SHA-256, JSON, gzip",
-        // wasmi's strict limits (sandbox): at most 32 parameters a function; TinyGo's have 51.
-        wasmi_refuses: Some("parameters in a function type"),
+        wasmi_hands_over: None,
         memory_mib: 64,
         same_native: true,
         runs: &[Run {
@@ -799,7 +798,9 @@ fn suite() -> Result {
                 }
                 // The shell's `time` must start the line; it times the rest of it.
                 let run_cmd = format!(
-                    "time run --engine {engine} --memory {} --fuel 0 {dirs} {module} {} > /root/w.stdout 2> /root/w.err; echo @@code=$?",
+                    "time run {}--memory {} --fuel 0 {dirs} {module} {} > /root/w.stdout 2> /root/w.err; echo @@code=$?",
+                    // `wasmi` as a user gets it: `run`'s default, which hands over (ADR-67).
+                    if engine == "aot" { "--engine aot " } else { "" },
                     p.memory_mib,
                     args(run, "/in", "/out", "").join(" ")
                 );
@@ -827,17 +828,16 @@ fn suite() -> Result {
                     .and_then(|v| v.trim_end_matches(" ms").parse::<f64>().ok())
                     .unwrap_or(0.0);
                 let same = |f: &str| out.lines().any(|l| l == format!("@@same={f}"));
-                if let (true, Some(why)) = (engine == "wasmi", p.wasmi_refuses) {
-                    // Expected: refused when it loads, saying why.
+                let handed = engine == "wasmi" && p.wasmi_hands_over.is_some();
+                if handed {
+                    // Expected: wasmi says why it cannot, and `/bin/aot` runs it instead.
                     let err = ssh("cat /root/w.err")?;
+                    let why = p.wasmi_hands_over.unwrap();
                     println!("workloads: {} on wasmi: {}", p.name, err.trim());
-                    verdict = if code != "0" && err.contains(why) {
-                        format!("refused at load ({why}), as expected")
-                    } else {
-                        failures.push(format!("{} on wasmi: not refused ({why})", p.name));
-                        format!("not refused for {why} (code {code})")
-                    };
-                    break;
+                    if !(err.contains(why) && err.contains("runs on /bin/aot")) {
+                        failures.push(format!("{} on wasmi: not handed to /bin/aot", p.name));
+                        verdict = String::from("not handed over");
+                    }
                 }
                 if code != "0" || !same("stdout") || run.outputs.iter().any(|f| !same(f)) {
                     let err = ssh("cat /root/w.err")?;
@@ -847,8 +847,12 @@ fn suite() -> Result {
                 }
             }
             println!("workloads: {} on {engine}: {verdict}, {ms:.0} ms", p.name);
+            let via = match (engine, p.wasmi_hands_over) {
+                ("wasmi", Some(why)) => format!(" (on /bin/aot: {why}s)"),
+                _ => String::new(),
+            };
             cells.push(if verdict == "same" {
-                format!("{:.2} s, same", ms / 1000.0)
+                format!("{:.2} s, same{via}", ms / 1000.0)
             } else {
                 verdict
             });
@@ -948,7 +952,10 @@ mod tests {
         let t = text();
         assert_eq!(t.len(), TEXT_BYTES);
         assert_eq!(t, text());
-        assert!(t.iter().all(|&b| b == b' ' || b == b'\n' || b.is_ascii_lowercase()));
+        assert!(
+            t.iter()
+                .all(|&b| b == b' ' || b == b'\n' || b.is_ascii_lowercase())
+        );
     }
 
     #[test]

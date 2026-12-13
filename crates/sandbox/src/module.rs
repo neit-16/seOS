@@ -1,8 +1,14 @@
-//! What a module may hold before the interpreter takes it: wasmi's strict limits
-//! for untrusted modules (`EnforcedLimits::strict`), but the number of functions follows the
-//! memory the module was given, instead of a fixed 10,000. wasmi cannot change one of its
+//! What a module may hold before the interpreter takes it. wasmi cannot change one of its
 //! limits alone, so they are all checked here, from the sections' headers, and wasmi runs
 //! without its own.
+//!
+//! ADR-67: the limits are the
+//! web's (the WebAssembly JS API's "implementation limitations", which every browser keeps),
+//! not wasmi's strict ones, which refused brotli (5,076 data segments, 1,000
+//! allowed), TinyGo's output (51 parameters, 32 allowed) and any module with two memories.
+//! The number of functions still follows the memory the module was given. What
+//! bounds the rest: a section's entries are never more than its bytes (below), a program's RAM
+//! is its share (ADR-39), and wasmi compiles a function only when it first runs.
 //!
 //! a list section whose entry count is more than
 //! its bytes is refused too. wasmparser reserves room for the count it reads before reading the
@@ -13,20 +19,20 @@ use alloc::format;
 use alloc::string::String;
 
 /// Functions per MiB of the module's memory, and the floor and ceiling (10,000 was wasmi's
-/// fixed limit before; 100,000 the plan's): 64,000 with the default 16 MiB, 100,000 from
-/// 25 MiB. The interpreter compiles a function when it first runs: one that never runs costs a
-/// few dozen bytes.
+/// fixed limit before; 1,000,000 the web's): 64,000 with the default 16 MiB, 1,000,000 from
+/// 250 MiB. The interpreter compiles a function when it first runs: one that never runs costs
+/// a few dozen bytes.
 const FUNCTIONS_PER_MIB: u32 = 4_000;
 const FUNCTIONS_MIN: u32 = 10_000;
-pub const FUNCTIONS_MAX: u32 = 100_000;
-/// wasmi's strict limits, kept.
-const MAX_GLOBALS: u64 = 1_000;
-const MAX_TABLES: u64 = 100;
-const MAX_MEMORIES: u64 = 1;
-const MAX_ELEMENT_SEGMENTS: u64 = 1_000;
-const MAX_DATA_SEGMENTS: u64 = 1_000;
-const MAX_PARAMS: u64 = 32;
-const MAX_RESULTS: u64 = 32;
+pub const FUNCTIONS_MAX: u32 = 1_000_000;
+/// The web's limits.
+const MAX_GLOBALS: u64 = 1_000_000;
+const MAX_TABLES: u64 = 100_000;
+const MAX_MEMORIES: u64 = 100;
+const MAX_ELEMENT_SEGMENTS: u64 = 10_000_000;
+const MAX_DATA_SEGMENTS: u64 = 100_000;
+const MAX_PARAMS: u64 = 1_000;
+const MAX_RESULTS: u64 = 1_000;
 /// Against floods of tiny functions (compile-time work): at least 40 bytes a function on
 /// average, once the code is 1,000 bytes or more.
 const MIN_AVG_FUNCTION_BYTES: u64 = 40;
@@ -302,7 +308,7 @@ mod tests {
     fn functions_follow_memory() {
         assert_eq!(max_functions(1), FUNCTIONS_MIN);
         assert_eq!(max_functions(16), 64_000);
-        assert_eq!(max_functions(25), FUNCTIONS_MAX);
+        assert_eq!(max_functions(250), FUNCTIONS_MAX);
         assert_eq!(max_functions(1024), FUNCTIONS_MAX);
         // 20,000 functions (and one import): too many for 4 MiB, fine for 6 MiB.
         let m = module(20_000, 48, false);
@@ -310,26 +316,43 @@ mod tests {
         assert!(e.contains("20001 functions"), "{e}");
         assert!(e.contains("memory_mib"), "{e}");
         assert_eq!(check(&m, max_functions(6)), Ok(()));
-        let e = check(&module(100_001, 48, false), FUNCTIONS_MAX).unwrap_err();
+        let e = check(&module(1_000_001, 8, false), FUNCTIONS_MAX).unwrap_err();
         assert!(!e.contains("memory_mib"), "{e}");
     }
 
     #[test]
-    fn strict_limits_kept() {
+    fn the_webs_limits() {
         // Tiny functions: 2,000 of 4 bytes is a flood.
         let e = check(&module(2_000, 4, false), FUNCTIONS_MAX).unwrap_err();
         assert!(e.contains("at least 40 bytes"), "{e}");
-        // A memory imported and one defined: two.
-        let e = check(&module(1, 48, true), FUNCTIONS_MAX).unwrap_err();
-        assert!(e.contains("2 memories"), "{e}");
-        // 33 parameters.
-        let mut m = b"\0asm\x01\0\0\0".to_vec();
-        let mut t = alloc::vec![1, 0x60, 33];
-        t.extend(core::iter::repeat_n(0x7fu8, 33));
-        t.push(0);
-        m.extend(section(1, &t));
-        let e = check(&m, FUNCTIONS_MAX).unwrap_err();
-        assert!(e.contains("33 parameters"), "{e}");
+        // A memory imported and one defined: two, fine (multi-memory).
+        assert_eq!(check(&module(1, 48, true), FUNCTIONS_MAX), Ok(()));
+        // 51 parameters (TinyGo's), fine; 1,001, not.
+        let params = |n: usize| {
+            let mut m = b"\0asm\x01\0\0\0".to_vec();
+            let mut t = alloc::vec![1, 0x60];
+            t.extend(leb_bytes(n as u64));
+            t.extend(core::iter::repeat_n(0x7fu8, n));
+            t.push(0);
+            m.extend(section(1, &t));
+            check(&m, FUNCTIONS_MAX)
+        };
+        assert_eq!(params(51), Ok(()));
+        let e = params(1_001).unwrap_err();
+        assert!(e.contains("1001 parameters"), "{e}");
+        // 5,076 data segments (brotli's), fine; 100,001, not.
+        let data = |n: u64| {
+            let mut m = b"\0asm\x01\0\0\0".to_vec();
+            let mut d = leb_bytes(n);
+            for _ in 0..n {
+                d.extend([1, 0]); // passive, no bytes
+            }
+            m.extend(section(11, &d));
+            check(&m, FUNCTIONS_MAX)
+        };
+        assert_eq!(data(5_076), Ok(()));
+        let e = data(100_001).unwrap_err();
+        assert!(e.contains("100001 data segments"), "{e}");
         // The fuzzer's find: 638,280 imports claimed in a few bytes.
         let mut m = b"\0asm\x01\0\0\0".to_vec();
         let mut imports = leb_bytes(638_280);

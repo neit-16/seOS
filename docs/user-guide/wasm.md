@@ -64,7 +64,8 @@ Nothing leads out of a directory given: `..` past the directory descriptor it st
 Limits:
 - **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`). Memory asked for this way is reserved at start, so the module can use all of it (ADR-56). A program, the engine and its module together, may take at most a quarter of the programs' RAM (about 49 MiB on QEMU's 256 MB machine, 230 MiB on a 1 GB one).
 - **CPU:** the fuel limit above (`--fuel`, `fuel_millions`).
-- **Size:** 4,000 functions per MiB of its memory, at least 10,000 and at most 100,000 (64,000 with the default 16 MiB); one memory; `wasmi`'s other strict limits. A larger module is refused, saying how many functions it has and that more memory allows more.
+- **Size:** 4,000 functions per MiB of its memory, at least 10,000 and at most 1,000,000 (64,000 with the default 16 MiB). The rest are the web's limits (ADR-67): 100,000 data segments, 1,000 parameters a function, 100 memories, ... A larger module is refused, saying what it is over (for functions, that more memory allows more).
+- **What `wasmi` cannot take** (a proposal it does not have, such as exceptions, or the limits) runs on `/bin/aot` instead when its compiled module (`app.aot`) is beside it and no engine was asked for; `run` says so on stderr.
 - **Proposals** (ADR-65): WebAssembly 3.0's on both engines, except as below; on `/bin/wasm` (`wasmi`), SIMD and relaxed SIMD, memory64, multi-memory, tail calls, extended constants, bulk memory, reference types, custom page sizes and wide arithmetic. `/bin/aot` (Wasmtime) also has GC, exceptions and typed function references. Neither has threads or stack switching: a module that needs a proposal its engine lacks is refused when it loads.
 
 ### The specification tests

@@ -83,6 +83,10 @@ pub(crate) fn clock_ns(w: &mut Wasi, id: u32) -> u64 {
     }
 }
 
+/// ADR-67: how `/bin/wasm`'s `run` begins an error when `wasmi` cannot take the
+/// module at all (a proposal it does not have, or the module limits).
+pub(crate) const CANNOT_TAKE: &str = "wasmi cannot take it: ";
+
 /// Steps below the other programs (priority 60) a module runs, so that one that loops cannot
 /// take the CPU from `sshd`, the shell or other programs.
 pub(crate) const NICE: u8 = 10;
@@ -180,6 +184,8 @@ pub(crate) fn main(
             return 1;
         }
     };
+    // An engine asked for by name is kept, even for a module it cannot take.
+    let explicit = asked.is_some() || grants.engine.is_some();
     let engine =
         asked
             .or(grants.engine)
@@ -249,6 +255,26 @@ pub(crate) fn main(
     };
     match run(path, state, mib) {
         Ok(code) => code,
+        // ADR-67: what `wasmi` cannot take runs on `/bin/aot` when it
+        // was compiled and signed for it (`app.aot` beside `app.wasm`), as if asked for.
+        Err(e)
+            if this == sandbox::Engine::Wasmi
+                && !explicit
+                && e.starts_with(CANNOT_TAKE)
+                && path
+                    .strip_suffix(".wasm")
+                    .is_some_and(|s| libos::fs::metadata(&alloc::format!("{s}.aot")).is_ok()) =>
+        {
+            eprintln!(
+                "run: {path}: {}; its compiled module runs on /bin/aot",
+                &e[CANNOT_TAKE.len()..]
+            );
+            let mut args = alloc::vec!["--engine", "aot"];
+            args.extend_from_slice(&argv[1..]);
+            let e = libos::Command::new("/bin/aot").args(&args).exec();
+            eprintln!("run: /bin/aot: {e:?}");
+            1
+        }
         Err(e) if e.contains("fuel") => {
             eprintln!(
                 "run: {path}: stopped: {} million instructions without input or output (its CPU limit: fuel_millions, --fuel)",
