@@ -20,6 +20,8 @@ extern crate alloc;
 
 mod files;
 mod netfilter;
+mod spec;
+mod spec_wasmi;
 mod wasi;
 
 use sandbox::module as limits;
@@ -59,6 +61,18 @@ fn main(args: libos::Args) -> i64 {
     }
     if argv.get(1) == Some(&"--netfilter") {
         return run_netfilter(&argv[2..]);
+    }
+    // a WebAssembly specification test file (`spec.rs`).
+    if let (Some(&"--spec"), Some(dir)) = (argv.get(1), argv.get(2)) {
+        libos::prefer_large_pages();
+        let _ = libos::nice(wasi::NICE);
+        return match spec_wasmi::Wasmi::new() {
+            Ok(mut e) => spec::run(dir, &mut e),
+            Err(e) => {
+                eprintln!("wasm --spec: {e}");
+                2
+            }
+        };
     }
     wasi::main(args, sandbox::Engine::Wasmi, run)
 }

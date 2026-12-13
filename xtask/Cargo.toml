@@ -15,3 +15,8 @@ update.workspace = true
 wasm-smith.workspace = true
 arbitrary.workspace = true
 sandbox.workspace = true
+# the WebAssembly specification tests (`spec.rs`), on the host only; the release
+# train of Wasmtime 51's wasm-encoder.
+wast = "=263.0.0"
+wasm-encoder = "=0.263.0"
+wasmparser = "=0.263.0"

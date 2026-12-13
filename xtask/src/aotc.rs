@@ -32,6 +32,11 @@ fn config() -> Result<wasmtime::Config> {
     Ok(c)
 }
 
+/// an engine with `/bin/aot`'s settings (what it accepts, `spec`).
+pub fn engine() -> Result<wasmtime::Engine> {
+    wasmtime::Engine::new(&config()?).map_err(|e| format!("{e:?}"))
+}
+
 /// `wasm` compiled for `/bin/aot` (Wasmtime's `.cwasm`), from the cache when it is there.
 pub fn compile(wasm: &[u8]) -> Result<Vec<u8>> {
     let hash: String = aotfile::wasm_sha256(wasm)

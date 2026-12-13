@@ -14,6 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::disk::{Disk, wait_disk};
+use libos::eprintln;
 
 pub const BLOCK: usize = ext2::BLOCK;
 /// Blocks read ahead on a sequential miss: 128 KiB, then doubled up to 512 KiB. a
@@ -386,11 +387,16 @@ impl Cache {
         } else {
             self.ahead = 0;
         }
+        // reading ahead never pushes modified metadata out (a small cache read 32
+        // blocks ahead with 8 of its 32 slots changed metadata).
+        count = count.min((self.slots() - self.meta_dirty()).max(1) as u64);
         self.last_miss = n + count - 1;
         let slots = self.victims(count as usize);
         if slots.iter().any(|&s| self.dirty[s] == Dirty::Meta) {
-            // Only modified metadata left to replace: a transaction in the middle of a request
-            // (the file system's counts may lag: `fs` commits between requests long before).
+            // Only modified metadata left: one request changed most of the cache (`fs` commits
+            // between requests at a quarter). The transaction holds a request half done, and the
+            // file system's counts lag (`e2fsck` fixes both).
+            eprintln!("fs: the cache is full of changed metadata: committed in a request");
             self.flush()?;
         } else if slots.iter().any(|&s| self.dirty[s] == Dirty::Data) {
             // File data may go home any time (ordered mode: before the metadata).

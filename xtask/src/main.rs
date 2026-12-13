@@ -45,6 +45,7 @@ use std::{env, fs, thread};
 
 mod aotc;
 mod fuzzeng;
+mod spec;
 mod wasi;
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -433,6 +434,7 @@ fn main() {
             None => Err("usage: cargo xtask wasi-vendor <wasi-testsuite clone, branch prod/testsuite-base>".into()),
         },
         Some("wasi-test") => wasi::quick(),
+        Some("spec") => spec::quick(),
         // ADR-42: a module compiled for /bin/aot and signed.
         Some("aot") => aotc::command(&args),
         // random modules on both engines, compared.
@@ -6976,6 +6978,10 @@ fn disk_image(path: &Path, efi: Option<&Path>) -> Result {
     }
     if !reproducible() {
         wasi::install(&tree)?;
+    }
+    // the WebAssembly specification tests (`cargo xtask spec` only).
+    if spec::wanted() {
+        spec::install(&tree)?;
     }
     install_accounts(&tree)?;
     if reproducible() {

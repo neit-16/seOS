@@ -27,6 +27,10 @@ mod p2_fs;
 mod p2_http;
 #[path = "../p2_net.rs"]
 mod p2_net;
+#[path = "../spec.rs"]
+mod spec;
+#[path = "../spec_aot.rs"]
+mod spec_aot;
 #[path = "../wasi.rs"]
 mod wasi;
 
@@ -77,6 +81,18 @@ fn main(args: libos::Args) -> i64 {
     let argv: alloc::vec::Vec<&str> = args.iter().collect();
     if argv.get(1) == Some(&"--netfilter") {
         return run_netfilter(&argv[2..]);
+    }
+    // a WebAssembly specification test file (`spec.rs`).
+    if let (Some(&"--spec"), Some(dir)) = (argv.get(1), argv.get(2)) {
+        libos::prefer_large_pages();
+        let _ = libos::nice(wasi::NICE);
+        return match spec_aot::Aot::new(dir) {
+            Ok(mut e) => spec::run(dir, &mut e),
+            Err(e) => {
+                eprintln!("aot --spec: {e}");
+                2
+            }
+        };
     }
     wasi::main(args, sandbox::Engine::Aot, run)
 }
