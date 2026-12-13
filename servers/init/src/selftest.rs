@@ -274,6 +274,11 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
     let mut enable = 1;
     let mut missed = None;
     for round in 0..3 {
+        // at most 5 s, then what the PL031 shows, rather than a boot that hangs
+        // (once in a few boots through the update chooser on VirtualBox). from before
+        // the match too: a match that never raised RIS re-armed every second for ever.
+        let deadline = crate::counter() + 5 * crate::counter_hz();
+        let late = |r: u32| (round, r, read(MIS), read(IMSC), read(DR), read(MR));
         write(IMSC, enable ^ 1);
         write(ICR, 1);
         // The match is missed if the second ticks between reading DR and writing MR: then arm
@@ -284,21 +289,22 @@ pub fn irq_and_preemption(dtb: &fdt::Fdt) {
             while read(RIS) == 0 && (read(DR).wrapping_sub(target) as i32) <= 0 {
                 core::hint::spin_loop();
             }
-            if read(RIS) != 0 {
+            if read(RIS) != 0 || crate::counter() > deadline {
                 break;
             }
+        }
+        if read(RIS) == 0 {
+            missed = Some(late(0));
+            break;
         }
         write(IMSC, enable);
         if read(MIS) == 0 {
             enable ^= 1;
             write(IMSC, enable);
         }
-        // at most 5 s, then what the PL031 shows, rather than a boot that hangs
-        // (once in a few boots through the update chooser on VirtualBox).
-        let deadline = crate::counter() + 5 * crate::counter_hz();
         while ntfn.poll().1 == 0 {
             if crate::counter() > deadline {
-                missed = Some((round, read(RIS), read(MIS), read(IMSC), read(DR), read(MR)));
+                missed = Some(late(read(RIS)));
                 break;
             }
             core::hint::spin_loop();

@@ -12,6 +12,14 @@
 - **Every program that loads gives the same bytes.** `/bin/aot` runs all ten. `wasmi` refuses four when they load, saying why: exceptions (Lua, C++), and its module limits (brotli's data segments, TinyGo's parameters).
 - **CPython 3.15** (the official WASI build) runs on both engines, with `--memory 96` on a 1 GB machine.
 - **Tools** for the build machine, pinned: wasi-sdk 34 (C++ exceptions, `setjmp`/`longjmp`) and Wasmtime 51's command line.
+- **Every program runs**:
+  - the module limits are the web's, not `wasmi`'s strict ones, so brotli, TinyGo and multi-memory modules run on `wasmi`;
+  - what `wasmi` cannot take (exceptions) runs on `/bin/aot` when its signed `.aot` is beside it, and `run` says so.
+- **Updates, after an open-source review:**
+  - `update apply` refuses an older release unless `--downgrade`, and refuses another machine's bundle (the machine is in the signed header; bundles are now `seOSupd2`);
+  - a release build stops without its update key (`SEOS_UPDATE_KEY`).
+- **Also:** CI that can run (fmt, clippy, host tests on `macos-14`); README and known limits brought up to date; `xtask` split into modules by job; dependencies optimized in test builds.
+- **Fixed:** `init`'s RTC self-test could hang a VirtualBox boot (its alarm wait had no limit).
 
 ## WebAssembly's specification tests on both engines
 
