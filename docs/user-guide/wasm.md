@@ -65,7 +65,11 @@ Limits:
 - **Memory:** 16 MiB by default, up to 1,024 MiB (`--memory`, `memory_mib`). Memory asked for this way is reserved at start, so the module can use all of it (ADR-56). A program, the engine and its module together, may take at most a quarter of the programs' RAM (about 49 MiB on QEMU's 256 MB machine, 230 MiB on a 1 GB one).
 - **CPU:** the fuel limit above (`--fuel`, `fuel_millions`).
 - **Size:** 4,000 functions per MiB of its memory, at least 10,000 and at most 100,000 (64,000 with the default 16 MiB); one memory; `wasmi`'s other strict limits. A larger module is refused, saying how many functions it has and that more memory allows more.
-- **SIMD** (`simd128`, relaxed SIMD) and the other standardized proposals `wasmi` has are on.
+- **Proposals** (ADR-65): WebAssembly 3.0's on both engines, except as below; on `/bin/wasm` (`wasmi`), SIMD and relaxed SIMD, memory64, multi-memory, tail calls, extended constants, bulk memory, reference types, custom page sizes and wide arithmetic. `/bin/aot` (Wasmtime) also has GC, exceptions and typed function references. Neither has threads or stack switching: a module that needs a proposal its engine lacks is refused when it loads.
+
+### The specification tests
+
+`cargo xtask spec` runs WebAssembly's own specification tests (WebAssembly/testsuite, about 65,000 checks in 287 files) on seOS, on both engines, and prints a table by proposal (ADR-65). Every check either passes or is refused when its module loads because the engine lacks the proposal, except 10 explained exceptions.
 
 ### The official test suite
 

@@ -144,6 +144,10 @@ fn config() -> Config {
         .memory_guard_size(0)
         .memory_init_cow(false)
         .consume_fuel(true)
+        .wasm_gc(true)
+        .wasm_function_references(true)
+        .wasm_exceptions(true)
+        .wasm_custom_page_sizes(true)
         .with_custom_code_memory(Some(Arc::new(Sealed)));
     c
 }

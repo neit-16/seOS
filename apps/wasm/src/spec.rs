@@ -15,15 +15,17 @@
 //! | `reg LINE I NAME` | instance I's exports are imports from NAME |
 //! | `do LINE ACTION` | the action succeeds |
 //! | `ret LINE ACTION = R...` | it returns R... |
-//! | `trap`, `exh`, `exc` `LINE ACTION` | it traps; runs out of stack; throws (no engine here has exceptions: a failure if reached) |
+//! | `trap`, `exh`, `exc` `LINE ACTION` | it traps; runs out of stack; throws |
 //! | `trapinst LINE M`, `unlink LINE M` | instantiating module M traps; does not link |
 //! | `invalid LINE M HOST` | module M is refused (HOST: whether Wasmtime's compiler did) |
 //! | `skipped N` | directives the host converted for no engine here |
 //!
 //! ACTION: `c I NAME ARG...` (a call) or `g I NAME` (a global). NAME: `x` and hex bytes. Values:
 //! `i32:HEX`, `i64:HEX`, `f32:BITS`, `f64:BITS`, `v128:HEX`, `nullfunc`, `nullextern`,
-//! `extern:N`; results also `f32:nanc` (canonical NaN), `f32:nana` (arithmetic NaN),
-//! `v128f32:L,L,L,L`, `v128f64:L,L`, `null`, `func`, `extern`, and `A/B` (either).
+//! `nullany`, `nullexn`, `extern:N`, `host:N` (an `anyref` made from an `externref`); results
+//! also `f32:nanc` (canonical NaN), `f32:nana` (arithmetic NaN), `v128f32:L,L,L,L`,
+//! `v128f64:L,L`, `null`, `func`, `extern`, `any`, `eq`, `struct`, `array`, `i31`, and `A/B`
+//! (either).
 //!
 //! The output: a line for each failure (`@@fail`) and for the first refusals (`@@refused`),
 //! then `@@spec NAME pass=P fail=F refused=R notrun=N skipped=S`:
@@ -40,7 +42,9 @@ use alloc::vec::Vec;
 
 use libos::println;
 
-/// A value, engine-neutral.
+/// A value, engine-neutral. GC's values and exceptions come from `/bin/aot` only (this file is
+/// in both programs).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Val {
     I32(u32),
@@ -50,16 +54,30 @@ pub(crate) enum Val {
     V128(u128),
     NullFunc,
     NullExtern,
+    /// A null of `any` or a type below it (GC).
+    NullAny,
+    NullExn,
     Func,
     Extern(u32),
-    /// A value of a type no check here knows (GC references).
+    /// A non-null `externref` that holds no number (`extern.convert_any` of an `i31`, ...).
+    ExternOther,
+    /// `anyref`s (GC): made from `extern:N`, an `i31`, a struct, an array, or other.
+    Host(u32),
+    I31,
+    Struct,
+    Array,
+    Any,
+    /// A value of a type no check here knows (an exception reference).
     Other,
 }
 
 /// How an action or an instantiation went wrong.
+#[allow(dead_code)]
 pub(crate) enum Fail {
     Trap(String),
     Exhausted,
+    /// An exception no handler caught.
+    Exception,
     /// Instantiation: not a trap (an import missing or of the wrong type).
     Link(String),
     /// The engine has no type for a value the test passes.
@@ -127,7 +145,10 @@ fn arg(t: &str) -> Result<Val, String> {
         "v128" => Val::V128(num(v)?),
         "nullfunc" => Val::NullFunc,
         "nullextern" => Val::NullExtern,
+        "nullany" => Val::NullAny,
+        "nullexn" => Val::NullExn,
         "extern" => Val::Extern(num(v)? as u32),
+        "host" => Val::Host(num(v)? as u32),
         _ => return Err(format!("an argument of no type here ({t})")),
     })
 }
@@ -170,9 +191,14 @@ fn matches(t: &str, got: Val) -> bool {
             .split(',')
             .enumerate()
             .all(|(i, l)| f64_matches(l, (x >> (64 * i)) as u64)),
-        ("null", Val::NullFunc | Val::NullExtern) => true,
+        ("null", Val::NullFunc | Val::NullExtern | Val::NullAny | Val::NullExn) => true,
         ("func", Val::Func) => true,
         ("extern", Val::Extern(n)) => v.is_empty() || u32::from_str_radix(v, 16) == Ok(n),
+        ("extern", Val::ExternOther) => v.is_empty(),
+        ("host", Val::Host(n)) => u32::from_str_radix(v, 16) == Ok(n),
+        ("any", Val::Any | Val::Host(_) | Val::I31 | Val::Struct | Val::Array) => true,
+        ("eq", Val::I31 | Val::Struct | Val::Array) => true,
+        ("i31", Val::I31) | ("struct", Val::Struct) | ("array", Val::Array) => true,
         _ => false,
     }
 }
@@ -190,6 +216,14 @@ fn show(v: &[Val]) -> String {
             Val::NullExtern => "nullextern".into(),
             Val::Func => "func".into(),
             Val::Extern(n) => format!("extern:{n:x}"),
+            Val::Host(n) => format!("host:{n:x}"),
+            Val::NullAny => "nullany".into(),
+            Val::NullExn => "nullexn".into(),
+            Val::ExternOther => "extern".into(),
+            Val::I31 => "i31".into(),
+            Val::Struct => "struct".into(),
+            Val::Array => "array".into(),
+            Val::Any => "any".into(),
             Val::Other => "other".into(),
         };
         s.push(' ');
@@ -361,6 +395,7 @@ pub(crate) fn run<E: Engine>(dir: &str, e: &mut E) -> i64 {
                     }
                     ("trap", Err(Fail::Trap(_))) => t.pass += 1,
                     ("exh", Err(Fail::Exhausted)) => t.pass += 1,
+                    ("exc", Err(Fail::Exception)) => t.pass += 1,
                     (_, Ok(v)) => t.fail(
                         file,
                         l,
@@ -383,6 +418,7 @@ fn why(f: &Fail) -> String {
     match f {
         Fail::Trap(m) => format!("trap: {m}"),
         Fail::Exhausted => "stack exhausted".into(),
+        Fail::Exception => "an exception no handler caught".into(),
         Fail::Link(m) => format!("link: {m}"),
         Fail::NoType(m) | Fail::Other(m) => m.clone(),
     }

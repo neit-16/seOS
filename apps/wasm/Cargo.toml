@@ -11,7 +11,7 @@ sandbox.workspace = true
 abi.workspace = true
 # ADR-42: /bin/aot (src/bin/aot.rs) runs signed modules compiled ahead of time.
 # ADR-43: WASI Preview 2 components.
-wasmtime = { workspace = true, features = ["runtime", "component-model"] }
+wasmtime = { workspace = true, features = ["runtime", "component-model", "gc", "gc-drc"] }
 aotfile.workspace = true
 # `https://` for components' outgoing wasi:http requests (/bin/aot only).
 tls.workspace = true

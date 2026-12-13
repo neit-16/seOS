@@ -33,7 +33,7 @@ sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # the WebAssembly interpreter of /bin/wasm (ADR-36).
 # `validate`: modules are untrusted input; `libm`: floats without std. ADR-40:
 # `simd`; `unstable`: handlers dispatched by `become` (guaranteed tail calls; nightly).
-wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd", "unstable"] }
+wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd", "unstable", "memory64"] }
 wasmi_core = { version = "2.0.2", default-features = false }
 ed25519-dalek = { version = "3.0", default-features = false }
 # ADR-42: the second WebAssembly engine. `/bin/aot` takes `runtime` (no std, modules
@@ -43,6 +43,11 @@ wasmtime = { version = "=51.0.0", default-features = false }
 # release train as Wasmtime 51's wasm-encoder.
 wasm-smith = { version = "=0.263.0", default-features = false, features = ["wasmparser"] }
 arbitrary = { version = "1.4", default-features = false }
+# ADR-65: `xtask spec` converts the specification tests (host only), the same
+# release train.
+wast = "=263.0.0"
+wasm-encoder = "=0.263.0"
+wasmparser = "=0.263.0"
 getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
 webpki-roots = { version = "1.0.12", default-features = false }
 # Our own crates (not counted as dependencies).

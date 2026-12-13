@@ -8,7 +8,7 @@ publish = false
 argon2.workspace = true
 sha2.workspace = true
 # ADR-42: `cargo xtask aot` compiles and signs modules for /bin/aot.
-wasmtime = { workspace = true, features = ["cranelift", "std", "component-model"] }
+wasmtime = { workspace = true, features = ["cranelift", "std", "component-model", "gc", "gc-drc"] }
 ed25519-dalek.workspace = true
 aotfile.workspace = true
 update.workspace = true
@@ -17,6 +17,6 @@ arbitrary.workspace = true
 sandbox.workspace = true
 # the WebAssembly specification tests (`spec.rs`), on the host only; the release
 # train of Wasmtime 51's wasm-encoder.
-wast = "=263.0.0"
-wasm-encoder = "=0.263.0"
-wasmparser = "=0.263.0"
+wast.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true

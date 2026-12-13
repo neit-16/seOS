@@ -234,6 +234,9 @@ fn engine() -> Engine {
     let mut config = Config::default();
     // the CPU limit (`refuel`).
     config.consume_fuel(true);
+    config
+        .wasm_custom_page_sizes(true)
+        .wasm_wide_arithmetic(true);
     Engine::new(&config)
 }
 

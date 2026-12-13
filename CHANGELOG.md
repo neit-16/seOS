@@ -1,5 +1,16 @@
 # Changelog
 
+## WebAssembly's specification tests on both engines
+
+- **`cargo xtask spec`** (ADR-65): WebAssembly/testsuite (WebAssembly 3.0 and the proposals outside it, 287 files) on seOS, on `wasmi` and on Wasmtime, with a table by proposal.
+  - About 65,000 checks per engine, in 3 minutes. No failure outside 10 explained exceptions.
+  - A module needing a proposal the engine lacks is refused when it loads, never run wrong. An engine refusing a module whose proposals it claims fails the test.
+- **More proposals:**
+  - `wasmi` (`/bin/wasm`): memory64, custom page sizes, wide arithmetic;
+  - Wasmtime (`/bin/aot`): GC, exceptions, typed function references, non-null `externref`, custom page sizes.
+  - The cost: `/bin/aot` +79 KB, `/bin/wasm` +2 KB, no new crate on seOS.
+- **`fs`:** reading ahead no longer pushes modified metadata out of the cache. A small cache (`cache_kib=128`) wrote a transaction in the middle of a request on any sequential read. A transaction the cache still has to force is logged.
+
 ## applying updates, going back on its own
 
 - **Remote updates, end to end** (ADR-64):

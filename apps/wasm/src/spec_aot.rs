@@ -10,8 +10,9 @@ use core::ptr::NonNull;
 
 use wasmtime::component::Component;
 use wasmtime::{
-    Engine, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module, Mutability, Ref,
-    RefType, Store, StoreLimits, StoreLimitsBuilder, Table, TableType, Trap, V128, ValType,
+    AnyRef, Engine, ExternRef, Global, GlobalType, Instance, Linker, Memory, MemoryType, Module,
+    Mutability, Ref, RefType, Rooted, Store, StoreLimits, StoreLimitsBuilder, Table, TableType,
+    ThrownException, Trap, V128, ValType,
 };
 
 use crate::spec::{self, Fail, Val};
@@ -144,7 +145,12 @@ impl Aot {
     }
 }
 
-fn to_wasmtime(v: Val) -> Result<wasmtime::Val, Fail> {
+/// A number as an `externref`.
+fn extern_ref(store: &mut Store<StoreLimits>, n: u32) -> Result<Rooted<ExternRef>, Fail> {
+    ExternRef::new(store, n).map_err(|e| Fail::Other(format!("{e}")))
+}
+
+fn to_wasmtime(store: &mut Store<StoreLimits>, v: Val) -> Result<wasmtime::Val, Fail> {
     Ok(match v {
         Val::I32(x) => wasmtime::Val::I32(x as i32),
         Val::I64(x) => wasmtime::Val::I64(x as i64),
@@ -153,17 +159,28 @@ fn to_wasmtime(v: Val) -> Result<wasmtime::Val, Fail> {
         Val::V128(x) => wasmtime::Val::V128(V128::from(x)),
         Val::NullFunc => wasmtime::Val::FuncRef(None),
         Val::NullExtern => wasmtime::Val::ExternRef(None),
-        // Built without Wasmtime's GC (ADR-42): only a null `externref` exists.
-        Val::Extern(_) => {
-            return Err(Fail::NoType(String::from(
-                "an externref value (this Wasmtime has no GC)",
-            )));
+        Val::NullAny => wasmtime::Val::AnyRef(None),
+        Val::NullExn => wasmtime::Val::ExnRef(None),
+        Val::Extern(n) => wasmtime::Val::ExternRef(Some(extern_ref(store, n)?)),
+        Val::Host(n) => {
+            let r = extern_ref(store, n)?;
+            let any =
+                AnyRef::convert_extern(&mut *store, r).map_err(|e| Fail::Other(format!("{e}")))?;
+            wasmtime::Val::AnyRef(Some(any))
         }
-        Val::Func | Val::Other => return Err(Fail::NoType(format!("{v:?}"))),
+        _ => return Err(Fail::NoType(format!("{v:?}"))),
     })
 }
 
-fn from_wasmtime(v: &wasmtime::Val) -> Val {
+/// The number an `externref` holds, if it holds one.
+fn number(store: &mut Store<StoreLimits>, r: &Rooted<ExternRef>) -> Option<u32> {
+    r.data(&*store)
+        .ok()
+        .flatten()
+        .and_then(|d| d.downcast_ref::<u32>().copied())
+}
+
+fn from_wasmtime(store: &mut Store<StoreLimits>, v: &wasmtime::Val) -> Val {
     match v {
         wasmtime::Val::I32(x) => Val::I32(*x as u32),
         wasmtime::Val::I64(x) => Val::I64(*x as u64),
@@ -173,11 +190,33 @@ fn from_wasmtime(v: &wasmtime::Val) -> Val {
         wasmtime::Val::FuncRef(None) => Val::NullFunc,
         wasmtime::Val::FuncRef(Some(_)) => Val::Func,
         wasmtime::Val::ExternRef(None) => Val::NullExtern,
+        wasmtime::Val::ExternRef(Some(r)) => number(store, r).map_or(Val::ExternOther, Val::Extern),
+        wasmtime::Val::AnyRef(None) => Val::NullAny,
+        wasmtime::Val::AnyRef(Some(r)) => {
+            let is = |f: fn(&AnyRef, &Store<StoreLimits>) -> wasmtime::Result<bool>,
+                      s: &Store<StoreLimits>| { f(r, s).unwrap_or(false) };
+            if is(|r, s| r.is_i31(s), store) {
+                Val::I31
+            } else if is(|r, s| r.is_struct(s), store) {
+                Val::Struct
+            } else if is(|r, s| r.is_array(s), store) {
+                Val::Array
+            } else {
+                match ExternRef::convert_any(&mut *store, *r) {
+                    Ok(e) => number(store, &e).map_or(Val::Any, Val::Host),
+                    Err(_) => Val::Any,
+                }
+            }
+        }
+        wasmtime::Val::ExnRef(None) => Val::NullExn,
         _ => Val::Other,
     }
 }
 
 fn fail(e: wasmtime::Error) -> Fail {
+    if e.is::<ThrownException>() {
+        return Fail::Exception;
+    }
     match e.downcast_ref::<Trap>() {
         Some(Trap::StackOverflow) => Fail::Exhausted,
         Some(t) => Fail::Trap(t.to_string()),
@@ -186,8 +225,8 @@ fn fail(e: wasmtime::Error) -> Fail {
 }
 
 impl spec::Engine for Aot {
-    /// `config()`'s: Wasmtime 51's defaults built without `gc` and `threads` (no GC, exceptions,
-    /// threads or stack switching; function references need GC here too).
+    /// `config()`'s: Wasmtime 51's defaults built with `gc` (GC, exceptions, function
+    /// references, custom page sizes) and without `threads` (no threads or stack switching).
     const SUPPORTS: &'static [&'static str] = &[
         "mutable-global",
         "saturating-float-to-int",
@@ -203,6 +242,12 @@ impl spec::Engine for Aot {
         "extended-const",
         "multi-memory",
         "memory64",
+        "gc-types",
+        "gc",
+        "function-references",
+        "exceptions",
+        "custom-page-sizes",
+        "wide-arithmetic",
     ];
     const ON_HOST: bool = true;
 
@@ -244,7 +289,7 @@ impl spec::Engine for Aot {
             .ok_or_else(|| Fail::Other(format!("no function {name}")))?;
         let args = args
             .iter()
-            .map(|&a| to_wasmtime(a))
+            .map(|&a| to_wasmtime(&mut self.store, a))
             .collect::<Result<Vec<_>, _>>()?;
         let n = f.ty(&self.store).results().len();
         let mut out = alloc::vec![wasmtime::Val::I32(0); n];
@@ -254,7 +299,10 @@ impl spec::Engine for Aot {
             ended = Some(f.call(&mut *store, &args, &mut out))
         });
         ended.unwrap().map_err(fail)?;
-        Ok(out.iter().map(from_wasmtime).collect())
+        Ok(out
+            .iter()
+            .map(|v| from_wasmtime(&mut self.store, v))
+            .collect())
     }
 
     fn get(&mut self, i: usize, name: &str) -> Result<Val, Fail> {
@@ -262,6 +310,7 @@ impl spec::Engine for Aot {
         let g = instance
             .get_global(&mut self.store, name)
             .ok_or_else(|| Fail::Other(format!("no global {name}")))?;
-        Ok(from_wasmtime(&g.get(&mut self.store)))
+        let v = g.get(&mut self.store);
+        Ok(from_wasmtime(&mut self.store, &v))
     }
 }

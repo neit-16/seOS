@@ -71,6 +71,13 @@ impl Wasmi {
         )
         .map_err(|e| e.to_string())?;
         linker.define("spectest", "table", table).map_err(e)?;
+        let table64 = Table::new(
+            &mut store,
+            TableType::new64(RefType::Func, 10, Some(20)),
+            Ref::Func(Nullable::Null),
+        )
+        .map_err(|e| e.to_string())?;
+        linker.define("spectest", "table64", table64).map_err(e)?;
         let memory =
             Memory::new(&mut store, MemoryType::new(1, Some(2))).map_err(|e| e.to_string())?;
         linker.define("spectest", "memory", memory).map_err(e)?;
@@ -95,7 +102,7 @@ impl Wasmi {
             Val::Extern(n) => {
                 wasmi::Val::ExternRef(Nullable::Val(ExternRef::new(&mut self.store, n)))
             }
-            Val::Func | Val::Other => return Err(Fail::NoType(format!("{v:?}"))),
+            _ => return Err(Fail::NoType(format!("{v:?}"))),
         })
     }
 
@@ -155,8 +162,8 @@ fn instantiation(e: wasmi::Error) -> Fail {
 }
 
 impl spec::Engine for Wasmi {
-    /// `engine()`'s: wasmi's defaults with the `simd` feature (no memory64, custom page sizes or
-    /// wide arithmetic).
+    /// `engine()`'s: wasmi's defaults, with its `simd` and `memory64` features, custom page
+    /// sizes and wide arithmetic.
     const SUPPORTS: &'static [&'static str] = &[
         "mutable-global",
         "saturating-float-to-int",
@@ -170,6 +177,9 @@ impl spec::Engine for Wasmi {
         "tail-call",
         "extended-const",
         "multi-memory",
+        "memory64",
+        "custom-page-sizes",
+        "wide-arithmetic",
     ];
     const ON_HOST: bool = false;
 

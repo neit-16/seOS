@@ -27,7 +27,11 @@ fn config() -> Result<wasmtime::Config> {
         .memory_reservation_for_growth(0)
         .memory_init_cow(false)
         // The CPU limit (fuel), as `/bin/wasm` always has one.
-        .consume_fuel(true);
+        .consume_fuel(true)
+        .wasm_gc(true)
+        .wasm_function_references(true)
+        .wasm_exceptions(true)
+        .wasm_custom_page_sizes(true);
 
     Ok(c)
 }
@@ -45,7 +49,8 @@ pub fn compile(wasm: &[u8]) -> Result<Vec<u8>> {
         .collect();
     let cache = root().join("target/aot-cache");
     // `-2`: compiled with the component model on (Wasmtime refuses older files).
-    let cached = cache.join(format!("{hash}-2.cwasm"));
+    // `-3`: GC, function references and exceptions on.
+    let cached = cache.join(format!("{hash}-3.cwasm"));
     if let Ok(m) = fs::read(&cached) {
         return Ok(m);
     }

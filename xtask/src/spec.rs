@@ -273,11 +273,17 @@ fn arg(a: &WastArg) -> Option<String> {
         WastArgCore::F32(f) => format!("f32:{:x}", f.bits),
         WastArgCore::F64(f) => format!("f64:{:x}", f.bits),
         WastArgCore::V128(c) => format!("v128:{:x}", u128::from_le_bytes(c.to_le_bytes())),
-        WastArgCore::RefNull(HeapType::Abstract { ty, .. }) => match ty {
-            AbstractHeapType::Func => "nullfunc".into(),
-            AbstractHeapType::Extern => "nullextern".into(),
-            _ => "nullother".into(),
-        },
+        WastArgCore::RefNull(HeapType::Abstract { ty, .. }) => {
+            use AbstractHeapType as A;
+            match ty {
+                A::Func | A::NoFunc => "nullfunc",
+                A::Extern | A::NoExtern => "nullextern",
+                A::Any | A::Eq | A::I31 | A::Struct | A::Array | A::None => "nullany",
+                A::Exn | A::NoExn => "nullexn",
+                _ => "nullother",
+            }
+            .into()
+        }
         WastArgCore::RefNull(_) => "nullother".into(),
         WastArgCore::RefExtern(n) => format!("extern:{n:x}"),
         WastArgCore::RefHost(n) => format!("host:{n:x}"),
@@ -711,6 +717,8 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     // this test grows a memory to 50 MiB beside what `/bin/aot` holds. A failed `memory.grow`
     // (-1) is allowed by the specification; the next line then sees the old size.
     ("aot", "memory64-memory_grow64:45", SHARE),
+    ("wasmi", "memory64-memory_grow64:45", SHARE),
+    ("wasmi", "memory64-memory_grow64:46", SHARE),
     ("aot", "memory64-memory_grow64:46", SHARE),
 ];
 const STALE: &str = "older than WebAssembly 3.0: valid now";
