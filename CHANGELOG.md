@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0: the first public release
+
+- **Docs:**
+  - the README, the install guide, the WebAssembly and network guides rewritten short and plain;
+  - a threat model (`docs/security/threat-model.md`);
+  - seL4 trademark notes;
+  - the README says seOS was built with Claude Code.
+- **CI** runs on `macos-15` (GitHub no longer runs `macos-14`), and can be started by hand.
+- Issue template, and a private link for security reports.
+- Update bundles are signed with the release key (`RELEASE_NOTES.md`).
+
 ## real WebAssembly software, compared byte for byte
 
 - **`cargo xtask workloads`** (ADR-66): ten programs built from their released sources run on seOS, on both engines:
@@ -19,7 +30,7 @@
 - **Updates, after an open-source review:**
   - `update apply` refuses an older release unless `--downgrade`, and refuses another machine's bundle (the machine is in the signed header; bundles are now `seOSupd2`);
   - a release build stops without its update key (`SEOS_UPDATE_KEY`).
-- **Also:** CI that can run (fmt, clippy, host tests on `macos-14`); README and known limits brought up to date; `xtask` split into modules by job; dependencies optimized in test builds.
+- **Also:** CI that can run (fmt, clippy, host tests on macOS); README and known limits brought up to date; `xtask` split into modules by job; dependencies optimized in test builds.
 - **Fixed:** `init`'s RTC self-test could hang a VirtualBox boot (its alarm wait had no limit).
 
 ## WebAssembly's specification tests on both engines

@@ -22,7 +22,7 @@ fn sd() -> bool {
 }
 /// `release`: the disk is the same on every build from the same sources.
 static REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
-const VERSION: &str = "0.6.0";
+const VERSION: &str = "0.7.0";
 /// Every file time in a release disk: 2026-11-17 00:00 UTC.
 const RELEASE_EPOCH: u64 = 1_794_873_600;
 
