@@ -902,8 +902,9 @@ fn netcrash() -> i64 {
 }
 
 /// it stress, `scale` = 1 for its measurements (100 for a quick warm-up run):
-/// 10,000 programs started and ended, 100 files open at once, the disk filled and emptied,
-/// 1,000 TCP connections one after another to the test host (`xtask` serves port 18081).
+/// 10,000 programs started and ended, a program's share of files open at once, the disk filled
+/// and emptied, 1,000 TCP connections one after another to the test host (`xtask` serves port
+/// 18081).
 /// `xtask stress` compares `free` before and after.
 fn stress(scale: u32) -> i64 {
     use core::net::{Ipv4Addr, SocketAddrV4};
@@ -923,16 +924,33 @@ fn stress(scale: u32) -> i64 {
             (libos::now() - start).as_millis()
         );
 
+        // Files open at once, up to a program's share of `fs`'s handles (a quarter of 256,
+        // ADR-39): the share must hold at least 60, and the one past it must be refused.
         let _ = fs::create_dir("/tmp/stress");
         let mut open = alloc::vec::Vec::new();
-        for i in 0..100 {
-            open.push(fs::File::create(&alloc::format!("/tmp/stress/f{i}"))?);
+        loop {
+            match fs::File::create(&alloc::format!("/tmp/stress/f{}", open.len())) {
+                Ok(f) => open.push(f),
+                Err(libos::Error::NoSpace) => break,
+                Err(e) => return Err(e),
+            }
+            if open.len() > 64 {
+                eprintln!("stress: {} files open: past a program's share", open.len());
+                return Err(libos::Error::BadRequest);
+            }
+        }
+        let files = open.len();
+        if files < 60 {
+            eprintln!("stress: only {files} files open at once");
+            return Err(libos::Error::NoSpace);
         }
         for (i, f) in open.iter_mut().enumerate() {
             f.write_all(alloc::format!("file {i}\n").as_bytes())?;
         }
         drop(open);
-        for i in 0..100 {
+        // The file refused past the share may have been made before its handle was refused.
+        let _ = fs::remove_file(&alloc::format!("/tmp/stress/f{files}"));
+        for i in 0..files {
             let want = alloc::format!("file {i}\n");
             if fs::read(&alloc::format!("/tmp/stress/f{i}"))? != want.as_bytes() {
                 eprintln!("stress: /tmp/stress/f{i} lost its data");
@@ -941,7 +959,7 @@ fn stress(scale: u32) -> i64 {
             fs::remove_file(&alloc::format!("/tmp/stress/f{i}"))?;
         }
         fs::remove_dir("/tmp/stress")?;
-        println!("stress: 100 files open at once");
+        println!("stress: {files} files open at once (a program's share)");
 
         // The disk, filled with 1 MiB writes until it says NoSpace, then emptied.
         let chunk = alloc::vec![0x5au8; 1 << 20];
