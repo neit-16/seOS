@@ -5,21 +5,51 @@ seOS is a small, fortified operating system for ARM64 edge devices. It runs on t
 - by the WebAssembly sandbox: it sees only its own memory and what it is given (directories, network ports, memory, CPU);
 - by its own seL4 process, isolated by capabilities and the MMU.
 
-What it does today:
+## Try it
 
-- boots to a shell in about 10 ms of the VM's time;
-- runs headless in about 13 MB of RAM (`cargo xtask budget` measures it), managed over SSH (with SFTP);
-- has TCP/IP (IPv4, IPv6), TLS, DNS and a firewall;
-- runs WebAssembly modules on two engines (`wasmi`, an interpreter, and Wasmtime with modules compiled ahead of time and signed), with per-module permissions, also as daemons:
+On a Mac with Apple silicon and VirtualBox 7.2 or later:
+1. download `os-0.7.0.ova` from the release;
+2. import it (**File → Import Appliance…**) and start it;
+3. log in as `alice` with the password `alice`, then choose a new password.
+
+Step by step, with troubleshooting: [`docs/user-guide/install.md`](docs/user-guide/install.md). To build seOS yourself: [First-time setup](#first-time-setup).
+
+**What it runs on:**
+- VirtualBox on Apple silicon (the OVA), and QEMU `virt` for development.
+- No image for Windows, Linux on x86 or Intel Macs, and no real board yet: seOS is for virtual machines for now.
+- One CPU: seOS does not use several cores.
+
+## What it does today
+
+- **Starts fast:** about 12 ms from the kernel's start to the shell's prompt (`cargo xtask bench`, QEMU). On VirtualBox, its firmware included, the login screen appears a few seconds after **Start**.
+- **Uses little memory:** about 13 MB of RAM headless and 25 MB with the desktop (`cargo xtask budget`). The VM still has 1 GB, the least VirtualBox allows for ARM; the rest is free for programs.
+- **Is managed over SSH** (with `scp` and SFTP).
+- **Has a network stack:** TCP/IP (IPv4, IPv6), TLS, DNS and a firewall.
+- **Runs WebAssembly modules on two engines**, with per-module permissions, also as daemons:
+  - `wasmi`, an interpreter, runs a module as soon as it is copied in;
+  - Wasmtime (`/bin/aot`) runs modules compiled ahead of time on a build machine and signed, 1.4 to 9 times faster than `wasmi`.
+- **Release images trust no signing key.** On them `/bin/aot` runs nothing until you add your key to `/etc/aot-keys` ([`docs/user-guide/wasm.md`](docs/user-guide/wasm.md)). Until then three kinds of programs do not run:
+  - compiled modules;
+  - WASI 0.2 components;
+  - modules that need exceptions (Lua, C++).
+- **What the engines are checked against:**
   - all of WASI Preview 1, checked by the official `wasi-testsuite`, plus sockets;
   - WASI 0.2 components;
   - WebAssembly's own specification tests (`cargo xtask spec`);
-  - real software as released: SQLite, QuickJS, ripgrep, CPython, Lua, zstd, xz, brotli, C++ with exceptions, TinyGo (`cargo xtask workloads`);
-- has a desktop, kept as an option (frozen).
+  - real software as released, each output compared with Wasmtime's: SQLite, QuickJS, ripgrep, CPython, Lua, zstd, xz, brotli, C++ with exceptions, TinyGo (`cargo xtask workloads`).
+- **Has a desktop** with a terminal, a file manager, an editor and the system's information. It gets no new features since the work goes into the headless, edge side.
 
-It runs on QEMU and on VirtualBox (Apple silicon). Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/`](docs/user-guide/).
+Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/`](docs/user-guide/).
 
-**Status: alpha.** seOS is under active development and its interfaces change between releases. It is meant for virtual machines (QEMU, VirtualBox), not yet for machines that matter. The image comes with demo accounts (`root`, `alice`, `bob`) whose passwords are their names; each must choose a new password at its first login (`docs/user-guide/accounts.md`). To report a security problem, see [SECURITY.md](SECURITY.md); [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to the project's spaces.
+**Status: alpha.** seOS is under active development and its interfaces change between releases. It is meant for virtual machines, not yet for machines that matter.
+
+**Demo accounts:** the image comes with `root`, `alice` and `bob`, whose passwords are their names.
+- Each must choose a new password at its first login ([`docs/user-guide/accounts.md`](docs/user-guide/accounts.md)).
+- The VM's forwarded ports (SSH 2222, web 8080 and 8443) listen on the Mac's `127.0.0.1` only, not on its network.
+
+**Security:** what seOS does not protect against yet is listed in [`docs/security/known-limits.md`](docs/security/known-limits.md). To report a security problem, see [SECURITY.md](SECURITY.md). [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to the project's spaces.
+
+**Upgrading from 0.6.0:** install 0.7.0 anew; 0.6.0 cannot update itself ([`docs/user-guide/install.md`](docs/user-guide/install.md)).
 
 **License:** MIT (the seL4 kernel inside the image stays GPL-2.0): see [LICENSING.md](LICENSING.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
