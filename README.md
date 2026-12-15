@@ -47,7 +47,7 @@ Architecture decisions: [`docs/adr/`](docs/adr/). User guide: [`docs/user-guide/
 - Each must choose a new password at its first login ([`docs/user-guide/accounts.md`](docs/user-guide/accounts.md)).
 - The VM's forwarded ports (SSH 2222, web 8080 and 8443) listen on the Mac's `127.0.0.1` only, not on its network.
 
-**Security:** what seOS does not protect against yet is listed in [`docs/security/known-limits.md`](docs/security/known-limits.md). To report a security problem, see [SECURITY.md](SECURITY.md). [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to the project's spaces.
+**Security:** who seOS defends against is in [`docs/security/threat-model.md`](docs/security/threat-model.md); what it does not protect against yet is listed in [`docs/security/known-limits.md`](docs/security/known-limits.md). To report a security problem, see [SECURITY.md](SECURITY.md). [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies to the project's spaces.
 
 **Upgrading from 0.6.0:** install 0.7.0 anew; 0.6.0 cannot update itself ([`docs/user-guide/install.md`](docs/user-guide/install.md)).
 

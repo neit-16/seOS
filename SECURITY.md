@@ -14,7 +14,7 @@ You will get an answer within 7 days. A fix is prepared in private and released 
 
 ## What is in scope
 
-The boundaries seOS claims: [`docs/security/`](docs/security/) (the trusted computing base in `tcb.md`, the limits we already know in `known-limits.md`), and the decisions behind them in [`docs/adr/`](docs/adr/). A limit listed in `known-limits.md` is a known limit, not a new finding; a way to make it worse is.
+The boundaries seOS claims: [`docs/security/`](docs/security/) (who it defends against in `threat-model.md`, the trusted computing base in `tcb.md`, the limits we already know in `known-limits.md`), and the decisions behind them in [`docs/adr/`](docs/adr/). A limit listed in `known-limits.md` is a known limit, not a new finding; a way to make it worse is.
 
 ## Not in scope
 
