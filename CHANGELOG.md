@@ -10,6 +10,7 @@
   - Go through TinyGo.
 - **Every output is compared, byte for byte, with Wasmtime's on the Mac**, and timed against a native build.
 - **Every program that loads gives the same bytes.** `/bin/aot` runs all ten. `wasmi` refuses four when they load, saying why: exceptions (Lua, C++), and its module limits (brotli's data segments, TinyGo's parameters).
+- **TinyGo is built with `-gc=boehm`:** its default garbage collector made the Go program 18 times slower on `/bin/aot` (20.35 s, now 1.12 s) and 26 times on `wasmi` (156 s, now 5.9 s). The user guide says so.
 - **CPython 3.15** (the official WASI build) runs on both engines, with `--memory 96` on a 1 GB machine.
 - **Tools** for the build machine, pinned: wasi-sdk 34 (C++ exceptions, `setjmp`/`longjmp`) and Wasmtime 51's command line.
 - **Every program runs**:

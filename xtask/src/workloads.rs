@@ -483,13 +483,21 @@ fn build_all(out: &Path) -> Result {
         c.arg("-o").arg(o);
         sh(&mut c)
     })?;
-    // Go: TinyGo for WebAssembly, Go itself on the Mac.
+    // Go: TinyGo for WebAssembly, Go itself on the Mac. `-gc=boehm`: TinyGo's default
+    // collector rescans the whole heap at each collection, 12 times slower here (11.3 s, 0.96 s).
     let go = examples().join("go");
     if !bin.join("gowork.wasm").exists() {
         println!("workloads: building gowork");
         sh(Command::new("tinygo")
             .current_dir(&go)
-            .args(["build", "-target=wasip1", "-opt=2", "-no-debug", "-o"])
+            .args([
+                "build",
+                "-target=wasip1",
+                "-opt=2",
+                "-no-debug",
+                "-gc=boehm",
+                "-o",
+            ])
             .arg(bin.join("gowork.wasm"))
             .arg("."))
         .map_err(|e| format!("{e} (brew install tinygo)"))?;

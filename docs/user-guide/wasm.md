@@ -100,10 +100,9 @@ Built from the released sources, without changing them (`cargo xtask wasi-test` 
 - nlohmann/json with C++ exceptions;
 - Go's standard library through TinyGo.
 
-All give the same bytes on `/bin/aot`, and so do those `wasmi` takes. `wasmi` refuses four of them when they load, saying why:
-- Lua and the C++ program need exceptions;
-- brotli has 5,076 data segments (at most 1,000 here);
-- TinyGo's output has functions with 51 parameters (at most 32 here).
+All give the same bytes on both engines. Lua and the C++ program need exceptions, which `wasmi` does not have: `run` hands them to `/bin/aot` (ADR-67).
+
+**TinyGo: build with `-gc=boehm`** (`tinygo build -target=wasip1 -opt=2 -gc=boehm`). TinyGo's default garbage collector rescans the whole heap at each collection; with it the Go program above took 20 s on `/bin/aot` and 156 s on `wasmi`, and with `-gc=boehm` 1.1 s and 5.9 s, for the same output.
 
 CPython needs a bigger machine than QEMU's 256 MB one: run it as `run --memory 96 --dir <its directory>:/ --env PYTHONHOME=/ python.wasm`, on a machine with 1 GB.
 
