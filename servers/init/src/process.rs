@@ -105,6 +105,11 @@ pub enum Priority {
     #[cfg(feature = "selftest")]
     Background = 50,
 }
+/// A program's CPU (ADR-47, amended for 0.7.0): 9.8 ms every 10 ms, in µs. A program calling a
+/// passive server runs it on this budget at the server's priority (`ui`: 200); with a full
+/// budget, one flooding `ui` kept the CPU from everything below and the watchdog reset the
+/// machine (`fuzz ui 60`). Now what is below gets at least 0.2 ms each 10 ms.
+pub(crate) const PROGRAM_CPU: (u64, u64) = (9_800, 10_000);
 pub(crate) const PRIO_UI: u8 = 200;
 pub(crate) const PRIO_DEVICES: u8 = 190;
 /// `devices`' timer thread (ADR-47): above every service, so wake-ups are on time; its
@@ -1333,7 +1338,7 @@ impl Processes {
             _ => abi::SERVER_CNODE_BITS,
         };
         let cpu = match kind {
-            Kind::Program => None,
+            Kind::Program => Some(PROGRAM_CPU),
             _ => self.cpu_of(kind),
         };
         let built =
