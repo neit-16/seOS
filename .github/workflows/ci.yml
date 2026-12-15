@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   host:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       # rustup installs the toolchain `rust-toolchain.toml` pins.
