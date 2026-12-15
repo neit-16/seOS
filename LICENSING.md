@@ -24,6 +24,10 @@ The boot image also carries the seL4 kernel and the elfloader under GPL-2.0. Who
 
 **Where that source is.** A seOS release (an OVA) carries the seL4 kernel and the elfloader, built from the pinned commits that `cargo xtask setup` fetches (`xtask/src/main.rs`, `SEL4`, `SEL4_TOOLS` and `UTIL_LIBS`: `seL4/seL4` 17.0.0, `seL4/seL4_tools`, `seL4/util_libs`), with seOS's patches in `kernel/patches` and `kernel/patches-tools` of this repository, at the release's tag. A release published from this repository states this in its description. Anyone who passes an image on must keep the same offer.
 
+## Trademarks
+
+seL4 is a trademark of LF Projects, LLC. seOS is not affiliated with or endorsed by the seL4 Foundation. The seL4 kernel in a seOS image carries seOS's patches (`kernel/patches`), so it is a modified seL4, not seL4 itself.
+
 ## Contributions
 
 Unless you say otherwise, a contribution you submit is licensed as above (MIT), without additional terms. Each commit carries a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/). See [CONTRIBUTING.md](CONTRIBUTING.md).

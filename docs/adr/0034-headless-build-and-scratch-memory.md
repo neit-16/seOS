@@ -38,7 +38,7 @@ Constraints:
 - `devices` gets the `pci-device` and `dma` caps for it.
 
 ### TCP buffers under pressure (`net`)
-Found by `vbox-test --headless`: sshd refused every connection after the test's 40 garbage connections. Traced in `net`, `devices` and the kernel (diagnosis code removed since; the report):
+Found by `vbox-test --headless`: sshd refused every connection after the test's 40 garbage connections. Traced in `net`, `devices` and the kernel (diagnosis code removed since):
 - VirtualBox's NAT held the 40 connections and the 3 retries that followed, then delivered them all within about 100 ms.
 - Each garbage connection ended in CLOSING with 304 bytes unacknowledged, and the NAT never acknowledges after its host side closed. 18 such sockets used up the 20 buffers.
 - The listener then had no socket, and `net` reset the retries that came in the same burst.

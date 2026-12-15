@@ -1,6 +1,6 @@
 # What seOS trusts, and what is proven
 
-last question: which parts of seOS are proven, which are checked by a tool, and which only tested. This page answers it for v0.4.0. Numbers are code lines (non-blank, non-comment), counted as `cargo xtask budget` counts them, .
+last question (earlier of the old numbering): which parts of seOS are proven, which are checked by a tool, and which only tested. This page answers it for v0.4.0. Numbers are code lines (non-blank, non-comment), counted as `cargo xtask budget` counts them, .
 
 ## The short answer
 

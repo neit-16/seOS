@@ -1,6 +1,10 @@
 # seOS
 
-A small operating system for ARM64 edge devices, built on the seL4 microkernel. Everything above the kernel is written in Rust. Apps are WebAssembly modules.
+A small operating system for ARM64 edge devices. It runs on the seL4® microkernel, with four small patches for VirtualBox and Apple silicon ([`kernel/patches`](kernel/patches)). Everything above the kernel is written in Rust. Apps are WebAssembly modules.
+
+seOS is not formally verified: the seL4 proofs do not cover the configuration it runs ([why](docs/security/tcb.md)).
+
+**Built with AI.** seOS was written with Claude Code (Anthropic's coding assistant), under one maintainer's direction. Every change is checked by the test suites on QEMU and VirtualBox before it is merged.
 
 Each app is locked in twice:
 - by the WebAssembly sandbox: it sees only the files, network ports, memory and CPU time it was given;
@@ -42,7 +46,7 @@ The desktop still works, but gets no new features.
 - [User guide](docs/user-guide/): install, shell, files, network, WebAssembly apps, updates.
 - [Writing apps](docs/app-dev/getting-started.md).
 - [Developing seOS](docs/os-dev/guide.md): building from source, commands, tests, source layout.
-- [Design decisions](docs/adr/) and [step reports].
+- [Design decisions](docs/adr/).
 
 ## Security
 
@@ -55,5 +59,7 @@ The desktop still works, but gets no new features.
 ## License
 
 MIT. The seL4 kernel inside the image stays GPL-2.0. See [LICENSING.md](LICENSING.md).
+
+seL4 is a trademark of LF Projects, LLC. seOS is not affiliated with or endorsed by the seL4 Foundation.
 
 To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).

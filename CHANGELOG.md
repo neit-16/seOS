@@ -225,7 +225,7 @@
 ## CPU benchmarks, and a Wasmtime spike
 
 - CPU benchmarks (`crates/cpubench`): SHA-256 over 64 MiB, JSON, LZ compression, and CoreMark's workloads ported to Rust. The same source builds the native command `cpubench` and the module `cpu.wasm`. `cargo xtask bench` runs both, checks that the checksums match, and records `cpu_<kernel>_<engine>_us` and `wasm_cpu_ratio_<kernel>_pct`. `wasmi` is 7 to 14 times slower than native code (9.6 times on average).
-- Spike: Wasmtime 51 without std runs on seOS, with modules compiled on the host (`spikes/`, `cargo xtask aot-spike`). They run 1.27 times slower than native code, 1.52 times with fuel. The crash suite gives `/bin/wasm`'s exit codes. Report and recommendation: the report. Whether AOT goes into the system is the maintainer's decision.
+- Spike: Wasmtime 51 without std runs on seOS, with modules compiled on the host (`spikes/`, `cargo xtask aot-spike`). They run 1.27 times slower than native code, 1.52 times with fuel. The crash suite gives `/bin/wasm`'s exit codes. Whether AOT goes into the system is the maintainer's decision.
 
 ## After links (ADR-41)
 

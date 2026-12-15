@@ -54,7 +54,7 @@ const CONNECT_MS: u64 = 10_000;
 const PING_MS: u64 = 5_000;
 /// `ping -s`: payload bytes at most, so that the echo is not fragmented: smoltcp 0.14 sends no
 /// IPv6 fragments, and its IPv4 fragments of ICMP carry a checksum over its whole fragment
-/// buffer (wrong after the first such packet;
+/// buffer (wrong after the first such packet).
 const PING_MAX: usize = 1472;
 const PING_MAX_V6: usize = 1452;
 /// UDP over IPv6: smoltcp sends no IPv6 fragments, so a larger datagram is refused.
