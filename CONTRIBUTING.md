@@ -1,6 +1,6 @@
 # Contributing to seOS
 
-1. Read [LICENSING.md](LICENSING.md). Your contribution is licensed as seOS is (MIT). Sign off each commit (`git commit -s`): the `Signed-off-by` line certifies the [Developer Certificate of Origin](https://developercertificate.org/), that you wrote the change or have the right to submit it under this license.
+1. Read [LICENSING.md](LICENSING.md). Your contribution is licensed as seOS is (MIT OR Apache-2.0). Sign off each commit (`git commit -s`): the `Signed-off-by` line certifies the [Developer Certificate of Origin](https://developercertificate.org/), that you wrote the change or have the right to submit it under this license.
 2. Set up the tools: see "Setup" in the [developer guide](docs/os-dev/guide.md#setup).
 3. Before a pull request: `cargo fmt --all`, then `cargo xtask check` (formatting, Clippy, host tests, Kani proof), and `cargo xtask test --headless` (QEMU) for changes that run on seOS.
    - **The merge gates run on the headless build** (`test --headless`, `bench`, `budget`): seOS is for edge devices, managed over SSH.

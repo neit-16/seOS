@@ -58,7 +58,7 @@ The desktop still works, but gets no new features.
 
 ## License
 
-MIT. The seL4 kernel inside the image stays GPL-2.0. See [LICENSING.md](LICENSING.md).
+MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). The seL4 kernel inside the image stays GPL-2.0. See [LICENSING.md](LICENSING.md).
 
 seL4 is a trademark of LF Projects, LLC. seOS is not affiliated with or endorsed by the seL4 Foundation.
 

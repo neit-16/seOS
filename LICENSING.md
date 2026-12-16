@@ -1,12 +1,14 @@
 # Licensing
 
-seOS is open source. Its own code is licensed under the **MIT license** ([LICENSE](LICENSE)). There is no commercial license and no paid edition.
+seOS is open source. Its own code is licensed under either the **MIT license** ([LICENSE-MIT](LICENSE-MIT)) or the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Apache-2.0 adds an explicit patent grant. [NOTICE](NOTICE) names the project's author. There is no commercial license and no paid edition.
+
+Releases up to and including 0.7.0 were published under the MIT license only.
 
 ## What the licenses cover
 
 | Part | License |
 |---|---|
-| seOS's own code: everything in this repository except the parts below | MIT |
+| seOS's own code: everything in this repository except the parts below | MIT OR Apache-2.0 |
 | The seL4 kernel (`kernel/seL4`, fetched by `cargo xtask setup`) | Its own: GPL-2.0-only. seOS runs on it as separate user-level programs |
 | seOS's patches to the kernel and elfloader (`kernel/patches`, `kernel/patches-tools`) | GPL-2.0-only, as the code they change |
 | seOS's patches to `sunset` (`patches/sunset-upstream`) | 0BSD, as `sunset` |
@@ -30,4 +32,4 @@ seL4 is a trademark of LF Projects, LLC. seOS is not affiliated with or endorsed
 
 ## Contributions
 
-Unless you say otherwise, a contribution you submit is licensed as above (MIT), without additional terms. Each commit carries a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in seOS by you, as defined in the Apache-2.0 license, shall be dual licensed as above (MIT OR Apache-2.0), without any additional terms or conditions. Each commit carries a `Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/). See [CONTRIBUTING.md](CONTRIBUTING.md).

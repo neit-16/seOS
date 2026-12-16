@@ -113,7 +113,7 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 | `cargo xtask fuzz <target> [secs] [seed]` | Fuzz on QEMU: `init`, `devices`, `fs`, `net`, `ui` with random requests; `wasm`: broken modules to `/bin/wasm`'s loader. Prints `FUZZ <target>: PASS` |
 | `cargo xtask wasi-test` | The headless build on QEMU: SIMD and large modules, the official `wasi-testsuite` and real applications (SQLite, QuickJS, ripgrep, built from their sources into `target/wasm-apps`) over SSH (ADR-40). `WASI_ONLY=<part>` runs only the tests whose name holds it, with their output |
 | `cargo xtask wasi-vendor <clone>` | Copies the prebuilt Preview 1 tests of a `wasi-testsuite` clone (branch `prod/testsuite-base`) into `tests/wasi-testsuite`, without their custom sections |
-| `cargo xtask licenses` | Every dependency's license, and the vendored test suite's, must allow seOS's MIT license |
+| `cargo xtask licenses` | Every dependency's license, and the vendored test suite's, must allow seOS's license (MIT OR Apache-2.0) |
 | `cargo xtask stress [secs]` | Stress run with every fuzz target, memory before and after |
 | `cargo xtask repeat <n> '<command line>'` | One QEMU boot, the command run n times as root, failures and DNS notes counted (rare failures) |
 | `cargo xtask image [--platform qemu-efi] [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img` (or QEMU's, `target/qemu-efi/disk.img`): GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |

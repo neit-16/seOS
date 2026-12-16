@@ -3,7 +3,7 @@
 use super::*;
 
 /// every dependency's license, from `cargo metadata`, must allow seOS's
-/// license (MIT): permissive licenses, or MPL-2.0 (file-level).
+/// license (MIT OR Apache-2.0): permissive licenses, or MPL-2.0 (file-level).
 /// Vendored outside Cargo: directory, its license, and words its `LICENSE` holds.
 pub(crate) const VENDORED: &[(&str, &str, &str)] =
     &[("tests/wasi-testsuite", "Apache-2.0", "Apache License")];
@@ -49,7 +49,7 @@ pub(crate) fn licenses() -> Result {
     }
     if !bad.is_empty() {
         return Err(format!(
-            "licenses: not allowed with MIT: {}",
+            "licenses: not allowed with MIT OR Apache-2.0: {}",
             bad.join(", ")
         ));
     }

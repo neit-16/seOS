@@ -1,0 +1,10 @@
+seOS
+Copyright (c) 2026 The seOS contributors
+
+seOS was created by neit-16 (https://github.com/neit-16).
+
+seOS's own code is licensed under either of
+- the Apache License, Version 2.0 (LICENSE-APACHE), or
+- the MIT license (LICENSE-MIT),
+at your option. The seL4 kernel and elfloader in a seOS image keep
+their own licenses (GPL-2.0-only); see LICENSING.md.

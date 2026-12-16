@@ -2,6 +2,6 @@
 name = "slots"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [dependencies]

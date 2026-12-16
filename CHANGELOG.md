@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- seOS's own code is now licensed under MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). Releases up to and including 0.7.0 stay MIT only.
+
 ## 0.7.0 — the first public release
 
 - **Docs:**
