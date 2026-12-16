@@ -1,7 +1,7 @@
 # What a hosted runner can check without seL4 or a virtual machine: formatting, and the host
 # crates' (the workspace's default members, `xtask` included) lints and tests. The rest needs
 # the seL4 build and a VM, and runs on the developer's Mac before each merge: `cargo xtask
-# check` (with the seL4 crates' clippy and Kani), `test`, `vbox-test`, `budget` (CLAUDE.md).
+# check` (with the seL4 crates' clippy and Kani), `test`, `vbox-test`, `budget` (docs/os-dev/guide.md).
 name: ci
 on: [push, pull_request, workflow_dispatch]
 
