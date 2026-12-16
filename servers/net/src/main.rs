@@ -1886,8 +1886,8 @@ impl Net {
         }
     }
 
-    /// ICMP and ICMPv6 copies (raw sockets): "port unreachable" for a UDP socket's last peer
-    ///, and the DNS server in a router's advertisement (RDNSS, RFC 8106).
+    /// ICMP and ICMPv6 copies (raw sockets): "port unreachable" for a UDP socket's last peer,
+    /// and the DNS server in a router's advertisement (RDNSS, RFC 8106).
     fn icmp_copies(&mut self) {
         let mut packet = [0u8; 1500];
         while let Ok(n) = self

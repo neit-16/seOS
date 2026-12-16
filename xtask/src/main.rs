@@ -239,7 +239,7 @@ const BUDGETS: &[(&str, u64)] = &[
     // graphical screen.
     ("ram_used_bytes", 24 << 20),
     // The target for the root task after its self-test: 2 MiB; 2.5 MiB
-    //, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory; 3 MiB
+    // with `sysinit`, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory; 3 MiB
     // from `blk`, `usb` and their shared pages left 24 KiB.
     ("init_ram_bytes", 3 << 20),
     // the shell (release, stripped).

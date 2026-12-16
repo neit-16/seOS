@@ -14,7 +14,7 @@
 //! - 184..216 their SHA-256
 //! - 216..224 the system slot's size in blocks
 //! - 224..240 the kind of machine it is for (`vbox`, `qemu-efi`, `qemu`; UTF-8, zero padded;
-//!, magic `seOSupd2`: the boot image carries that machine's device tree)
+//!   magic `seOSupd2`: the boot image carries that machine's device tree)
 //! - 240..4096 zero
 //!
 //! Signed: the magic and bytes 104..240. The header is checked alone first: a bundle from an
