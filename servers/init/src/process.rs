@@ -105,13 +105,14 @@ pub enum Priority {
     #[cfg(feature = "selftest")]
     Background = 50,
 }
-/// A program's CPU (ADR-47, amended for 0.7.0): 9.8 ms every 10 ms, in µs. A program calling a
-/// passive server runs it on this budget at the server's priority (`ui`: 200); with a full
-/// budget, one flooding `ui` kept the CPU from everything below and the watchdog reset the
-/// machine (`fuzz ui 60`). Now what is below gets at least 0.2 ms each 10 ms.
-pub(crate) const PROGRAM_CPU: (u64, u64) = (9_800, 10_000);
 pub(crate) const PRIO_UI: u8 = 200;
-pub(crate) const PRIO_DEVICES: u8 = 190;
+/// Above `ui` since 0.7.0 (ADR-14, amended): a program sending requests to `ui` without pause
+/// runs `ui` (passive, ADR-50) at 200 on its own scheduling context. `devices`, below, starved,
+/// `svcmgr` could not feed the software watchdog, and the machine reset after 45 s.
+pub(crate) const PRIO_DEVICES: u8 = 201;
+/// `svcmgr` (ADR-46): with `devices`, so that it feeds the watchdog whatever runs below. Its
+/// children run as programs (`Priority::Focus`), not at its priority.
+pub(crate) const PRIO_SVCMGR: u8 = PRIO_DEVICES;
 /// `devices`' timer thread (ADR-47): above every service, so wake-ups are on time; its
 /// scheduling context limits it to 200 µs a period.
 pub(crate) const PRIO_TIMER: u8 = 250;
@@ -834,7 +835,7 @@ impl Processes {
             "svcmgr",
             &["svcmgr"],
             None,
-            Priority::Focus as u8,
+            PRIO_SVCMGR,
             None,
             false,
             (0, 0, 0),
@@ -1338,7 +1339,7 @@ impl Processes {
             _ => abi::SERVER_CNODE_BITS,
         };
         let cpu = match kind {
-            Kind::Program => Some(PROGRAM_CPU),
+            Kind::Program => None,
             _ => self.cpu_of(kind),
         };
         let built =
@@ -2285,7 +2286,9 @@ impl Processes {
                     return Some(Response::err(Status::BadRequest));
                 };
                 let name = argv0.rsplit('/').next().unwrap_or(argv0);
-                let prio = p.priority;
+                // Children run at their parent's priority, at most a program's: `svcmgr`'s
+                // daemons do not inherit its place above `ui`.
+                let prio = p.priority.min(Priority::Focus as u8);
                 // Children run as their parent; a root process may choose another user.
                 let pick = |asked: u32, own: u32| if asked == u32::MAX { own } else { asked };
                 let mut ids = (pick(h.uid, p.uid), pick(h.gid, p.gid), p.uid);
