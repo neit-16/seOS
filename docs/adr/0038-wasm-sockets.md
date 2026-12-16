@@ -3,7 +3,7 @@
 **Status:** Accepted.
 
 ## Context
-the earlier modules (ADR-37) could use files, but they had no network. the earlier goal is a web server written as WebAssembly that a browser on the Mac can open. A module with no network permission must not be able to open a socket.
+Modules (ADR-37) could use files, but they had no network. The goal is a web server written as WebAssembly that a browser on the Mac can open. A module with no network permission must not be able to open a socket.
 
 WASI Preview 1 has calls to use sockets: `sock_accept`, `sock_recv`, `sock_send` and `sock_shutdown`. It has no call that opens one. Runtimes either preopen sockets, as wasmtime's `--tcplisten` does, or add calls of their own, as WasmEdge does.
 

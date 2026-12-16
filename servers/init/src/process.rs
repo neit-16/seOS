@@ -1672,7 +1672,7 @@ impl Processes {
         self.exec_done(index);
     }
 
-    /// earlier, `exec`: the new program (`pid`, just started) takes process `index`'s PID and
+    /// `exec`: the new program (`pid`, just started) takes process `index`'s PID and
     /// children. `index` waits, never replied to, until the new one has redeemed the tokens of
     /// its standard streams (`fs` forgets the tokens of a process that ended): then it ends
     /// unseen (`exec_done`): no exit code, nobody woken, no console handed back.

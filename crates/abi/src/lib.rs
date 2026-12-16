@@ -290,7 +290,7 @@ pub struct DevPage {
     /// the network cards (virtio-net; Intel 82574L, 82576) `devices` found on PCI bus 0, as `bdf + 1` (0: none),
     /// written before `DEVICES_READY`. `init` starts a `nic` for each.
     pub nics: [core::sync::atomic::AtomicU32; nic::MAX],
-    /// earlier, a black box for hangs: per process slot (`init`'s index), the first 8 bytes
+    /// A black box for hangs: per process slot (`init`'s index), the first 8 bytes
     /// of its name, its pid and the physical address of its TCB object (0: none). `init` logs
     /// where this lies at boot; on a silent console `xtask` reads it, and the TCBs (the
     /// kernel's saved registers and thread state), through QEMU's monitor.
@@ -544,8 +544,8 @@ pub mod devices {
     pub const SET_WALL_CLOCK: u64 = 10;
     /// Reply: where the wall clock was last set from (`clock::*`).
     pub const CLOCK_SOURCE: u64 = 11;
-    /// `offset` = a correction in µs (an `i64`), applied gradually at 0.5 ms a second (earlier,
-    /// SNTP's slew); a later `SET_WALL_CLOCK` cancels what is left. `net` and root only.
+    /// `offset` = a correction in µs (an `i64`), applied gradually at 0.5 ms a second (SNTP's
+    /// slew); a later `SET_WALL_CLOCK` cancels what is left. `net` and root only.
     pub const ADJUST_WALL_CLOCK: u64 = 13;
     /// Reply: µs since the Unix epoch (SNTP measures its offset with it).
     pub const WALL_CLOCK_US: u64 = 14;
@@ -723,7 +723,7 @@ pub struct FsPage {
     pub ended: [core::sync::atomic::AtomicU64; 4],
     /// Set by `init` (then a `NOTIFY_CLIENTS` signal): send `/sbin/net` again (`NET_IMAGE`).
     pub want_net: core::sync::atomic::AtomicU32,
-    /// earlier diagnosis: when `init` last set a bit in `ended` (µs since boot); `fs`
+    /// For diagnosis: when `init` last set a bit in `ended` (µs since boot); `fs`
     /// measures how long it took to act on it (`fs::NOTIFY_DELAY`).
     pub ended_at_us: core::sync::atomic::AtomicU64,
 }

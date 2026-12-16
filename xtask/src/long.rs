@@ -198,7 +198,7 @@ pub(crate) fn stress(fuzz_secs: u64) -> Result {
     }
 }
 
-/// it, ADR-28: the Mac's CPU while seOS idles, over 30 s. Two numbers: the whole VM
+/// ADR-28: the Mac's CPU while seOS idles, over 30 s. Two numbers: the whole VM
 /// process, and seOS's share, the time its virtual CPU ran (VirtualBox's counter
 /// `/TM/CPU/00/cNsExecuting`: seOS's code and the exits it causes). The rest is VirtualBox's
 /// own (its ramfb redraws the whole screen 50 times a second). The budget, 2 % of a core,
@@ -575,7 +575,7 @@ pub(crate) fn fuzz_ssh(secs: u64) -> Result {
                 conns += 1;
             }
             // About 2 a second: faster, closed connections hold net's 52 TCP buffers (TIME-WAIT)
-            // and new ones are refused until they free (a limit noted in the earlier report).
+            // and new ones are refused until they free (a known limit).
             std::thread::sleep(Duration::from_millis(300));
             if last_login.elapsed() > Duration::from_secs(30) {
                 // Three tries, 5 s apart: a busy moment may refuse one connection.

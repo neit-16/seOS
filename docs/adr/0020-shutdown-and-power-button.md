@@ -20,7 +20,7 @@ The power button is pin 3 of a PL061 GPIO on both, named by the DTB's `gpio-keys
 - **Patch 6, option `KernelArmSMCConduitHVC`:** the kernel's SMC call issues `hvc #0`. Three lines in `smc.c` plus the option, default OFF.
 - **Only `devices` holds the SMC cap** (`CAP_SMC`), moved there by `init` with `IRQControl`. `devices` exposes `SHUTDOWN` and `REBOOT` controls and calls PSCI `SYSTEM_OFF` (`0x84000008`) or `SYSTEM_RESET` (`0x84000009`). Any program may ask (the shell does); there is no user model.
 - **Power button:** `init` reads the pin from the DTB and passes `power=<pin>` to `devices`, which maps the PL061, sets the pin as an input with a **both-edge** interrupt and powers off on the first edge. QEMU's PL061 supports both edges too, so one setting works on both targets.
-- Nothing is flushed before powering off: there is no file system yet. earlier adds the flush step to `devices`' power-off path.
+- Nothing is flushed before powering off: there is no file system yet. A later change adds the flush step to `devices`' power-off path.
 
 ## Rejected alternatives
 - **VirtualBox VMMDev power-off request:** VirtualBox only, needs a PCI driver, and QEMU would still need PSCI.

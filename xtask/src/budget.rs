@@ -423,7 +423,7 @@ pub(crate) fn bench(runs: usize, save: bool) -> Result {
     }
     let loader = build(Platform::Qemu, true, true)?;
     tls_server()?;
-    // a busy host voids the timings (the earlier ran at load 4-5.5); said, not refused.
+    // a busy host voids the timings (one run was at load 4-5.5); said, not refused.
     let load = Command::new("sysctl").args(["-n", "vm.loadavg"]).output();
     if let Some(one) = load.ok().and_then(|o| {
         String::from_utf8_lossy(&o.stdout)

@@ -1104,7 +1104,7 @@ pub fn apps() -> Result {
     }
     let wrote = start.elapsed().as_secs_f64();
     // A transaction of 3,000,000 more rows, killed half-way: the journal it left rolls it back.
-    // on a busy host the journal came after `wait` (the earlier flake): up to 4 s
+    // on a busy host the journal came after `wait` (a past flake): up to 4 s
     // more, a second at a time, only while it is not there (the shell has `||`, no loops).
     let more = "ls /root/sql/k.db-journal || sleep 1; ".repeat(4);
     let out = ssh(&format!(

@@ -74,7 +74,7 @@ Every run keeps its console log in `logs/<date-time>-<command>/`, pass or fail. 
 1. `cargo xtask check`, `test`, `vbox-test`, `budget`, `bench`, `stress`: all pass.
 2. Set `VERSION` in `xtask/src/main.rs`, update `CHANGELOG.md` and `RELEASE_NOTES.md`.
 3. `cargo xtask release`: builds the release image (kernel printing off, optimised), the disk (reproducible: the same commit gives the same disk), and `target/dist/os-<version>/` with the OVA, the notes, `THIRD_PARTY_LICENSES.md` and `SHA256SUMS`. VirtualBox is not needed for this step.
-4. `cargo xtask vbox-test target/dist/os-<version>/os-<version>.ova`: imports the OVA and runs the first release script on it (required before every release; there is no macOS ARM CI runner with VirtualBox).
+4. `cargo xtask vbox-test target/dist/os-<version>/os-<version>.ova`: imports the OVA and runs the release demo script on it (required before every release; there is no macOS ARM CI runner with VirtualBox).
 5. Tag the commit `v<version>`.
 
 The OVA's VM settings are in `ovf_descriptor` in `xtask/src/main.rs`; its UEFI variables (boot timeout 0) in `support/vbox/seOS.nvram.gz` (`support/vbox/README.md`).
@@ -119,7 +119,7 @@ On Linux (Debian/Ubuntu), install instead: rustup, `gcc-aarch64-linux-gnu cmake 
 | `cargo xtask image [--platform qemu-efi] [--release] [--disk-mib N]` | VirtualBox boot disk `target/vbox/disk.img` (or QEMU's, `target/qemu-efi/disk.img`): GPT with an EFI system partition (`\EFI\BOOT\BOOTAA64.EFI`) and the ext2 system partition (ADR-21) |
 | `cargo xtask disk [--disk-mib N]` | A fresh disk for `run`, `target/qemu/my-disk.img`, with `/bin` and `/etc` (what was saved on the old one goes) |
 | `cargo xtask vbox-mine [--fresh]` | Your own VirtualBox VM, `seOS (mine)`: made once from the release OVA, then only started, so what you save stays (the tests' VM `seOS` gets a new disk on every test). `--fresh`: a new one from a new release. Do not run it during `vbox-test`: both forward the same ports |
-| `cargo xtask m1 [--platform P]` | The M1 demo script (`docs/demo/m1-script.md`), two boots |
+| `cargo xtask m1 [--platform P]` | The text-mode demo script (`docs/demo/m1-script.md`), two boots |
 | `cargo xtask vbox-create` | Create the VirtualBox VM `seOS` with the supported devices |
 | `cargo xtask vbox-test` | The same demo, shutdown and power button tests on the VirtualBox VM (headless, serial over TCP). The pointer is driven, and the screen read (`tests/screens/vbox-*.ppm.gz`), through VirtualBox's bundled Python API (`IMouse`, `IDisplay`) |
 | `cargo xtask clean` | Remove `target/` |

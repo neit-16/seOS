@@ -306,7 +306,7 @@ pub(crate) fn vbox_host_check(path: &str) -> Result<String> {
     got
 }
 
-/// the first release script (`docs/demo/mvp-script.md`) on a VM imported from `ova`, as a user
+/// The release demo script (`docs/demo/mvp-script.md`) on a VM imported from `ova`, as a user
 /// gets it. The VM `seOS` is replaced by the imported one, and deleted at the end (`vbox-test`
 /// makes its own again).
 /// 1. As shipped (no serial port): Start to the login screen (budget 5 s), the screen against
@@ -379,7 +379,7 @@ pub(crate) fn vbox_ova_test(ova: &Path) -> Result {
     if ms > 5000 {
         return Err(format!("Start to the login screen took {ms} ms: over 5 s"));
     }
-    // Step 2: the first release script, driven through the serial port.
+    // Step 2: the release demo script, driven through the serial port.
     vbox(&["modifyvm", VM, "--uart1", "0x3f8", "4"])?;
     vbox(&[
         "modifyvm",
@@ -393,11 +393,11 @@ pub(crate) fn vbox_ova_test(ova: &Path) -> Result {
     // No window-move check: a release build prints no METRIC lines; `test` and
     // `vbox-test` check it on test builds.
     vbox_session("mvp-again", None, &mvp_again_steps())?;
-    println!("MVP script on the OVA: PASS");
+    println!("release demo script on the OVA: PASS");
     vbox(&["unregistervm", VM, "--delete"])
 }
 
-/// The ten steps of the first release script (`docs/demo/mvp-script.md`) on a release system, driven
+/// The ten steps of the release demo script (`docs/demo/mvp-script.md`) on a release system, driven
 /// through the serial console and the USB keyboard and tablet.
 pub(crate) fn mvp_steps(t: Target) -> Vec<Step<'static>> {
     let mut steps = vec![

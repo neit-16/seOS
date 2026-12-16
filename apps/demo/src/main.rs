@@ -130,7 +130,7 @@ impl Handler for Echo {
                 let sum: u64 = region.iter().map(|&b| b as u64).sum();
                 Reply::Now(Response::ok(sum))
             }
-            // Control 1: busy for `offset` ms, then answer (the earlier rescue test).
+            // Control 1: busy for `offset` ms, then answer (the rescue test).
             Op::Control if req.handle == 1 => {
                 let end = libos::now() + Duration::from_millis(req.offset);
                 while libos::now() < end {}
@@ -175,7 +175,7 @@ fn ipc_client() -> i64 {
     0
 }
 
-/// The earlier demo program: asks for a name, greets, sleeps a second, prints the time.
+/// A demo program: asks for a name, greets, sleeps a second, prints the time.
 fn greet() -> i64 {
     println!("What is your name?");
     let mut buf = [0u8; 128];
@@ -218,7 +218,7 @@ fn typing() -> i64 {
     0
 }
 
-/// Starts three children and waits for each (it demo).
+/// Starts three children and waits for each (a demo).
 fn parent() -> i64 {
     let mut pids = [0; 3];
     for (i, pid) in pids.iter_mut().enumerate() {

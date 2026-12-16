@@ -49,8 +49,8 @@ fn jitter(h: &mut Sha256) -> usize {
 }
 
 impl Random {
-    /// Seeds from jitter and the RTC. Prints the jitter's min-entropy estimate (the earlier
-    /// spike) as METRIC lines: the bucket count and the sample count.
+    /// Seeds from jitter and the RTC. Prints the jitter's min-entropy estimate as
+    /// METRIC lines: the bucket count and the sample count.
     pub fn new(rtc: u64) -> Random {
         let mut h = Sha256::new();
         h.update(b"seOS random v1");

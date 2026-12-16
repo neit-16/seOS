@@ -5,7 +5,7 @@
 ## Context
 
 - The specification tests (ADR-65) check instructions one at a time.
-- Before earlier, real programs on seOS were three (SQLite, QuickJS, ripgrep), each checked by its own output and on one input.
+- Before this, real programs on seOS were three (SQLite, QuickJS, ripgrep), each checked by its own output and on one input.
 - The plan asks for real, compute-heavy software in several languages. Each program is to run on both engines with the same input, its output compared byte for byte with the host's Wasmtime, and its time compared with a native build.
 
 ## Decision
@@ -62,6 +62,6 @@ The drivers of the Rust, C++, Go and script programs are ours, in `examples/wasm
 ## Consequences
 
 - **Every program that loads gives the reference's bytes on both engines.** That is 10 programs on Wasmtime and 6 on `wasmi`; the other 4 are refused at load, saying why.
-- `/bin/aot` is 1.5 to 4.6 times slower than the Mac's Wasmtime, startup included. `wasmi` is 1.3 to 8.4 times slower than `/bin/aot` (table earlier report).
+- `/bin/aot` is 1.5 to 4.6 times slower than the Mac's Wasmtime, startup included. `wasmi` is 1.3 to 8.4 times slower than `/bin/aot`.
 - CPython runs, given 96 MiB with `--memory` on a 1 GiB machine. On QEMU's 256 MiB test machine a program's share (ADR-39) is too small for it.
 - The downloads take about 300 MB in `target/workloads`; the first build takes about 10 minutes.

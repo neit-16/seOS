@@ -1,6 +1,6 @@
-# M1 demo script: seOS in text mode
+# Text-mode demo script
 
-Milestone M1 (end of): steps 2, 4, 6, 7, 8 and 10 of the first release demo, on **VirtualBox 7.2 ARM** on an Apple Silicon Mac, through the VM's serial console. The same script runs automatically: `cargo xtask m1 --platform vbox` (and `cargo xtask m1` on QEMU), logs in `logs/<date>-m1/`.
+Steps 2, 4, 6, 7, 8 and 10 of the release demo, on **VirtualBox 7.2 ARM** on an Apple Silicon Mac, through the VM's serial console. The same script runs automatically: `cargo xtask m1 --platform vbox` (and `cargo xtask m1` on QEMU), logs in `logs/<date>-m1/`.
 
 ## Before the demo
 

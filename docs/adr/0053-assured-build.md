@@ -4,7 +4,7 @@
 
 ## Context
 
-- **, point 4**: a build that runs the kernel **unpatched**, in a configuration on seL4's verified list; the VirtualBox build may stay patched, with fewer patches, and those offered upstream.
+- **The plan, point 4:** a build that runs the kernel **unpatched**, in a configuration on seL4's verified list; the VirtualBox build may stay patched, with fewer patches, and those offered upstream.
 - **ADR-45:** every verified aarch64 configuration runs the kernel at EL2 (hypervisor support on). The reference Mac (M1) gives Hypervisor.framework guests no EL2, so the assured build runs on QEMU **TCG**. No verified configuration exists for `qemu-arm-virt`; MCS on AArch64 is still being proven (seL4 17.0.0).
 - **The usual build** carries four patches (ADR-17): 1 (GICv3 special INTIDs), 2 (combined EOI), 3 (8-bit ASIDs), 6 (PSCI through HVC). They exist for Hypervisor.framework's and VirtualBox's GIC, ASIDs and PSCI conduit.
 - **Decision:** the patches are not sent upstream in this change.

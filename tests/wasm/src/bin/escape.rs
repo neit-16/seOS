@@ -1,4 +1,4 @@
-//! Every way out of the directory it was given must fail (the earlier criterion): `..` past the
+//! Every way out of the directory it was given must fail: `..` past the
 //! root, a symbolic link to /etc, a made-up descriptor, a file used as a directory.
 //! the same through the calls added (rename both ways, times, stat, create and
 //! remove, links, renumber), and `..` past a directory descriptor below the given one.

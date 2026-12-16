@@ -331,7 +331,7 @@ pub(crate) fn ovf_descriptor(vmdk: &str, nvram: &str, capacity: u64) -> String {
       <Product>seOS</Product>
       <Vendor>seOS project</Vendor>
       <Version>{VERSION}</Version>
-      <FullVersion>{VERSION} (MVP)</FullVersion>
+      <FullVersion>{VERSION}</FullVersion>
     </ProductSection>
     <AnnotationSection>
       <Info>A human-readable annotation</Info>

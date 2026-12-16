@@ -1,4 +1,4 @@
-//! The screen (it): the `ramfb` framebuffer and what is drawn on
+//! The screen: the `ramfb` framebuffer and what is drawn on
 //! it. Three modes: the text console (boot), the login screen, the desktop (wallpaper, windows
 //! in z order, the taskbar and its menus). The pointer is always on top. Only changed
 //! rectangles are drawn, straight into the framebuffer (cacheable RAM the host reads): when
@@ -705,7 +705,7 @@ impl Display {
         match self.mode {
             Mode::Console => {
                 self.cells(&self.term, 0, 0, self.screen(), r, true);
-                // earlier surfaces without a desktop: plain, no frame.
+                // Surfaces without a desktop: plain, no frame.
                 for w in self.windows.iter().filter(|w| w.tty().is_none()) {
                     let i = w.rect.intersect(r);
                     for y in i.y..i.bottom() {

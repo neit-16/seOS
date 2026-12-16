@@ -1,4 +1,4 @@
-//! seOS's boot slot chooser (earlier spike, ADR-62; the slots' state: earlier, ADR-64): a
+//! seOS's boot slot chooser (ADR-62; the slots' state: ADR-64): a
 //! UEFI application at `\EFI\BOOT\BOOTAA64.EFI`. On the disk with seOS's boot slots it reads
 //! the slots' state (`slots`), picks a slot (one on trial takes a try), writes the state back,
 //! reads that slot (the seL4 elfloader's EFI image, with the kernel and `init`) and starts it

@@ -4,7 +4,7 @@
 
 ## Context
 
-- **, point 3:** the root task keeps mechanism only (boot, resource allocation, process creation, fault handling); policy moves to restartable processes; `root_task_loc` ≤ 2,500, a gate. It was 5,221 at the end of earlier (gate missed; it was reported only).
+- **The plan, point 3:** the root task keeps mechanism only (boot, resource allocation, process creation, fault handling); policy moves to restartable processes; `root_task_loc` ≤ 2,500, a gate. It was 5,221 before this (gate missed; it was reported only).
 - **Where the lines were** (same rule as `root_task_loc`): server bring-up and wiring about 1,500; process lifecycle 600; PCI, DMA and display 480; the `control` dispatch 470; memory, exec and code ops 370; ELF loading 270; dmaguard windows 240; service supervision 250; the rest (types, console, DTB, heap, allocator glue) about 1,050. No dead code; test-only code already behind `selftest`.
 
 ## Decision

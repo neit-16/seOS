@@ -12,7 +12,7 @@ For development and tests, QEMU boots with `-kernel kernel32.elf -initrd init.el
 Docker for every step: slow on M1, and the daemon is not always running. GRUB for development too: more tools, slower dev loop.
 
 ## Consequences
-The VirtualBox boot path (GRUB multiboot2) is not verified yet; it is checked in it.
+The VirtualBox boot path (GRUB multiboot2) is not verified yet; it is checked later.
 
 ## Effect on simplicity, resources and speed
 Fast dev loop: the boot test passes in 0.5 s on QEMU TCG.

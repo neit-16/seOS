@@ -602,8 +602,8 @@ impl Processes {
             ..LinkInputs::default()
         };
         if !matches!(kind, Kind::Ui | Kind::Dmaguard) {
-            // Without ui there is no console to print through: not started (as before earlier
-            // ); svcmgr tries again later.
+            // Without ui there is no console to print through: not started;
+            // svcmgr tries again later.
             let ui = self.ui.ok_or(SpawnError::NoSuchProgram)?;
             let u = self.procs[ui].as_ref().unwrap();
             l.console = Some((ui, u.ep, u.vspace));

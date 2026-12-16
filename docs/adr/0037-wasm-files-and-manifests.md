@@ -3,7 +3,7 @@
 **Status:** Accepted.
 
 ## Context
-the earlier modules (ADR-36) could print, read their arguments and the clock, and nothing else. the earlier goal is files within what a module is given, and modules run as services. The criterion is that every way out of a given directory fails: `../../etc/users`, a symbolic link, a made-up descriptor.
+The first modules (ADR-36) could print, read their arguments and the clock, and nothing else. The goal is files within what a module is given, and modules run as services. The criterion is that every way out of a given directory fails: `../../etc/users`, a symbolic link, a made-up descriptor.
 
 ## Decision
 

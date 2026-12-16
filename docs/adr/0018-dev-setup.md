@@ -3,7 +3,7 @@
 **Status:** Accepted.
 
 ## Context
-Ease of installation is the project's first priority, for developers too. earlier left the setup as a table of tools to install by hand, including a third-party tap, a keg-only GNU cpio and mtools.
+Ease of installation is the project's first priority, for developers too. The setup was a table of tools to install by hand, including a third-party tap, a keg-only GNU cpio and mtools.
 
 ## Decision
 - `Brewfile` at the repository root lists every host tool, including rustup, the cross compiler tap, GNU cpio, mtools, QEMU and VirtualBox.

@@ -19,7 +19,7 @@ The console needs input, so a user-level driver must own the PL011 and its inter
 
 ## Consequences
 - Kernel `userError` messages and kernel fault printouts are gone; `init` reports faults itself.
-- If `ui` dies, output stops until it is restarted (earlier service manager); `init`'s panics still reach the UART.
+- If `ui` dies, output stops until it is restarted (the service manager); `init`'s panics still reach the UART.
 - `init` keeps a mapping of the UART for panics.
 
 ## Effect on simplicity, resources and speed

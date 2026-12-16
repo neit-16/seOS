@@ -4,7 +4,7 @@
 
 ## Context
 
-The edge ecosystem builds components for WASI 0.2 (`wasm32-wasip2`): `wasi:http` handlers, programs using `wasi:sockets`. the earlier goal is that they run on seOS unchanged.
+The edge ecosystem builds components for WASI 0.2 (`wasm32-wasip2`): `wasi:http` handlers, programs using `wasi:sockets`. The goal is that they run on seOS unchanged.
 
 - `wasmi` (`/bin/wasm`) has no component model. Wasmtime (`/bin/aot`, ADR-42) has one, and its `component-model` feature needs no std.
 - Wasmtime's own WASI 0.2 host (`wasmtime-wasi`, `wasmtime-wasi-http`) needs std and tokio. It cannot run on seOS.

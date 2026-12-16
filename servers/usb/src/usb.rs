@@ -1,5 +1,5 @@
-//! The xHCI controller and HID keyboards and pointers (ADR-25; in `usb` since
-//! earlier, ADR-49): their reports become typed bytes and pointer events for `ui`.
+//! The xHCI controller and HID keyboards and pointers (ADR-25; in `usb`,
+//! ADR-49): their reports become typed bytes and pointer events for `ui`.
 
 use alloc::format;
 use alloc::string::String;

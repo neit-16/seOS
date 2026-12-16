@@ -35,7 +35,7 @@ fn counter_hz() -> u64 {
 }
 
 // The root task's stack has no guard page: an overflow silently overwrites `init`'s statics
-// (earlier lost its console that way). 128 KiB leaves room for the deepest path, a SPAWN
+// (an earlier build lost its console that way). 128 KiB leaves room for the deepest path, a SPAWN
 // from a program during the self-tests.
 #[root_task(stack_size = 128 << 10)]
 #[cfg_attr(feature = "panic-test", allow(unreachable_code, unused_variables))]

@@ -61,4 +61,4 @@
 ## Effect on simplicity, resources and speed
 
 - One module of about 50 lines in `libos`, two methods per `Guard` trait, a page mask in `dmaguard`.
-- One seL4 call per page of each transfer, and per completion read: measured in the earlier report.
+- One seL4 call per page of each transfer, and per completion read: measured when it was added.

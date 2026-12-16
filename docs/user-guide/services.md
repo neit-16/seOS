@@ -41,7 +41,7 @@ The services and their settings are built into the system (they start before the
 [fs]
 restart = always     # always | never
 memory = 8192        # budget in KiB, 512 to 65536
-cpu = 3000/10000     # at most 3 ms of CPU every 10 ms (µs); earlier
+cpu = 3000/10000     # at most 3 ms of CPU every 10 ms (µs)
 ```
 
 Any other key, an unknown service or a bad value makes the whole file ignored, with a line in the log. A memory or CPU change applies when the service next starts.

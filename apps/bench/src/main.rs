@@ -80,7 +80,7 @@ fn cpubench(only: &str) -> i64 {
     }
 }
 
-/// File system speed (it): `ls -l` of 1,000 files, open + read of a cached 4 KB file,
+/// File system speed: `ls -l` of 1,000 files, open + read of a cached 4 KB file,
 /// and a sequential read of a file larger than the cache. Cleans up after itself.
 /// `blk` crashes while a 10 MiB file is written, and again
 /// while it is read back from the disk; the file must come back whole, with no error seen here.
@@ -1193,7 +1193,7 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
 /// it soak: random work for `seconds` (programs through pipes, files written and read
 /// back, HTTP downloads from the test host, pings, a crashing and a memory-eating program),
 /// with a line a minute. Passes when every check held and no system service restarted.
-/// earlier, `chaos`: every `CHAOS_EVERY` a random service, driver or running
+/// `chaos`: every `CHAOS_EVERY` a random service, driver or running
 /// WebAssembly module is killed (test builds let root end a service, as a crash). Every
 /// service must be running again within `CHAOS_BACK`. An operation that fails within that
 /// long after a crash is not counted (the service it uses was starting again); data read
@@ -1201,8 +1201,8 @@ fn fuzz(server: &str, seconds: u64, seed: u64, trace: Option<u64>) -> i64 {
 const CHAOS_EVERY: u64 = 300;
 const CHAOS_BACK: u64 = 10;
 
-/// `chaos`: a random service, driver or module every `CHAOS_EVERY`; `chaos=<name>:<s>` (earlier
-/// , to reproduce a hang in minutes): that service only, every `s` seconds.
+/// `chaos`: a random service, driver or module every `CHAOS_EVERY`; `chaos=<name>:<s>` (to
+/// reproduce a hang in minutes): that service only, every `s` seconds.
 struct Chaos {
     only: Option<alloc::string::String>,
     every: u64,

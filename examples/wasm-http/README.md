@@ -1,8 +1,8 @@
 # A WASI 0.2 HTTP component for seOS
 
 `hello_http` is a `wasi:http` handler (a component exporting `wasi:http/incoming-handler`),
-written with the Bytecode Alliance's `wasi` crate. seOS's `/bin/aot` serves it (earlier,
-ADR-43). It is on the seOS disk in `/usr/share/wasm/examples`.
+written with the Bytecode Alliance's `wasi` crate. seOS's `/bin/aot` serves it
+(ADR-43). It is on the seOS disk in `/usr/share/wasm/examples`.
 
 | Path | Answer |
 |---|---|

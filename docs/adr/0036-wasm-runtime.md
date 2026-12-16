@@ -11,7 +11,7 @@ The edge direction runs applications as WebAssembly modules: portable, sandboxed
 ## Decision
 
 ### `/bin/wasm`, one process per module
-- `apps/wasm`: the `wasmi` interpreter (2.0, `no_std`, features `validate` and `libm`; earlier adds `simd` and `unstable`, ADR-40) in one program. `run` is a `#!/bin/wasm` stub, so `run app.wasm [args]` and `wasm app.wasm [args]` are the same.
+- `apps/wasm`: the `wasmi` interpreter (2.0, `no_std`, features `validate` and `libm`; `simd` and `unstable` came later, ADR-40) in one program. `run` is a `#!/bin/wasm` stub, so `run app.wasm [args]` and `wasm app.wasm [args]` are the same.
 - Every `run` is a process of its own: seL4 isolates it, and its memory goes back when it ends.
 - The module is read whole into memory (from the disk or `/tmp`), then validated, compiled and started (`_start`).
 - Exit codes:
@@ -49,4 +49,4 @@ The edge direction runs applications as WebAssembly modules: portable, sandboxed
 - `/bin/wasm` is 860 KB (wasmi and wasmparser); `/bin` stays within its 4 MiB budget.
 - One more dependency in the workspace (`wasmi`; 20 of 32). It pulls seven crates, all MIT or Apache-2.0.
 - Modules get no files, sockets or directories yet. Their wall clock has one-second resolution.
-- An interpreter is slower than native code; earlier measures start time only.
+- An interpreter is slower than native code; only start time is measured here.

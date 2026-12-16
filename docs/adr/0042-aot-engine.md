@@ -4,7 +4,7 @@
 
 ## Context
 
-Under `wasmi` (ADR-36), modules run 9.6 times slower than native code. The earlier spike ran Wasmtime 51 without std on seOS, with modules compiled ahead of time on the host: 1.27 times slower than native code, 1.52 times with fuel. The crash suite exits as it does under `/bin/wasm`.
+Under `wasmi` (ADR-36), modules run 9.6 times slower than native code. A spike ran Wasmtime 51 without std on seOS, with modules compiled ahead of time on the host: 1.27 times slower than native code, 1.52 times with fuel. The crash suite exits as it does under `/bin/wasm`.
 
 Three properties must survive the second engine:
 - **W^X.** No page is ever both writable and executable. Today no program can make memory executable at all; only `init` maps code, from ELF images.
@@ -60,7 +60,7 @@ Three properties must survive the second engine:
   - The `.aot` file must come from that `.wasm`: its SHA-256 is in the signed header.
   - A missing, unsigned or foreign `.aot` is an error that says so. It never falls back to `wasmi`, which would hide it.
 - `run app.aot` also works; the rights still come from `app.toml` and the command line.
-- `/bin/wasm` **execs** `/bin/aot` (`SpawnHeader::exec`; earlier started it as a child tied to `/bin/wasm`, which waited with about 1.3 MB of memory). `/bin/aot` takes `/bin/wasm`'s PID, parent, terminal, user and daemon mark, and the console if `/bin/wasm` had it (`run ... &` leaves it to the shell); `/bin/wasm` ends without an exit code. So the shell's wait, `kill <pid>` and `svcd` see the module's process, named `aot`.
+- `/bin/wasm` **execs** `/bin/aot` (`SpawnHeader::exec`; the spike started it as a child tied to `/bin/wasm`, which waited with about 1.3 MB of memory). `/bin/aot` takes `/bin/wasm`'s PID, parent, terminal, user and daemon mark, and the console if `/bin/wasm` had it (`run ... &` leaves it to the shell); `/bin/wasm` ends without an exit code. So the shell's wait, `kill <pid>` and `svcd` see the module's process, named `aot`.
 
 ## Consequences
 

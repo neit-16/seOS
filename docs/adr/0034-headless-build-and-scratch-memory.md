@@ -3,7 +3,7 @@
 **Status:** Accepted.
 
 ## Context
-The edge direction wants a device build that runs in "a few MB": at most 12 MB idle with `sshd`, 8 MB as a stretch. the earlier build used 20 MiB once logged in:
+The edge direction wants a device build that runs in "a few MB": at most 12 MB idle with `sshd`, 8 MB as a stretch. The build then used 20 MiB once logged in:
 - `ui` 11 MiB, mostly the 1920 x 1080 framebuffer;
 - `login` 8.6 MiB: Argon2's memory, kept after the password check (`sshd` kept its 8 MiB too);
 - `fs` 2.5 MiB and `net` 2.8 MiB, each with a 2 MiB DMA region (block cache; virtqueues and TCP buffers).

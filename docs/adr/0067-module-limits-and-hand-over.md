@@ -4,7 +4,7 @@
 
 ## Context
 
-the earlier real software (ADR-66) found four programs `wasmi` would not take.
+Running real software (ADR-66) found four programs `wasmi` would not take.
 
 **Two were refused by the module limits seOS took from `wasmi`'s strict ones earlier** (`crates/sandbox/src/module.rs`):
 - brotli has 5,076 data segments, which clang makes from its dictionary; 1,000 were allowed;
@@ -31,7 +31,7 @@ The same limits allowed one memory, so `run` refused every multi-memory module. 
 | Functions | 4,000 per MiB of memory, 10,000 to 100,000 | 4,000 per MiB, 10,000 to 1,000,000 |
 
 **What still bounds an untrusted module:**
-- **A section's entries are never more than its bytes.** This is checked before `wasmparser` reserves room for them (the earlier fuzzer find).
+- **A section's entries are never more than its bytes.** This is checked before `wasmparser` reserves room for them (a fuzzer find).
 - **Tiny functions:** at least 40 bytes on average.
 - **Its RAM is its program's share** (ADR-39). An allocation over it ends that program only.
 - **`wasmi` compiles a function only when it first runs.**

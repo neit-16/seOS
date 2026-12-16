@@ -4,7 +4,7 @@
 
 ## Context
 
-the plan asks four questions before the work goes on:
+The plan asks four questions before the work goes on:
 1. Which aarch64 configurations has seL4 proven: MCS or not, which platforms, which options?
 2. Does seL4 support SMMUv3 on `qemu-arm-virt`?
 3. Can MCS replace patch 5 (`KernelArmUserTimer`), on VirtualBox ARM too?
@@ -38,7 +38,7 @@ the plan asks four questions before the work goes on:
 - The manual (`parts/threads.tex`): a thread bound to a scheduling context with 0 extra refills runs periodically, and `seL4_Yield` "sacrifice[s] any remaining budget and block[s] until the next replenishment is ready", the start of its next period.
 - So a timer thread in `devices` with a 2 ms period that yields can wake sleepers as patch 5 does today: the same 2 ms granularity, no kernel change, and it works wherever MCS runs.
 - MCS programs the timer from `CNTFRQ`, which also makes patch 4 unnecessary. *Corrected in ADR-47: MCS converts µs to ticks with the platform's built-in 62.5 MHz, not `CNTFRQ`. Patch 4 still goes: `init` and `devices` scale the times they give the kernel.*
-- **Not yet run:** an MCS kernel on HVF and VirtualBox (the earlier first task). *done; both pass every test (ADR-47).*
+- **Not yet run:** an MCS kernel on HVF and VirtualBox (the next task). *Done: both pass every test (ADR-47).*
 
 ### 5. Kani or Verus
 

@@ -4,7 +4,7 @@
 
 ## Context
 
-- The A/B disk (ADR-62) has two boot slots and two system slots. earlier always started and mounted slot A.
+- The A/B disk (ADR-62) has two boot slots and two system slots. Before this, the system always started and mounted slot A.
 - A signed bundle (ADR-63) can be checked, but nothing wrote it anywhere.
 - **A new system must prove itself before it replaces the old one.** If it does not start, hangs, or never brings its services up, the machine must go back on its own:
   - the watchdogs reset a hung machine, or one whose `init` panicked (ADR-60, ADR-61).

@@ -14,7 +14,7 @@ How to measure:
 1. `cargo xtask bench 20`: QEMU with HVF, release build, median of 20 boots.
 2. `cargo xtask vbox-test`: prints the `METRIC` lines from the VirtualBox serial log (debug `init`; the counter starts with the VM, so UEFI firmware time is included).
 
-earlier (ARM) baseline:
+Baseline:
 
 | Metric | QEMU + HVF (release, median of 20) | VirtualBox (debug, one boot) |
 |---|---|---|

@@ -207,7 +207,7 @@ fn scheduling(pm: &mut Processes) {
     );
 }
 
-/// it, ADR-39: a process that eats memory takes what is free, gets
+/// ADR-39: a process that eats memory takes what is free, gets
 /// `OutOfMemory` at the reserve, and gives it all back; nobody else suffers.
 fn memory_budget(pm: &mut Processes) {
     let (before, reserved) = res::with(|r| (r.ram_free(), r.reserved_ram()));

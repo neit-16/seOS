@@ -1149,7 +1149,7 @@ impl Ui {
         self.mice.push_back(ev);
     }
 
-    /// earlier without a desktop: a press raises the surface under the pointer; the top
+    /// Without a desktop: a press raises the surface under the pointer; the top
     /// surface gets every event.
     fn console_pointer(&mut self, ctx: &mut Ctx, x: i32, y: i32, old: u8, now: u8, wheel: i8) {
         let Some(d) = self.display.as_ref() else {

@@ -1,6 +1,6 @@
 # Process layout and the init contract
 
-earlier, extended (sessions, servers), earlier (`fs`, driver services), earlier (programs from the disk, environment, standard streams) and earlier (users, service manager, system log). Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
+How `init` lays out every process: memory, capabilities, sessions, servers, programs from the disk, environment, standard streams, users, the service manager and the system log. Constants live in `crates/abi` (shared by `init` and `crates/rt`); the process manager is `servers/init/src/process.rs`.
 
 ## Address space
 
@@ -34,7 +34,7 @@ Each process has its own CNode of 64 slots (`CNODE_BITS = 6`):
 | Slot | Cap |
 |---|---|
 | 1 `CAP_INIT` | Handle to `init` (process services), badge = process index |
-| 2 | Free since with MCS the fault endpoint (`init`'s, with `FAULT_BADGE` set, so `init` tells faults from requests) is copied into the TCB (ADR-47). earlier, `blk` and `fs` only: a send cap to the other's notification (`blk::CAP_PEER`, ADR-48). earlier, `usb` only: a send cap to `ui`'s notification (`usb::CAP_UI`, ADR-49) |
+| 2 | Free since with MCS the fault endpoint (`init`'s, with `FAULT_BADGE` set, so `init` tells faults from requests) is copied into the TCB (ADR-47). `blk` and `fs` only: a send cap to the other's notification (`blk::CAP_PEER`, ADR-48). `usb` only: a send cap to `ui`'s notification (`usb::CAP_UI`, ADR-49) |
 | 3, 4, 5 | stdin, stdout, stderr: handles to `ui` (handles 0, 1, 2) |
 | 6 `CAP_DEVICES` | Handle to `devices` (time, randomness) |
 | 7 `CAP_SERVE` | The process's own endpoint: every process can be a server; clients connected to it send here |

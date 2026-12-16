@@ -1,6 +1,6 @@
-# MVP demo script: seOS 0.1.0
+# Release demo script
 
-The ten steps of the first release demo, from the release file to the second start. They run on **VirtualBox 7.2 or later** on an Apple Silicon Mac, as a new user would run them, with only `docs/user-guide/` to help.
+The ten steps of the release demo, from the release file to the second start. They run on **VirtualBox 7.2 or later** on an Apple Silicon Mac, as a new user would run them, with only `docs/user-guide/` to help.
 
 The same script runs automatically on the release OVA: `cargo xtask vbox-test target/dist/os-0.1.0/os-0.1.0.ova` (logs in `logs/<date>-vbox-test/`). It imports the OVA, measures the time to the login screen, presses the power button, then turns the serial port on (TCP, localhost only) for the remaining steps, typing through the VM's USB keyboard and clicking through its tablet. On QEMU, `cargo xtask test` runs the same steps on every change.
 

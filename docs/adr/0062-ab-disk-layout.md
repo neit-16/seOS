@@ -27,7 +27,7 @@ Each has its own partition type (`abi::disk`), so the order on the disk is free.
 - a UEFI application of about 230 lines, with no dependency (`aarch64-unknown-uefi`, 3.5 KB);
 - it finds boot slot A on a disk through BlockIO, reads it whole into memory, and starts it (`LoadImage` from the buffer, `StartImage`);
 - it never writes the ESP;
-- shown in the earlier spike on QEMU (edk2) and VirtualBox 7.2.22.
+- shown in a spike on QEMU (edk2) and VirtualBox 7.2.22.
 
 **`fs` mounts:**
 - the data partition at `/`, as before, with the journal;

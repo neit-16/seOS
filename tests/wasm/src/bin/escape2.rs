@@ -1,6 +1,6 @@
 #![feature(wasi_ext)]
 #![cfg_attr(target_env = "p2", feature(wasip2))]
-//! ADR-43: the earlier escape test for a WASI Preview 2 component (built for
+//! ADR-43: the escape test for a WASI Preview 2 component (built for
 //! wasm32-wasip2, so std's files go through `wasi:filesystem`). Every way out of the directory it
 //! was given must fail; what is inside must work. Run with `--dir <box>:/` (the box holds
 //! inside.txt and `out`, a symbolic link to /etc).

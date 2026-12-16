@@ -787,7 +787,7 @@ pub(crate) fn set_owners(tree: &Path, part: &Path) -> Result {
         for e in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
             let path = e.path();
             let rel = format!("/{}", path.strip_prefix(tree).unwrap().display());
-            // Not followed: a symbolic link stays one (the earlier box/out -> /etc), and the
+            // Not followed: a symbolic link stays one (box/out -> /etc), and the
             // Mac's own files are never walked.
             let kind = e.file_type().map_err(|e| e.to_string())?;
             let is_dir = kind.is_dir();
@@ -956,7 +956,7 @@ pub(crate) fn set_times(dir: &Path) -> Result {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let (path, kind) = (entry.path(), entry.file_type().map_err(|e| e.to_string())?);
-        // A symbolic link is left as it is: following one (the earlier box/out -> /etc) would
+        // A symbolic link is left as it is: following one (box/out -> /etc) would
         // reach the Mac's own files.
         if kind.is_symlink() {
             continue;

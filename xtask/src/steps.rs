@@ -591,7 +591,7 @@ pub(crate) fn ssh_under_grab() -> Result {
     Ok(())
 }
 
-/// `run hello.wasm` in an SSH session: its output and exit code come back (the earlier goal).
+/// `run hello.wasm` in an SSH session: its output and exit code come back.
 pub(crate) fn wasm_over_ssh() -> Result {
     let (code, out) = ssh_run(
         &["root@127.0.0.1", "run /usr/share/wasm/hello.wasm over-ssh"],
@@ -1082,7 +1082,7 @@ pub(crate) fn tls_server() -> Result {
     Ok(())
 }
 
-/// The M1 demo (`docs/demo/m1-script.md`): steps 2, 4, 6, 7, 8 and 10 of the first release
+/// The text-mode demo (`docs/demo/m1-script.md`): steps 2, 4, 6, 7, 8 and 10 of the release
 /// demo, on a normal (not test) build, with a power off and a second boot.
 pub(crate) fn m1(platform: Platform) -> Result {
     let first = m1_first_boot();
@@ -1528,7 +1528,7 @@ pub(crate) fn qemu_usb_steps() -> Vec<Step<'static>> {
     steps
 }
 
-/// earlier on either target, logged in as root with a Terminal window open:
+/// The desktop on either target, logged in as root with a Terminal window open:
 /// the screen with `paint-demo` (drawn on with `stroke`, (760, 440) to (1160, 640)); the
 /// Text Editor saving a file; File Manager and System Info opened (RAM measured with the
 /// four windows); a program that ignores closing ended from its window; logging out and
@@ -2183,7 +2183,7 @@ pub(crate) fn demo_steps<'a>(
         Step::Expect("console back"),
         Step::Send("logs | grep svc:\r"),
         Step::Expect("svc: restarting fs (asked by pid"),
-        // the network, as root (it; the maintainer allows the real Internet).
+        // the network, as root (the real Internet is allowed).
         Step::Send("ifconfig\r"),
         Step::Expect("inet 10.0.2.15/24 (DHCP)"),
         Step::Send("ping -c 3 10.0.2.2\r"),
@@ -2398,7 +2398,7 @@ pub(crate) fn demo_steps<'a>(
     steps
 }
 
-/// earlier, on QEMU (its monitor pulls the cable; a UDP port reaches the guest's mDNS): the
+/// On QEMU (its monitor pulls the cable; a UDP port reaches the guest's mDNS): the
 /// host name and `.local`, `/etc/hosts`, `ip`, a route added and removed, the cable pulled and
 /// plugged back (DHCP again).
 pub(crate) fn qemu_net_steps() -> Vec<Step<'static>> {
@@ -2512,7 +2512,7 @@ pub(crate) fn mdns_from_host() -> Result {
     Err("mDNS: no answer for seos-test.local".into())
 }
 
-/// earlier, on QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
+/// On QEMU (its user networking has IPv6 and reaches the host's IPv6 Internet;
 /// VirtualBox's NAT has none): addresses, ping over IPv6, fragments, a fetch through fec0::2,
 /// example.com over IPv6, and UDP's "port unreachable".
 pub(crate) fn ipv6_steps() -> Vec<Step<'static>> {
@@ -2544,7 +2544,7 @@ pub(crate) fn ipv6_steps() -> Vec<Step<'static>> {
     ]
 }
 
-/// earlier, as root: the clock set by SNTP, then `fetch https://` against the test host's
+/// As root: the clock set by SNTP, then `fetch https://` against the test host's
 /// servers (`tls_server`) and the real Internet. The clock, set wrong on purpose, is set again
 /// by restarting `net`.
 pub(crate) fn https_steps() -> Vec<Step<'static>> {

@@ -3,7 +3,7 @@
 **Status:** Accepted.
 
 ## Context
-After earlier, `run` offered 26 of WASI Preview 1's 46 calls: modules written for seOS ran, software built for `wasm32-wasip1` elsewhere mostly did not (no `rename`, no positional reads and writes, no `fsync`, no file sizes or times, no non-blocking sockets). `wasmi` ran without SIMD, and with its strict limits a module could have at most 10,000 functions: CPython has 10,654.
+Before this, `run` offered 26 of WASI Preview 1's 46 calls: modules written for seOS ran, software built for `wasm32-wasip1` elsewhere mostly did not (no `rename`, no positional reads and writes, no `fsync`, no file sizes or times, no non-blocking sockets). `wasmi` ran without SIMD, and with its strict limits a module could have at most 10,000 functions: CPython has 10,654.
 
 ## Decision
 
@@ -36,6 +36,6 @@ After earlier, `run` offered 26 of WASI Preview 1's 46 calls: modules written fo
 
 ## Consequences
 - Software built for `wasm32-wasip1` runs unchanged unless it needs signals, threads or processes (links since ADR-41).
-- `explicit_tail_calls` is an incomplete nightly feature: a toolchain update may break it (the build fails then; it cannot silently grow the stack). The portable dispatch is the fallback: one feature in `Cargo.toml`. earlier measures computation against native code (and decides on AOT).
+- `explicit_tail_calls` is an incomplete nightly feature: a toolchain update may break it (the build fails then; it cannot silently grow the stack). The portable dispatch is the fallback: one feature in `Cargo.toml`. `bench` measures computation against native code (and decides on AOT).
 - SIMD made `/bin/wasm` 380 KB larger (1.3 MB), and a module's start 2.5 ms slower (8.7 to 11.9 ms in `bench`, the image read cold from the disk and copied page by page). Three changes outside `/bin/wasm` brought it to 8.0 ms: an `EXEC` buffer over 1 MiB in 2 MiB pages (`abi::EXEC_LARGE`; 2 ms of mapping), an image's frames made 256 per `untyped_retype` (`resource::alloc_copies`), and `fs`'s read-ahead (the victims chosen in one pass, not one pass per block; the window doubled up to 512 KiB). Every program starts faster for it.
 - CPython 3.14 (10,654 functions) loads, but needs 40 MiB of memory at start: more than a program's quarter of QEMU's 256 MB test machine. On a 1 GB machine it fits.

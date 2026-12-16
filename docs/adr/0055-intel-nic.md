@@ -1,10 +1,10 @@
 # ADR-55: Intel network cards in `nic`
 
-**Status:** Proposed. start the Intel drivers (milestone 6).
+**Status:** Proposed.
 
 ## Context
 
-- **Milestone 6:** drivers for real chips that QEMU emulates, so that the same driver serves real hardware with the chip. the Intel 82574L (`-device e1000e`) and the 82576 (`-device igb`) in `nic`; `net` unchanged (its card layer of earlier, ADR-35); the tests on virtio-net and on the Intel cards.
+- **Goal:** drivers for real chips that QEMU emulates, so that the same driver serves real hardware with the chip. the Intel 82574L (`-device e1000e`) and the 82576 (`-device igb`) in `nic`; `net` unchanged (its card layer, ADR-35); the tests on virtio-net and on the Intel cards.
 - **DMA is confined** (ADR-51): a driver maps its registers read-only and asks `dmaguard` for every write that can aim DMA; every structure the device reads addresses from is a control object the driver cannot write.
 - **What QEMU's models do** (read in `hw/net/e1000e_core.c`, `igb_core.c`):
   - The 82574L DMAs through queue 0 only while `RCTL.EN` / `TCTL.EN` are set (`TARC0` enabled from reset). Queue 1 has a zero length and cannot be written. Receive buffers are `RCTL`'s size (BSIZE, BSEX, or FLXBUF when non-zero). Descriptors are legacy unless `RFCTL.EXSTEN` is set, and packet-split only with `RCTL.DTYP`.

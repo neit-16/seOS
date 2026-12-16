@@ -1455,7 +1455,7 @@ fn refresh_seed(fs: &mut Fs) {
 }
 
 /// Reads `/bin/login` into an `EXEC` buffer and hands it to `init`, which starts the login
-/// screen from it (programs live on the disk, it; `init` never calls `fs`).
+/// screen from it (programs live on the disk; `init` never calls `fs`).
 fn send_shell(fs: &mut Fs) {
     send_image(fs, "/bin/login", abi::init::LEADER_IMAGE);
     // ADR-46: the service manager, which init starts and supervises.
@@ -1489,8 +1489,8 @@ fn send_image(fs: &mut Fs, path: &str, code: u64) {
     }
 }
 
-/// `/etc/services`, if there is one, goes to `init`'s service manager; earlier
-/// (ADR-42): `/etc/aot-keys` goes to `init` too, the keys it trusts to sign compiled modules.
+/// `/etc/services`, if there is one, goes to `init`'s service manager
+/// (ADR-42); `/etc/aot-keys` goes to `init` too, the keys it trusts to sign compiled modules.
 fn send_services(fs: &mut Fs) {
     send_etc(fs, "/etc/services", abi::init::SERVICES);
     send_etc(fs, "/etc/aot-keys", abi::init::AOT_KEYS);

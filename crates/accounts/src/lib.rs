@@ -53,7 +53,7 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// Argon2id of `password` with `salt`: `m` KiB of memory, `t` passes, 32 bytes. The memory is
 /// scratch memory, back in the pool when this returns: `login` and `sshd` kept
-/// 8 MiB each for good before. (earlier kept it between checks, because `sshd` asking its
+/// 8 MiB each for good before. (An earlier version kept it between checks, because `sshd` asking its
 /// heap for 8 MiB anew each time ran out of its 16 MiB after the first.)
 pub fn argon(m: u32, t: u32, password: &str, salt: &[u8]) -> Option<[u8; 32]> {
     let params = argon2::Params::new(m, t, 1, Some(32)).ok()?;

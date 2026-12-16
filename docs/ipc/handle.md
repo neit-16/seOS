@@ -1,6 +1,6 @@
 # The handle protocol
 
-earlier, ADR-9. Code: `crates/ipc` (encoding, host-tested and fuzzed), `crates/server` (the server side), `crates/libos` (the client side).
+ADR-9. Code: `crates/ipc` (encoding, host-tested and fuzzed), `crates/server` (the server side), `crates/libos` (the client side).
 
 ## Model
 

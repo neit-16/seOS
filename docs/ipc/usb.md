@@ -1,6 +1,6 @@
 # The `usb` protocol
 
-`usb` (ADR-49) drives the xHCI controller and the HID keyboards and pointers on it. Until earlier this was part of `ui` (ADR-25). Constants and layouts are in `abi::usb`, `abi::HidPage` and `abi::HidEvent`; `ui`'s side is `servers/ui/src/usb.rs`.
+`usb` (ADR-49) drives the xHCI controller and the HID keyboards and pointers on it. Before, this was part of `ui` (ADR-25). Constants and layouts are in `abi::usb`, `abi::HidPage` and `abi::HidEvent`; `ui`'s side is `servers/ui/src/usb.rs`.
 
 ## Input for `ui`
 

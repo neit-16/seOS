@@ -3,7 +3,8 @@
 **Status:** Accepted.
 
 ## Context
-Before this, `net` drove the virtio-net card itself: the driver, TCP/IP, the firewall, capture and loopback were one process. Goals for - `net` keeps only TCP/IP; a new card (Raspberry Pi 4's GENET later) is a new driver, not a change to `net`.
+Before this, `net` drove the virtio-net card itself: the driver, TCP/IP, the firewall, capture and loopback were one process. Goals:
+- `net` keeps only TCP/IP; a new card (Raspberry Pi 4's GENET later) is a new driver, not a change to `net`.
 - The driver may crash without breaking connections.
 - virtio-mmio (QEMU `virt`) as well as PCI; several cards.
 - TCP at least 20 MB/s and at most 15 % slower than before (88 MB/s).

@@ -1,6 +1,6 @@
 # What seOS trusts, and what is proven
 
-last question (earlier of the old numbering): which parts of seOS are proven, which are checked by a tool, and which only tested. This page answers it for v0.4.0. Numbers are code lines (non-blank, non-comment), counted as `cargo xtask budget` counts them, .
+Which parts of seOS are proven, which are checked by a tool, and which only tested. This page answers it for v0.4.0. Numbers are code lines (non-blank, non-comment), counted as `cargo xtask budget` counts them.
 
 ## The short answer
 
@@ -38,7 +38,7 @@ last question (earlier of the old numbering): which parts of seOS are proven, wh
 | `sysinit` (ADR-54) | 2,049 | copies of the servers' CNodes, VSpaces, TCBs and endpoints; device frames, IRQ handler copies and DMA memory from `init`; the ECAM pages (it writes PCI command registers); `dmaguard`'s window table |
 | `crates/caps`, `crates/resource` | 176, 1,074 | the allocator and mapping code both use |
 
-- **The plan's goal was a root task of 2,500 lines.** earlier moved the servers' start, their devices, DMA and `dmaguard`'s windows into `sysinit`: 5,221 → 3,923. The maintainer set the gate at 4,000. What remains in `init` beyond mechanism: the service table and the restart rules (next to move, about −350 lines), the programs' and servers' sessions.
+- **The plan's goal was a root task of 2,500 lines.** `sysinit` (ADR-54) moved the servers' start, their devices, DMA and `dmaguard`'s windows into `sysinit`: 5,221 → 3,923. The maintainer set the gate at 4,000. What remains in `init` beyond mechanism: the service table and the restart rules (next to move, about −350 lines), the programs' and servers' sessions.
 - **Moving code to `sysinit` did not shrink what must be trusted.** `sysinit` can map device memory and program DMA through `dmaguard`: compromised, so is the system. It does keep device-tree and PCI parsing out of the root task, and the root task calls no server.
 - **Proven with Kani:** `resource::admit`: a request the allocator admits never eats into the system reserve (`admitted_requests_keep_the_reserve`). Since.
 

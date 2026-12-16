@@ -4,7 +4,7 @@
 
 ## Context
 
-- **, point 3:** the root task keeps mechanism only, while policy runs in processes that can start again.
+- **The plan, point 3:** the root task keeps mechanism only, while policy runs in processes that can start again.
 - **Before this, two managers:**
   - `init` held the system services' restart policy: the backoff, 5 crashes in a minute, and logout against crash.
   - `svcd`, started by `login`, ran the daemons, and nothing watched it.
@@ -56,5 +56,5 @@
 - **`root_task_loc`:**
   - 4,262 lines before, 4,342 after.
   - The policy moved out was small (about 40 lines), and supervising `svcmgr` costs more. `init` has mechanism only now, but it is not smaller.
-  - The 2,500 of needs the drivers' code out of `init` (PCI, DMA, framebuffer: earlier–36).
+  - The 2,500 lines need the drivers' code out of `init` (PCI, DMA, framebuffer).
 - **The backoff blocks `svcmgr`:** one service's 3.2 s delay holds the others' restarts meanwhile (marked `shortcut:` in the code).

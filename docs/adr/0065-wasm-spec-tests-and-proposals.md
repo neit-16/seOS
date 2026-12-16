@@ -63,6 +63,6 @@ The cost: `/bin/aot` +79 KB, `/bin/wasm` +2 KB, no new crate. Neither engine has
 ## Consequences
 
 - `cargo xtask spec`: about 3 minutes, plus the build; the converted files are cached by Wasmtime's compile cache (`target/aot-cache`, now `-3` files: compiled with GC on).
-- The table is earlier report; any new failure fails the command.
+- The table is kept as the reference; any new failure fails the command.
 - The engines take more modules: Wasmtime's GC, exceptions and typed function references, and `wasmi`'s 64-bit memories. Untrusted modules get the same limits as before (memory, fuel, functions, ADR-39).
 - The legacy exceptions' text (`try`, `delegate`; 4 files) no longer parses with `wast` 263; neither engine has legacy exceptions.

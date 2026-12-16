@@ -221,7 +221,7 @@ const SPEED_BUDGETS: &[(&str, u64)] = &[
     ("aot_cpu_ratio_coremark_pct", 250),
 ];
 
-/// MVP budgets from the project plan.
+/// The project's budgets.
 const BUDGETS: &[(&str, u64)] = &[
     // "Each app or multi-call binary ≤ 512 KB", for the root task too: `init`'s own code, and
     // each server it carries (the bundle itself is no single binary; the whole boot
@@ -238,7 +238,7 @@ const BUDGETS: &[(&str, u64)] = &[
     // RAM used once booted, idle at the login screen: 16 MB in text mode (M1); 24 MB with the
     // graphical screen.
     ("ram_used_bytes", 24 << 20),
-    // earlier target for the root task after its self-test: 2 MiB; 2.5 MiB
+    // The target for the root task after its self-test: 2 MiB; 2.5 MiB
     //, whose root CNode of 32,768 CSlots takes 1 MiB of kernel memory; 3 MiB
     // from `blk`, `usb` and their shared pages left 24 KiB.
     ("init_ram_bytes", 3 << 20),
@@ -251,8 +251,7 @@ const BUDGETS: &[(&str, u64)] = &[
     ("httpd_bytes", 1 << 20),
     // sshd, with its own cryptography (RustCrypto).
     ("sshd_bytes", 1 << 20),
-    // /bin/aot, Wasmtime and WASI; 4 MiB (24/11/2026:
-    // the component model and WASI Preview 2).
+    // /bin/aot, Wasmtime and WASI; 4 MiB (the component model and WASI Preview 2).
     ("aot_bytes", 4 << 20),
     // /bin may be 4 MiB (programs with crypto); 5 MiB from
     // /bin/aot, the second WebAssembly engine; 8 MiB
@@ -282,7 +281,7 @@ enum Platform {
     /// VirtualBox ARMv8Virtual with kernel/vbox-arm.dts; booted by UEFI from disk (ADR-16).
     Vbox,
     /// QEMU `virt` like `Qemu`, but booted like VirtualBox: edk2 runs the EFI elfloader from
-    /// the disk's EFI partition (earlier/05 carried item).
+    /// the disk's EFI partition.
     QemuEfi,
 }
 

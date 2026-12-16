@@ -4,7 +4,7 @@
 
 ## Context
 
-- **Milestone 6:** drivers for real chips and standards that QEMU emulates. an SD card behind an SD host controller (`-device sdhci-pci` + `sd-card`) as the system disk, and USB mass storage (`-device usb-storage`) through the USB host of.
+- **Goal:** drivers for real chips and standards that QEMU emulates. an SD card behind an SD host controller (`-device sdhci-pci` + `sd-card`) as the system disk, and USB mass storage (`-device usb-storage`) through the USB host of.
 - **DMA is confined** (ADR-51): only `dmaguard` writes what can start or aim DMA.
 - **What QEMU's SDHCI model does** (read in `hw/sd/sdhci.c`, `sd.c`, 11.1.1):
   - Three ways to DMA: SDMA from `SYSAD` (a write to its top byte may start a transfer at once), ADMA2 from the descriptor table at `ADMASYSADDR`, and the addresses in that table. `HOSTCTL` selects SDMA or ADMA; a reset of everything selects SDMA again.

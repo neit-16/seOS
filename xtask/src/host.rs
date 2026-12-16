@@ -173,7 +173,7 @@ pub(crate) fn pcap_file() -> PathBuf {
     log_dir().join("capture.pcap")
 }
 
-/// the earlier host side: an HTTP proxy (18082: `CONNECT` and absolute URLs; the guest's
+/// The host side: an HTTP proxy (18082: `CONNECT` and absolute URLs; the guest's
 /// 10.0.2.2 is this host's 127.0.0.1), the netperf reference server (TCP and UDP 15001), and a
 /// sink that keeps what `nc` sends to 18091 (the capture file).
 pub(crate) fn diag_servers() -> Result {
@@ -633,7 +633,7 @@ pub(crate) fn sftp_big() -> Result {
     }
     println!("sftp: 48 MiB down through a nic0 restart ({mbps} MB/s), same SHA-256");
     // the same through a crash of the card's driver (`kill nic`, test builds),
-    // frames still coming in: the earlier VirtualBox case. init starts it again at once.
+    // frames still coming in: the VirtualBox case. init starts it again at once.
     let _ = fs::remove_file(&down);
     let target = down.display().to_string();
     let copy = std::thread::spawn(move || scp_timed("root@127.0.0.1:/root/big", &target));
