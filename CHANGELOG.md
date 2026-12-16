@@ -3,6 +3,7 @@
 ## Unreleased
 
 - seOS's own code is now licensed under MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). Releases up to and including 0.7.0 stay MIT only.
+- Contact: a Contact section in the README, where to talk in CONTRIBUTING, the maintainer's email in SECURITY and the code of conduct; a feature request template, a pull request template and a link to Discussions.
 
 ## 0.7.0 — the first public release
 

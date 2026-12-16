@@ -4,7 +4,7 @@ seOS is an operating system whose purpose is to keep programs apart, so a way ar
 
 ## Reporting a vulnerability
 
-**Do not open a public issue.** Report it privately through GitHub: the repository's **Security** tab, then **Report a vulnerability** (a private advisory). Give:
+**Do not open a public issue.** Report it privately through GitHub: the repository's **Security** tab, then **Report a vulnerability** (a private advisory). If you cannot use GitHub, email the maintainer at [maivvtien@gmail.com](mailto:maivvtien@gmail.com). Give:
 
 - what you found and where (file, server or program, version or commit);
 - how to reproduce it (a `cargo xtask` command, a program, a script);

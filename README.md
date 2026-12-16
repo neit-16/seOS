@@ -63,3 +63,11 @@ MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](
 seL4 is a trademark of LF Projects, LLC. seOS is not affiliated with or endorsed by the seL4 Foundation.
 
 To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
+
+## Contact
+
+- **Bugs and feature ideas:** [Issues](https://github.com/neit-16/seOS/issues).
+- **Code:** pull requests, see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Questions and ideas:** [Discussions](https://github.com/neit-16/seOS/discussions).
+- **Security problems:** privately, see [SECURITY.md](SECURITY.md).
+- **Anything else:** the maintainer, [maivvtien@gmail.com](mailto:maivvtien@gmail.com).
