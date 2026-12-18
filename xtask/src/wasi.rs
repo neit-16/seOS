@@ -245,7 +245,7 @@ pub fn install(tree: &Path) -> Result {
         fs::copy(&built, p2.join(format!("{name}.wasm")))
             .map_err(|e| format!("{}: {e}", built.display()))?;
     }
-    // modules wasmi 2.0.2 got wrong (vendor/wasmi_ir), checked on both engines.
+    // modules wasmi 2.0.2 got wrong (fixed in 2.0.3), checked on both engines.
     copy_tree(&root().join("tests/wasm/wat"), &to.join("regress"))?;
     build_apps()?;
     let dest = to.join("apps");
@@ -793,7 +793,7 @@ pub fn steps() -> Vec<Step<'static>> {
         Step::Send("run /usr/local/share/wasm-tests/many.wasm; echo code=$?\r"),
         Step::Expect("code=7"),
         Step::Expect("> "),
-        // store lanes at offsets of 64 KiB and more (vendor/wasmi_ir), and the four
+        // store lanes at offsets of 64 KiB and more (fixed in wasmi 2.0.3), and the four
         // fuzzer modules that crashed wasmi 2.0.2: right bytes, and out-of-bounds traps.
         Step::Send(REGRESS),
         Step::Expect("store-lane=0"),

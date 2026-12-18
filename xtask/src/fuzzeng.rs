@@ -151,7 +151,7 @@ enum Verdict {
     /// Either engine exhausted its call stack: not compared.
     Stack,
     /// `/bin/wasm` panicked (130) where `/bin/aot` did not: a `wasmi` defect, not the shared
-    /// WASI layer (it found one, now patched: `vendor/wasmi_ir`, `tests/wasm/wat`). Kept, counted.
+    /// WASI layer (it found one, fixed in wasmi 2.0.3: `tests/wasm/wat`). Kept, counted.
     WasmiCrash,
     Differ(String),
 }

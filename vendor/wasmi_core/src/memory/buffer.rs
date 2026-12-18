@@ -3,7 +3,7 @@ use alloc::{alloc::Layout, slice, vec::Vec};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// seOS patch (Sprint 41): the capacity a new buffer takes at once, set by the embedder before
+/// seOS patch: the capacity a new buffer takes at once, set by the embedder before
 /// it instantiates a module (`/bin/wasm`: the memory a module asked for by name, its limit).
 /// The buffer then grows in place up to it: growing a `Vec` doubles its capacity, and on seOS
 /// every byte of capacity is real memory, so a module stopped far below what it was promised.

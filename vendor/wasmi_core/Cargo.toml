@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.86"
 name = "wasmi_core"
-version = "2.0.2"
+version = "2.0.6"
 authors = ["Robin Freyler <robin.freyler@gmail.com>"]
 build = false
 exclude = ["tests"]

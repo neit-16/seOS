@@ -33,8 +33,8 @@ sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # the WebAssembly interpreter of /bin/wasm (ADR-36).
 # `validate`: modules are untrusted input; `libm`: floats without std. ADR-40:
 # `simd`; `unstable`: handlers dispatched by `become` (guaranteed tail calls; nightly).
-wasmi = { version = "2.0.2", default-features = false, features = ["validate", "libm", "simd", "unstable", "memory64"] }
-wasmi_core = { version = "2.0.2", default-features = false }
+wasmi = { version = "2.0.6", default-features = false, features = ["validate", "libm", "simd", "unstable", "memory64"] }
+wasmi_core = { version = "2.0.6", default-features = false }
 ed25519-dalek = { version = "3.0", default-features = false }
 # ADR-42: the second WebAssembly engine. `/bin/aot` takes `runtime` (no std, modules
 # compiled ahead of time); `xtask` takes `cranelift` to compile them. One lock file: one version.
@@ -113,9 +113,6 @@ sunset = { path = "vendor/sunset" }
 # first packet to a neighbor waited up to 1 s after a request for another (docs/deps.md;
 # offered upstream through patches/upstream/smoltcp-neighbor-rate-limit).
 smoltcp = { path = "vendor/smoltcp" }
-# store8_lane/store16_lane offsets decoded as u64 but encoded as u32 without
-# `memory64` (docs/deps.md; offered upstream through patches/upstream/wasmi-store-lane-offset).
-wasmi_ir = { path = "vendor/wasmi_ir" }
 # a module's memory reserved at start and grown exactly (`GROWTH_RESERVATION`;
 # docs/deps.md): `wasmi` doubled its buffer, so a module stopped at a power of two.
 wasmi_core = { path = "vendor/wasmi_core" }

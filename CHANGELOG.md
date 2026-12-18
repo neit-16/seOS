@@ -4,6 +4,10 @@
 
 - seOS's own code is now licensed under MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). Releases up to and including 0.7.0 stay MIT only.
 - Contact: a Contact section in the README, where to talk in CONTRIBUTING, the maintainer's email in SECURITY and the code of conduct; a feature request template, a pull request template and a link to Discussions.
+- **`wasmi` 2.0.6** (was 2.0.2), with upstream's fixes for untrusted modules:
+  - an element segment is checked against its table before its items are evaluated (2.0.4);
+  - deeply nested constant expressions no longer overflow the stack (2.0.5).
+  - The store-lane fix that seOS carried in `vendor/wasmi_ir` is upstream since 2.0.3, so that copy is gone.
 
 ## 0.7.0 — the first public release
 

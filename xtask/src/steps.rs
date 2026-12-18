@@ -400,7 +400,7 @@ pub(crate) fn aot_checks() -> Result {
             return Err(format!("aot: {cmd}: no {missing:?} in {out:?}"));
         }
     }
-    // the modules wasmi 2.0.2 got wrong (vendor/wasmi_ir) give the same answers here.
+    // the modules wasmi 2.0.2 got wrong (fixed in 2.0.3) give the same answers here.
     let out = ssh(&wasi::REGRESS
         .trim_end_matches('\r')
         .replace("run ", "run --engine aot "))?;
