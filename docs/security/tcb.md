@@ -34,27 +34,27 @@ Which parts of seOS are proven, which are checked by a tool, and which only test
 
 | | Lines | Holds |
 |---|---|---|
-| `init` | 3,923 (`root_task_loc`; gate 4,000) | every untyped region, IRQControl, the ASID pool, SchedControl, the SMC cap until `devices` takes it; every process's CNode, VSpace, TCB, scheduling context |
-| `sysinit` (ADR-54) | 2,049 | copies of the servers' CNodes, VSpaces, TCBs and endpoints; device frames, IRQ handler copies and DMA memory from `init`; the ECAM pages (it writes PCI command registers); `dmaguard`'s window table |
-| `crates/caps`, `crates/resource` | 176, 1,074 | the allocator and mapping code both use |
+| `init` | 3,916 (`root_task_loc`; gate 4,000) | every untyped region, IRQControl, the ASID pool, SchedControl, the SMC cap until `devices` takes it; every process's CNode, VSpace, TCB, scheduling context |
+| `sysinit` (ADR-54) | 1,993 | copies of the servers' CNodes, VSpaces, TCBs and endpoints; device frames, IRQ handler copies and DMA memory from `init`; the ECAM pages (it writes PCI command registers); `dmaguard`'s window table |
+| `crates/caps`, `crates/resource` | 187, 1,074 | the allocator and mapping code both use |
 
 - **The plan's goal was a root task of 2,500 lines.** `sysinit` (ADR-54) moved the servers' start, their devices, DMA and `dmaguard`'s windows into `sysinit`: 5,221 → 3,923. The maintainer set the gate at 4,000. What remains in `init` beyond mechanism: the service table and the restart rules (next to move, about −350 lines), the programs' and servers' sessions.
 - **Moving code to `sysinit` did not shrink what must be trusted.** `sysinit` can map device memory and program DMA through `dmaguard`: compromised, so is the system. It does keep device-tree and PCI parsing out of the root task, and the root task calls no server.
-- **Proven with Kani:** `resource::admit`: a request the allocator admits never eats into the system reserve (`admitted_requests_keep_the_reserve`). Since.
+- **Proven with Kani:** `resource::admit`: a request the allocator admits never eats into the system reserve (`admitted_requests_keep_the_reserve`).
 
 ## Device access
 
 | Process | Lines | Device access | DMA |
 |---|---|---|---|
-| `dmaguard` | 1,078 (+ `dmacheck` 546) | the guarded devices' registers, read-write; their control zones; the SMMU's registers and tables (ADR-59) | it writes what aims DMA, after checking it; on QEMU it also maps each device's zones in the SMMU |
-| `blk` + `drivers/nvme` | 205 + 353 | NVMe registers, read-only | through `dmaguard`, into the disk region |
-| `nic` + `drivers/virtio-net` | 298 + 470 | virtio registers, read-only | through `dmaguard`, into its region |
-| `usb` + `drivers/xhci`, `usb-hid` | 595 + 1,147 + 329 | xHCI registers, read-only | through `dmaguard` |
+| `dmaguard` | 1,665 (+ `dmacheck` 863) | the guarded devices' registers, read-write; their control zones; the SMMU's registers and tables (ADR-59) | it writes what aims DMA, after checking it; on QEMU it also maps each device's zones in the SMMU |
+| `blk` + `drivers/nvme`, `sdhci` | 335 + 358 + 373 | NVMe or SD host controller registers, read-only | through `dmaguard`, into the disk region |
+| `nic` + `drivers/virtio-net`, `e1000` | 401 + 472 + 351 | virtio or Intel 82574L/82576 registers, read-only | through `dmaguard`, into its region |
+| `usb` + `drivers/xhci`, `usb-hid` | 635 + 1,196 + 329 | xHCI registers, read-only | through `dmaguard` |
 | `ui` + `drivers/ramfb`, `fw-cfg`, `pl011` | 2,430 + 40 + 108 + 101 | the PL011; `fw_cfg` only through `dmaguard` (desktop) | none of its own |
-| `devices` | 717 | RTC, GPIO, the ECAM (bus 0), virtio-rng through `dmaguard`; the SMC cap (power off) | through `dmaguard` |
-| `fs`, `net` | 2,491, 4,058 | none | none (they use the regions the drivers fill) |
+| `devices` | 906 | RTC, GPIO, the ECAM (bus 0), virtio-rng through `dmaguard`; on QEMU the i6300esb watchdog's registers (it does no DMA); the SMC cap (power off, reset) | through `dmaguard` |
+| `fs`, `net` | 2,768, 4,058 | none | none (they use the regions the drivers fill) |
 
-- **No IOMMU on these VMs** (ADR-45): `dmaguard` is the mechanism (ADR-51). A device can still DMA anywhere if its driver could write its registers; drivers map them read-only, `dmaguard` writes for them.
+- **An IOMMU on QEMU only** (`--iommu`, ADR-59); VirtualBox has none (ADR-45). `dmaguard` is the mechanism on both (ADR-51). Without the IOMMU, a device can still DMA anywhere if its driver could write its registers; drivers map them read-only, `dmaguard` writes for them.
 - **Proven with Kani** (`dmacheck`): a virtio descriptor, an NVMe command, an xHCI transfer and an xHCI input context that pass the checks only name memory inside the driver's data zone.
 - **Tested:** `dmatest nic|blk|usb` has each driver aim its device outside its zone; `dmaguard` refuses, the driver is ended, the page stays unchanged (QEMU and VirtualBox suites).
 
@@ -68,4 +68,4 @@ Which parts of seOS are proven, which are checked by a tool, and which only test
 
 - Kani for the CPU budget configuration (total ≤ 100 %), the root task's capability granting, and the `/etc/services` and `/etc/firewall` parsers.
 - `root_task_loc` ≤ 2,500.
-- Patches upstream.
+- Patches upstream: `wasmi`'s is in (2.0.3); the `sunset` and `smoltcp` ones are not (`docs/deps.md`).

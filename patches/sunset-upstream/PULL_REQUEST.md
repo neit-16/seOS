@@ -1,8 +1,8 @@
 # Pull request for mkj/sunset
 
-Sent: https://github.com/mkj/sunset/pull/77 (from the `eof-exit-window` branch of a fork).
+Sent: https://github.com/mkj/sunset/pull/77 (from the `eof-exit-window` branch of a fork). Closed without being merged; `0001` and `0003` are not upstream.
 
-The exit status patch (`0002`) is taken out of the pull request; upstream has it in its own pull request #75 (korbin's comment on #77). The pull request now carries `0001` and `0003`. seOS keeps all three in `vendor/sunset`.
+The exit status patch (`0002`) is taken out of the pull request; upstream has it in its own pull request #75 (korbin's comment on #77), merged and not yet in a release. The pull request now carries `0001` and `0003`. seOS keeps all three in `vendor/sunset`.
 
 Three patches on upstream `main` at `f117190` ("bump rsa to 0.10.0"). seOS runs `sunset` 0.6.0 with the same three changes from `vendor/sunset` (`docs/deps.md`). Once upstream releases them, the vendored copy goes.
 

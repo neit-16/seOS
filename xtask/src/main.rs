@@ -265,7 +265,7 @@ const BUDGETS: &[(&str, u64)] = &[
     ("sshd_ready_us", 1_000_000),
     // no limit on lines (0: measured and reported only); 32 dependencies.
     ("rust_loc", 0),
-    // reported each time. a gate at 4,000 after
+    // reported each time; a gate at 4,000 since
     // sysinit took the servers' start and devices (ADR-54); the plan's 2,500 was not reached.
     ("root_task_loc", 4_000),
     ("tcb_loc", 0),

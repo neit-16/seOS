@@ -8,6 +8,7 @@
   - an element segment is checked against its table before its items are evaluated (2.0.4);
   - deeply nested constant expressions no longer overflow the stack (2.0.5).
   - The store-lane fix that seOS carried in `vendor/wasmi_ir` is upstream since 2.0.3, so that copy is gone.
+- **Security docs brought up to date:** the known limits (the update key, the root task's size) and the trusted code base (`docs/security/tcb.md`: line counts measured again, the Intel and SD drivers, the IOMMU on QEMU).
 
 ## 0.7.0 — the first public release
 

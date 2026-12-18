@@ -278,7 +278,7 @@ impl Channels {
         }
     }
 
-    /// seOS patch (Sprint 19): the server's end of a session: exit-status, then EOF and CLOSE.
+    /// seOS patch: the server's end of a session: exit-status, then EOF and CLOSE.
     pub(crate) fn finish_session(
         &mut self,
         num: ChanNum,
@@ -1010,7 +1010,7 @@ impl Channel {
     }
 
     fn handle_eof(&mut self, _s: &mut TrafSend, is_client: bool) -> Result<()> {
-        // seOS patch (Sprint 19): an EOF ends only the peer's direction (RFC 4254, 5.3); ours
+        // seOS patch: an EOF ends only the peer's direction (RFC 4254, 5.3); ours
         // stays open until the application finishes (`Runner::finish_session`). Replying with
         // our own EOF here made OpenSSH drop a command's output sent after its stdin ended.
 

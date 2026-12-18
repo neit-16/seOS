@@ -727,7 +727,7 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         self.conn.channels.wake_write(CS::is_client())
     }
 
-    /// seOS patch (Sprint 19): ends a server session channel: sends the exit status, EOF and
+    /// seOS patch: ends a server session channel: sends the exit status, EOF and
     /// CLOSE. The client then closes too; call `channel_done` after.
     pub fn finish_session(&mut self, chan: &ChanHandle, status: u32) -> Result<()> {
         if CS::is_client() {

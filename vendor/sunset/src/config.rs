@@ -1,4 +1,4 @@
-// seOS patch (Sprint 20): with `alloc` (owned packet buffers of SSH_MAX_PACKET), a channel's
+// seOS patch: with `alloc` (owned packet buffers of SSH_MAX_PACKET), a channel's
 // window and packets as large as those allow; 1000 bytes kept transfers at 15 MB/s, the client
 // waiting for a window adjustment every packet.
 #[cfg(not(feature = "alloc"))]
